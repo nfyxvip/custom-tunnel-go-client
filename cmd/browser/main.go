@@ -213,6 +213,9 @@ const fingerprintJS = `(function () {
 // 地址栏每 300ms 同步一次当前页面 URL（输入框获得焦点时不打扰正在打字）。
 const toolbarJS = `(function () {
   'use strict';
+  // Init 脚本在 document 创建时就跑，那时 DOM 还没解析，documentElement 可能为 null。
+  // 必须等 DOM 就绪再注入，否则 appendChild 会抛错、工具栏静默消失（之前 bug 的根因）。
+  function inject() {
   try {
     if (window !== window.top) return; // 只在顶层页面加工具栏，不进 iframe
     if (document.getElementById('__tunnel_tb_host')) return; // 已注入
@@ -282,6 +285,15 @@ const toolbarJS = `(function () {
     setInterval(showURL, 300);
     showURL();
   } catch (e) {}
+  }
+  // DOM 就绪后再注入；若已就绪则立即注入。
+  if (document.readyState === 'loading' || !document.documentElement) {
+    document.addEventListener('DOMContentLoaded', inject);
+    // 兜底：DOMContentLoaded 万一没触发（如 about:blank），300ms 后再试一次。
+    setTimeout(inject, 300);
+  } else {
+    inject();
+  }
 })();`
 
 // windowsMu / windows 追踪所有打开的浏览器窗口。
