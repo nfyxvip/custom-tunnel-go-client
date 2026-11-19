@@ -113,8 +113,23 @@ geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 
 `tunnel-browser.exe`：启动隧道代理后打开一个内嵌浏览器窗口（系统 WebView2 /
 Edge 引擎，不用另外下载 Chromium，不用再配 Firefox / Chrome 的代理）。
 WebView2 只认 Windows 系统代理，所以浏览器版会强制打开系统代理
-（与 `client.yaml` 里 `system_proxy` 的值无关），关闭窗口时恢复原来的
+（与 `client.yaml` 里 `system_proxy` 的值无关），关闭最后一个窗口时恢复原来的
 系统代理。起始页是内置搜索页（Google 搜索框 + 常用链接 + 查出口 IP）。
+
+窗口自带工具栏（HTML 注入，Shadow DOM）：后退 / 前进 / 刷新 / 主页 /
+地址栏（输入网址回车跳转，不是网址当 Google 搜索）/ 新窗口。
+新窗口是同进程的第二个 webview 窗口（同样带工具栏、同样走隧道）；
+关掉最后一个窗口时程序退出并恢复系统代理。
+
+浏览器版是全局代理模式：所有公网流量都走隧道，不按 `client.yaml` 的
+域名/geoip/geosite 规则直连（只保留 CIDR 内网段直连），
+所以指纹检测只会看到一个出口 IP。普通客户端的分流逻辑不受影响。
+
+指纹伪装（只改浏览器内上报的值，不改系统）：时区 America/Los_Angeles
+（JS 注入，含夏令时）、语言 en-US（`--lang=en-US` 浏览器参数 + JS 兜底）、
+UA 规范化成与当前引擎版本一致的干净 Chrome UA。
+做不到的：中文字体（系统自带）、IDC 机房 IP（VPS 属性）、
+DNS 解析器数量为 0（故意不做本地 DNS，域名由服务端解析，见 README-Browser.txt）。
 
 用法与普通客户端相同，只是多一个 `WebView2Loader.dll` 必须和 exe 放同一目录。
 Windows 11 自带 WebView2 运行时；Windows 10 多数机器也有，没有就去微软官网
@@ -161,7 +176,7 @@ go vet ./... && go test ./...                # 检查 + 测试
 - `proxy/`：代理服务（SOCKS5、HTTP 代理）与 Windows 系统代理，普通客户端与
   浏览器版共用（从 `cmd/client/` 抽出）。
 - `cmd/client/`：普通客户端主程序。
-- `cmd/browser/`：浏览器内置版主程序（WebView2 窗口 + 内置起始页）。
+- `cmd/browser/`：浏览器内置版主程序（WebView2 窗口 + 内置起始页 + 工具栏 + 指纹伪装 + 全局代理模式）。
 - `cmd/bench/`：压测工具。
 - `third_party/webview2-shim/EventToken.h`：mingw 交叉编译用的 Windows SDK
   头文件兼容版（只含 `EventRegistrationToken` 结构体定义）。
