@@ -6,6 +6,7 @@
 //   SOCKS5（默认 127.0.0.1:10808）+ HTTP/HTTPS 代理（默认 127.0.0.1:10809）
 //   分流：按域名/IP 段决定走隧道还是直连；直连用本机 DNS，走隧道由服务端解析。
 //   系统代理（Windows，可开关）、局域网监听（0.0.0.0，可开关）。
+// 代理服务与系统代理的实现在 proxy 包里（与浏览器内置版共用）。
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 
+	"tunnel-client/proxy"
 	"tunnel-client/tunnel"
 )
 
@@ -27,7 +29,7 @@ func main() {
 	flag.Parse()
 
 	if *unproxy {
-		if err := clearSystemProxy(); err != nil {
+		if err := proxy.ClearSystemProxy(); err != nil {
 			log.Fatalf("clear system proxy: %v", err)
 		}
 		log.Printf("system proxy cleared")
@@ -40,10 +42,10 @@ func main() {
 	}
 
 	// 系统代理（Windows，可开关）：启动时设置，退出时恢复。
-	var oldProxy *sysProxyState
+	var oldProxy *proxy.SysProxyState
 	if cfg.SystemProxy {
-		socksAddr, httpAddr := localProxyAddrs(cfg.SOCKSListen, cfg.HTTPListen)
-		oldProxy, err = setSystemProxy(socksAddr, httpAddr)
+		socksAddr, httpAddr := proxy.LocalProxyAddrs(cfg.SOCKSListen, cfg.HTTPListen)
+		oldProxy, err = proxy.SetSystemProxy(socksAddr, httpAddr)
 		if err != nil {
 			log.Fatalf("set system proxy: %v", err)
 		}
@@ -56,7 +58,7 @@ func main() {
 		<-sigCh
 		log.Printf("shutting down...")
 		if oldProxy != nil {
-			restoreSystemProxy(oldProxy)
+			proxy.RestoreSystemProxy(oldProxy)
 		}
 		os.Exit(0)
 	}()
@@ -66,7 +68,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := serveSOCKS5(cfg, cfg.SOCKSListen); err != nil {
+			if err := proxy.ServeSOCKS5(cfg, cfg.SOCKSListen); err != nil {
 				log.Fatalf("socks5: %v", err)
 			}
 		}()
@@ -75,7 +77,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := serveHTTPProxy(cfg, cfg.HTTPListen); err != nil {
+			if err := proxy.ServeHTTPProxy(cfg, cfg.HTTPListen); err != nil {
 				log.Fatalf("http proxy: %v", err)
 			}
 		}()

@@ -3,7 +3,7 @@
 //   CONNECT host:port   -> HTTPS：回 200 后双向转发原始字节
 //   METHOD http://host[:port]/path ... -> 明文 HTTP：改写请求行为 origin-form 后发进隧道/直连
 // 路由按分流规则决定（与 SOCKS5 相同）。
-package main
+package proxy
 
 import (
 	"bufio"
@@ -19,8 +19,8 @@ import (
 	"tunnel-client/tunnel"
 )
 
-// serveHTTPProxy 在 addr 上监听 HTTP 代理。
-func serveHTTPProxy(cfg *tunnel.Config, addr string) error {
+// ServeHTTPProxy 在 addr 上监听 HTTP 代理。
+func ServeHTTPProxy(cfg *tunnel.Config, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

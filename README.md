@@ -50,8 +50,27 @@ pattern 写法：
 | `*.example.com` | 匹配 example.com 及其所有子域名 |
 | `.example.com` | 同上（后缀匹配） |
 | `192.168.0.0/16` | CIDR，只对 IP 目标生效 |
+| `geoip:CN` | 目标 IP 在中国分配的地址段内（见下面 GeoIP 说明） |
 
 action：`direct`（直连，不走隧道）或 `proxy`（走隧道）。
+
+## GeoIP 分流（`geoip:CN`）
+
+不用一个个列域名：`geoip:CN` 匹配所有解析到中国 IP 的目标。数据是 v2fly
+geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 4661 段），
+以紧凑二进制形式嵌在程序里（`tunnel/geoip_cn.bin`，约 188 KB），查找用二分搜索。
+
+- **IP 目标**：直接查内置 CN 段，不用联网。
+- **域名目标**：先用 DoH（DNS-over-HTTPS，默认 Cloudflare
+  `https://cloudflare-dns.com/dns-query`，可改 `geoip_doh` 换成 Google）
+  把域名解析成 IP 再判断。查询是加密的，本地 ISP 看不到域名；结果缓存 5 分钟。
+- **隐私**：DoH 查到的 IP 只用于路由决策。走隧道时，域名仍原样发进隧道，
+  本地不解析（不泄漏）；直连时，再用本机系统 DNS 解析一次做实际连接。
+- **失败时不阻塞**：DoH 失败或超时（3 秒），该规则视为不匹配，落到下一条
+  规则/默认动作，连接照常进行。
+- **放最后**：把 `geoip:CN` 放在域名规则后面——域名规则命中了就不用查 DNS，
+  快；GeoIP 是兜底的国内直连。注意全球 CDN 的域名解析结果因地而异，
+  DoH 返回哪个 IP 就按哪个 IP 判。
 
 ## 配置文件说明
 
@@ -64,7 +83,30 @@ action：`direct`（直连，不走隧道）或 `proxy`（走隧道）。
 - `verify_peer`：是否验证服务端证书。正式用保持 `true`。
 - `ca_file`：CA 包路径（随客户端附带的 `cacert.pem`）。为空时用系统根证书。
 - `system_proxy`：Windows 系统代理开关（默认关）。
+- `geoip_doh`：GeoIP 分流查域名用的 DoH 端点（默认 Cloudflare）。
 - `dial_timeout_sec` / `setup_timeout_sec`：建连超时（秒）。
+
+## 浏览器内置版（Windows，cmd/browser/）
+
+`tunnel-browser.exe`：启动隧道代理后打开一个内嵌浏览器窗口（系统 WebView2 /
+Edge 引擎，不用另外下载 Chromium，不用再配 Firefox / Chrome 的代理）。
+WebView2 只认 Windows 系统代理，所以浏览器版会强制打开系统代理
+（与 `client.yaml` 里 `system_proxy` 的值无关），关闭窗口时恢复原来的
+系统代理。起始页是内置搜索页（Google 搜索框 + 常用链接 + 查出口 IP）。
+
+用法与普通客户端相同，只是多一个 `WebView2Loader.dll` 必须和 exe 放同一目录。
+Windows 11 自带 WebView2 运行时；Windows 10 多数机器也有，没有就去微软官网
+免费装 WebView2 Runtime。
+
+交叉编译（Linux 上编 Windows 版，需要 mingw-w64 的 gcc + g++；webview_go 自带
+WebView2 头文件，但 mingw 缺 `EventToken.h`，用 `third_party/webview2-shim/`
+里的兼容版补上）：
+
+```sh
+./build-browser.sh   # 编出 tunnel-browser.exe（Windows 64 位，控制台程序）
+```
+
+代理服务与系统代理的实现在 `proxy/` 包里（普通客户端与浏览器版共用）。
 
 ## 压测工具
 
@@ -94,7 +136,13 @@ go vet ./... && go test ./...                # 检查 + 测试
 
 - `tunnel/`：协议层（与服务端逐字节一致的帧格式、HKDF、XChaCha20-Poly1305）、
   隧道连接、配置、分流规则。
-- `cmd/client/`：客户端主程序（SOCKS5、HTTP 代理、系统代理）。
+- `proxy/`：代理服务（SOCKS5、HTTP 代理）与 Windows 系统代理，普通客户端与
+  浏览器版共用（从 `cmd/client/` 抽出）。
+- `cmd/client/`：普通客户端主程序。
+- `cmd/browser/`：浏览器内置版主程序（WebView2 窗口 + 内置起始页）。
 - `cmd/bench/`：压测工具。
+- `third_party/webview2-shim/EventToken.h`：mingw 交叉编译用的 Windows SDK
+  头文件兼容版（只含 `EventRegistrationToken` 结构体定义）。
+- `build-browser.sh`：浏览器版交叉编译脚本。
 - `config.example.yaml`：配置模板（仅占位符）。
 - `tunnel/protocol.go` 与服务端的 `protocol.go` 必须保持一致，改了一边要同步另一边。

@@ -5,7 +5,7 @@
 // 实现：写注册表 HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 // （ProxyEnable / ProxyServer / ProxyOverride），再调 WinINET InternetSetOption
 // 通知系统刷新。启动时保存旧值，退出时恢复；-unproxy 只清除不启动。
-package main
+package proxy
 
 import (
 	"fmt"
@@ -39,8 +39,8 @@ func internetSetOption(option uintptr) error {
 	return nil
 }
 
-// sysProxyState 启动前保存的系统代理旧值，用于退出时恢复。
-type sysProxyState struct {
+// SysProxyState 启动前保存的系统代理旧值，用于退出时恢复。
+type SysProxyState struct {
 	hadEnable   bool
 	enable      uint32
 	hadServer   bool
@@ -50,13 +50,13 @@ type sysProxyState struct {
 	saved       bool
 }
 
-func readProxySettings() (*sysProxyState, error) {
+func readProxySettings() (*SysProxyState, error) {
 	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.QUERY_VALUE)
 	if err != nil {
 		return nil, err
 	}
 	defer k.Close()
-	st := &sysProxyState{}
+	st := &SysProxyState{}
 	if v, _, err := k.GetIntegerValue("ProxyEnable"); err == nil {
 		st.hadEnable = true
 		st.enable = uint32(v)
@@ -73,8 +73,8 @@ func readProxySettings() (*sysProxyState, error) {
 	return st, nil
 }
 
-// setSystemProxy 设置系统代理。socksAddr / httpAddr 为本机监听地址（127.0.0.1:端口）。
-func setSystemProxy(socksAddr, httpAddr string) (*sysProxyState, error) {
+// SetSystemProxy 设置系统代理。socksAddr / httpAddr 为本机监听地址（127.0.0.1:端口）。
+func SetSystemProxy(socksAddr, httpAddr string) (*SysProxyState, error) {
 	old, err := readProxySettings()
 	if err != nil {
 		return nil, fmt.Errorf("read proxy settings: %w", err)
@@ -119,8 +119,8 @@ func setSystemProxy(socksAddr, httpAddr string) (*sysProxyState, error) {
 	return old, nil
 }
 
-// restoreSystemProxy 恢复启动前保存的旧值。
-func restoreSystemProxy(old *sysProxyState) {
+// RestoreSystemProxy 恢复启动前保存的旧值。
+func RestoreSystemProxy(old *SysProxyState) {
 	if old == nil || !old.saved {
 		return
 	}
@@ -155,8 +155,8 @@ func restoreSystemProxy(old *sysProxyState) {
 	log.Printf("system proxy restored")
 }
 
-// clearSystemProxy 直接关闭系统代理（-unproxy 用）。
-func clearSystemProxy() error {
+// ClearSystemProxy 直接关闭系统代理（-unproxy 用）。
+func ClearSystemProxy() error {
 	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -170,9 +170,9 @@ func clearSystemProxy() error {
 	return nil
 }
 
-// localProxyAddrs 返回适合写入系统代理的本机地址（始终用 127.0.0.1，
+// LocalProxyAddrs 返回适合写入系统代理的本机地址（始终用 127.0.0.1，
 // 即使监听在 0.0.0.0，系统代理也是本机在用）。
-func localProxyAddrs(socksListen, httpListen string) (socksAddr, httpAddr string) {
+func LocalProxyAddrs(socksListen, httpListen string) (socksAddr, httpAddr string) {
 	strip := func(addr string) string {
 		if addr == "" {
 			return ""

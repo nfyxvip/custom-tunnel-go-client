@@ -18,6 +18,7 @@ import (
 //   "*.example.com"     匹配 example.com 及其所有子域名
 //   ".example.com"      同上（后缀匹配）
 //   "192.168.0.0/16"    CIDR，只对 IP 目标生效
+//   "geoip:CN"          目标 IP 在中国分配的地址段内（域名目标先用 DoH 解析）
 // action: "direct"（直连）或 "proxy"（走隧道）。
 type Rule struct {
 	Pattern string `yaml:"pattern"`
@@ -38,11 +39,17 @@ type Config struct {
 	Rules         []Rule `yaml:"rules"`
 	DefaultAction string `yaml:"default_action"` // "proxy" 或 "direct"，默认 proxy
 
+	// GeoIPDoH：geoip 规则查域名 IP 用的 DoH 端点（DNS JSON API）。
+	// 默认 Cloudflare https://cloudflare-dns.com/dns-query；
+	// 可改成 https://dns.google/dns-query。空表示用默认值。
+	GeoIPDoH string `yaml:"geoip_doh"`
+
 	SystemProxy    bool `yaml:"system_proxy"` // Windows 才有效：设系统代理（默认关）
 	DialTimeoutSec int  `yaml:"dial_timeout_sec"`
 	SetupTimeoutSec int `yaml:"setup_timeout_sec"` // 建隧道总时限（TLS+认证+READY），默认 30 秒
 
-	psk []byte `yaml:"-"`
+	psk   []byte         `yaml:"-"`
+	geoip *geoIPResolver `yaml:"-"`
 }
 
 // PSK 返回解码后的预共享密钥。
@@ -81,6 +88,10 @@ func LoadConfig(path string) (*Config, error) {
 		}
 		cfg.Rules[i].Action = r.Action
 	}
+	if cfg.GeoIPDoH == "" {
+		cfg.GeoIPDoH = defaultGeoIPDoH
+	}
+	cfg.geoip = newGeoIPResolver(cfg.GeoIPDoH)
 	if cfg.DialTimeoutSec <= 0 {
 		cfg.DialTimeoutSec = 10
 	}

@@ -5,5 +5,7 @@ config.yaml
 # 编译产物不进 Git（只排除根目录下的二进制，cmd/bench 是源码要进库）
 /tunnel-client
 /tunnel-client.exe
+/tunnel-client-android-arm64
+/tunnel-browser.exe
 /bench
 /bench.exe

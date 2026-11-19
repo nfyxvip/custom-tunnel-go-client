@@ -2,7 +2,7 @@
 // 只支持 CONNECT（无认证）。目标可能是域名或 IP；
 // 路由按分流规则决定：proxy 走隧道（域名原样发给服务端解析，本地不解析），
 // direct 走本机直连（系统 DNS）。
-package main
+package proxy
 
 import (
 	"bufio"
@@ -15,8 +15,8 @@ import (
 	"tunnel-client/tunnel"
 )
 
-// serveSOCKS5 在 addr 上监听 SOCKS5。每个连接一个 goroutine。
-func serveSOCKS5(cfg *tunnel.Config, addr string) error {
+// ServeSOCKS5 在 addr 上监听 SOCKS5。每个连接一个 goroutine。
+func ServeSOCKS5(cfg *tunnel.Config, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

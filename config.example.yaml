@@ -111,9 +111,23 @@ rules:
     action: "direct"
   - pattern: "127.0.0.0/8"
     action: "direct"
+  # GeoIP 分流：目标 IP 在中国分配的地址段内就直连（不用一个个列域名）。
+  # 域名目标要先解析成 IP（走 DoH，见下面 geoip_doh），所以放域名规则后面
+  # ——前面的域名规则命中了就不用查 DNS，快；这里是兜底的国内直连。
+  # 注意：全球 CDN 的域名解析结果因地而异，DoH 返回哪个 IP 就按哪个 IP 判。
+  - pattern: "geoip:CN"
+    action: "direct"
 
 # 默认动作：都不匹配时走隧道（proxy）或直连（direct）。
 default_action: "proxy"
+
+# ---- GeoIP 分流用的 DoH ----
+# geoip 规则查域名 IP 用的 DoH 端点（DNS JSON API，加密查询，本地 ISP 看不到域名）。
+# 默认 Cloudflare；也可改成 Google：https://dns.google/dns-query。
+# 查到的 IP 只用于路由决策：走隧道时域名仍原样发进隧道、本地不解析；
+# 直连时再用本机系统 DNS 解析一次做实际连接。
+# DoH 失败/超时时 geoip 规则视为不匹配，落到默认动作，绝不阻塞连接。
+geoip_doh: "https://cloudflare-dns.com/dns-query"
 
 # ---- 系统代理（仅 Windows）----
 # true：启动时自动把 Windows 系统代理指向本客户端，退出时恢复旧值。
