@@ -12,8 +12,12 @@ server_port: 8443                # 隧道端口
 
 # 预共享密钥：32 字节随机数，hex 编码（64 个 hex 字符）。
 # 生成方法：openssl rand -hex 32
-# 必须和服务端 config.yaml 里的 psk_hex 是同一个值。
+# 必须和服务端 config.yaml 里同一 key_id 的 psk_hex 是同一个值。
 psk_hex: "PASTE_YOUR_64_HEX_CHARS_HERE"
+
+# PSK 标识（协议 v2）：告诉服务端用哪把 PSK。默认 "main"。
+# 服务端 config.yaml 的 psks 列表里必须有这一项。
+key_id: "main"
 
 # ---- 本地监听 ----
 # SOCKS5 代理（Firefox 填这个）。0.0.0.0 表示局域网内其他设备也能连，

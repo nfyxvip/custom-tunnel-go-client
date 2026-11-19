@@ -3,12 +3,12 @@
 package tunnel
 
 import (
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"os"
 
+	utls "github.com/refraction-networking/utls"
 	"gopkg.in/yaml.v3"
 )
 
@@ -30,6 +30,7 @@ type Config struct {
 	ServerHost string `yaml:"server_host"`
 	ServerPort int    `yaml:"server_port"`
 	PSKHex     string `yaml:"psk_hex"`
+	KeyID      string `yaml:"key_id"` // v2：PSK 的标识（服务端按它选 PSK），为空默认 "main"
 
 	SOCKSListen string `yaml:"socks_listen"` // 如 "127.0.0.1:10808"，空表示不启用
 	HTTPListen  string `yaml:"http_listen"`  // 如 "127.0.0.1:10809"，空表示不启用
@@ -106,17 +107,23 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, errors.New("psk_hex is not valid hex")
 	}
 	cfg.psk = psk
+	if cfg.KeyID == "" {
+		cfg.KeyID = "main"
+	}
+	if len(cfg.KeyID) > 64 {
+		return nil, errors.New("key_id must be at most 64 chars")
+	}
 	return &cfg, nil
 }
 
-// TLSConfig 按配置生成 TLS 客户端配置。
-// verify_peer=false 时跳过验证（仅本地自签测试用）。
+// TLSConfig 按配置生成 TLS 客户端配置（uTLS：外层握手模仿 Chrome 的 ClientHello，
+// 见 tunnel.go 的 DialTunnel）。verify_peer=false 时跳过验证（仅本地自签测试用）。
 // verify_peer=true 且 ca_file 指定时，用该 CA 包做根证书；
 // ca_file 为空时用系统根证书。
-func (c *Config) TLSConfig() (*tls.Config, error) {
-	t := &tls.Config{
+func (c *Config) TLSConfig() (*utls.Config, error) {
+	t := &utls.Config{
 		ServerName: c.ServerHost,
-		MinVersion: tls.VersionTLS12,
+		MinVersion: utls.VersionTLS12,
 	}
 	if !c.VerifyPeer {
 		t.InsecureSkipVerify = true

@@ -1,7 +1,7 @@
-# 自定义加密隧道 - Go 客户端
+# 自定义加密隧道 - Go 客户端（协议 v2）
 
-Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用，
-线协议与 PHP 版完全一致，服务端不用改。
+Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
+**协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
 
 ## 功能
 
@@ -13,13 +13,29 @@ Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/
 - **系统代理**（仅 Windows，可开关）：启动时自动设 Windows 系统代理，退出时恢复。
 - **局域网监听**：监听地址改成 `0.0.0.0`，家里其他设备也能连。公共 Wi-Fi 下不要开。
 - **背压**：写阻塞即限流，内存有界，不会像旧 PHP 版那样看视频爆内存。
+- **前向保密**（v2）：每次连接做 X25519 临时密钥交换，会话密钥依赖临时共享秘密；
+  临时私钥用完即删，PSK 以后泄露也解不开已录下的流量。
+- **PSK 多把 + 轮换**（v2）：`key_id` 标识用哪把 PSK，服务端可多把并存、按过期时间拒绝。
+- **Chrome TLS 指纹**（v2）：外层 TLS 用 uTLS，ClientHello 模仿 Chrome（HelloChrome_Auto），
+  不再是 Go 默认的 ClientHello；证书校验行为不变（verify_peer / ca_file）。
+
+## 协议 v2（与服务端逐字节一致）
+
+- 认证包 `[u16 总长][u8 key_id 长度][key_id][16B salt][24B nonce][密文]`，
+  密文 JSON `{"t":"auth","ts":...,"host":"...","port":...,"ecdh":"<base64 客户端临时公钥>"}`，
+  认证密钥 = HKDF-SHA256(PSK, salt, info `tunnel-auth-v2`)。
+- 会话密钥 = HKDF-SHA256(共享秘密||PSK, salt, info `tunnel-c2s-v2` / `tunnel-s2c-v2`)。
+  READY 帧用认证密钥加密（JSON `{"t":"ready","ecdh":"<base64 服务端临时公钥>"}`），
+  目标连不上回载荷为 `ERROR` 的帧（认证密钥加密）。
+- 数据帧 `[u16 长度][24B nonce][密文]`，明文 = `[u16 填充长度][0-255B 随机填充][载荷]`。
 
 ## 快速开始（Windows）
 
 1. 把 `tunnel-client.exe`、`client.yaml`、`cacert.pem` 放到同一个文件夹。
 2. 复制 `config.example.yaml` 为 `client.yaml`，填好：
    - `server_host` / `server_port`：隧道域名和端口
-   - `psk_hex`：预共享密钥（64 个 hex 字符，必须和服务端一致）
+   - `psk_hex`：预共享密钥（64 个 hex 字符，必须和服务端同一 key_id 的一致）
+   - `key_id`：PSK 标识，默认 `main`
    - `ca_file`：`cacert.pem`（验证服务端证书用；没有它就把 `verify_peer` 设 false，仅测试用）
 3. 运行：`tunnel-client.exe -config client.yaml`
 4. Firefox：设置 -> 网络设置 -> 手动配置代理，SOCKS 主机 `127.0.0.1` 端口 `10808`，

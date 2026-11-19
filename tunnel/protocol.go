@@ -1,18 +1,26 @@
-// 自定义加密隧道 - Go 客户端：协议层
-// 与服务端 ~/workspace/custom-tunnel-go/protocol.go 及 PHP 版 common.php
-// 逐字节一致的线协议。服务端改了这里必须同步改：
-//   认证包: [u16 BE 长度][16 字节 salt][24 字节 nonce][密文]
-//           明文 = JSON {"t":"auth","ts":...,"host":"...","port":...}
-//           会话密钥 = HKDF-SHA256(PSK, salt, info "tunnel-c2s-v1"/"tunnel-s2c-v1")，各 32 字节
+// 自定义加密隧道 - Go 客户端：协议层（v2）
+// 与服务端 ~/workspace/custom-tunnel-go/protocol.go 逐字节一致。
+// v2 与 v1 不兼容：v2 客户端连不上 v1 服务端。
+//
+//   认证包: [u16 BE 总长][u8 key_id 长度][key_id][16B salt][24B nonce][密文]
+//           总长 = 1 + len(key_id) + 16 + 24 + len(密文)
+//           密文 JSON = {"t":"auth","ts":...,"host":"...","port":...,"ecdh":"<base64 客户端 X25519 临时公钥>"}
+//           认证密钥 = HKDF-SHA256(PSK, salt, info "tunnel-auth-v2")，32 字节
 //           加密 = XChaCha20-Poly1305（24 字节 nonce，无附加数据）
+//   前向保密：客户端每次连接随机生成一对 X25519 临时密钥；服务端在 READY 帧里
+//           回自己的临时公钥（认证密钥加密，JSON {"t":"ready","ecdh":"..."}）；
+//           会话密钥 = HKDF-SHA256(共享秘密||PSK, salt, info "tunnel-c2s-v2"/"tunnel-s2c-v2")。
+//           临时私钥在派生完会话密钥后即丢弃。
 //   数据帧: [u16 BE 长度][24 字节 nonce][密文]
-//           明文 = [u16 填充长度][0-255 字节随机填充][载荷]
-//   认证成功后服务端回一个载荷为 "READY" 的数据帧；目标连不上则回 "ERROR"。
+//           明文 = [u16 填充长度][0-255 字节随机填充][载荷]，用 v2 会话密钥加密。
+//   目标连不上时服务端回载荷为 "ERROR" 的帧（认证密钥加密）。
 package tunnel
 
 import (
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -30,19 +38,51 @@ const (
 	RelayChunk    = 32768 // 转发时单帧最大载荷（留足填充+tag 空间，帧总长 < 65535）
 )
 
-// deriveKeys 与服务端一致：HKDF-SHA256，IKM=PSK，salt=每连接随机 16 字节。
-func deriveKeys(psk, salt []byte) (c2s, s2c []byte) {
+// deriveAuthKey 认证密钥：HKDF-SHA256，IKM=PSK，salt=每连接随机 16 字节，info "tunnel-auth-v2"。
+func deriveAuthKey(psk, salt []byte) []byte {
+	out := make([]byte, 32)
+	r := hkdf.New(sha256.New, psk, salt, []byte("tunnel-auth-v2"))
+	if _, err := io.ReadFull(r, out); err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// deriveSessionKeys 会话密钥：HKDF-SHA256，IKM=共享秘密||PSK，salt=认证帧里的 salt，
+// info 分别为 tunnel-c2s-v2 / tunnel-s2c-v2。
+func deriveSessionKeys(shared, psk, salt []byte) (c2s, s2c []byte) {
+	ikm := make([]byte, 0, len(shared)+len(psk))
+	ikm = append(ikm, shared...)
+	ikm = append(ikm, psk...)
 	c2s = make([]byte, 32)
 	s2c = make([]byte, 32)
-	r := hkdf.New(sha256.New, psk, salt, []byte("tunnel-c2s-v1"))
+	r := hkdf.New(sha256.New, ikm, salt, []byte("tunnel-c2s-v2"))
 	if _, err := io.ReadFull(r, c2s); err != nil {
 		panic(err)
 	}
-	r = hkdf.New(sha256.New, psk, salt, []byte("tunnel-s2c-v1"))
+	r = hkdf.New(sha256.New, ikm, salt, []byte("tunnel-s2c-v2"))
 	if _, err := io.ReadFull(r, s2c); err != nil {
 		panic(err)
 	}
 	return c2s, s2c
+}
+
+// generateECDHKeypair 生成一对 X25519 临时密钥，返回私钥和公钥字节（32 字节）。
+func generateECDHKeypair() (*ecdh.PrivateKey, []byte, error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	return priv, priv.PublicKey().Bytes(), nil
+}
+
+// ecdhShared 用己方私钥和对方公钥字节算共享秘密（32 字节）。
+func ecdhShared(priv *ecdh.PrivateKey, pubBytes []byte) ([]byte, error) {
+	pub, err := ecdh.X25519().NewPublicKey(pubBytes)
+	if err != nil {
+		return nil, err
+	}
+	return priv.ECDH(pub)
 }
 
 func aeadEncrypt(key, plaintext []byte) (nonce, ct []byte, err error) {
@@ -71,33 +111,65 @@ type authData struct {
 	Ts   int64  `json:"ts"`
 	Host string `json:"host"`
 	Port int    `json:"port"`
+	ECDH string `json:"ecdh"` // base64 编码的客户端 X25519 临时公钥（32 字节）
 }
 
-// BuildAuthPacket 构造认证包。返回：完整包体（[u16 长度][salt][nonce][密文]）、
-// 客户端->服务端会话密钥、服务端->客户端会话密钥。
-func BuildAuthPacket(psk []byte, host string, port int) (packet, c2s, s2c []byte, err error) {
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		return nil, nil, nil, err
+type readyData struct {
+	T    string `json:"t"`
+	ECDH string `json:"ecdh"` // base64 编码的服务端 X25519 临时公钥（32 字节）
+}
+
+// BuildAuthPacket 构造 v2 认证包。返回：完整包体
+// （[u16 总长][u8 key_id 长度][key_id][salt][nonce][密文]）、认证密钥、
+// 客户端临时私钥（DialTunnel 收到 READY 后用它派生会话密钥，然后丢弃）、salt。
+func BuildAuthPacket(psk []byte, keyID, host string, port int) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
+	if len(keyID) < 1 || len(keyID) > 64 {
+		return nil, nil, nil, nil, errors.New("key_id length must be 1-64")
 	}
-	c2s, s2c = deriveKeys(psk, salt)
-	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port}
+	cPriv, cPub, err := generateECDHKeypair()
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	salt = make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	authKey = deriveAuthKey(psk, salt)
+	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub)}
 	pt, err := json.Marshal(a)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	nonce, ct, err := aeadEncrypt(c2s, pt)
+	nonce, ct, err := aeadEncrypt(authKey, pt)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	body := make([]byte, 0, 16+24+len(ct))
+	body := make([]byte, 0, 1+len(keyID)+16+24+len(ct))
+	body = append(body, byte(len(keyID)))
+	body = append(body, []byte(keyID)...)
 	body = append(body, salt...)
 	body = append(body, nonce...)
 	body = append(body, ct...)
 	out := make([]byte, 2, 2+len(body))
 	binary.BigEndian.PutUint16(out, uint16(len(body)))
 	out = append(out, body...)
-	return out, c2s, s2c, nil
+	return out, authKey, cPriv, salt, nil
+}
+
+// ParseReady 解析 READY 帧的明文（认证密钥解密后的 JSON），返回服务端临时公钥字节。
+func ParseReady(payload []byte) ([]byte, error) {
+	var r readyData
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return nil, errors.New("ready bad json")
+	}
+	if r.T != "ready" {
+		return nil, errors.New("ready bad type")
+	}
+	sPub, err := base64.StdEncoding.DecodeString(r.ECDH)
+	if err != nil || len(sPub) != 32 {
+		return nil, errors.New("ready bad ecdh")
+	}
+	return sPub, nil
 }
 
 // BuildDataFrame 生成一个带随机填充的数据帧（与服务端一致）。
