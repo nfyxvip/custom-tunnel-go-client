@@ -112,14 +112,16 @@ geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 
 
 `tunnel-browser.exe`：启动隧道代理后打开一个内嵌浏览器窗口（系统 WebView2 /
 Edge 引擎，不用另外下载 Chromium，不用再配 Firefox / Chrome 的代理）。
-WebView2 只认 Windows 系统代理，所以浏览器版会强制打开系统代理
-（与 `client.yaml` 里 `system_proxy` 的值无关），关闭最后一个窗口时恢复原来的
-系统代理。起始页是内置搜索页（Google 搜索框 + 常用链接 + 查出口 IP）。
+只有内置浏览器走代理：代理地址只通过 `--proxy-server` 传给这一个
+WebView2 实例（`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`），不改 Windows
+系统代理；电脑里的其他软件和其他浏览器一律不受影响。
+（旧版本是强制开系统代理的；`-unproxy` 是清理旧版残留用的。）
+起始页是内置搜索页（Google 搜索框 + 常用链接 + 查出口 IP）。
 
 窗口自带工具栏（HTML 注入，Shadow DOM）：后退 / 前进 / 刷新 / 主页 /
 地址栏（输入网址回车跳转，不是网址当 Google 搜索）/ 新窗口。
 新窗口是同进程的第二个 webview 窗口（同样带工具栏、同样走隧道）；
-关掉最后一个窗口时程序退出并恢复系统代理。
+关掉最后一个窗口时程序退出。
 
 浏览器版是全局代理模式：所有公网流量都走隧道，不按 `client.yaml` 的
 域名/geoip/geosite 规则直连（只保留 CIDR 内网段直连），

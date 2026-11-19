@@ -1,17 +1,20 @@
 // 自定义加密隧道 - 浏览器内置版（Windows）
 // 用法：
 //   tunnel-browser.exe -config client.yaml          启动隧道 + 内嵌浏览器
-//   tunnel-browser.exe -config client.yaml -unproxy  只清除 Windows 系统代理，不启动
-// 双击即用：先启动 SOCKS5 + HTTP 代理，再把 Windows 系统代理指向本客户端，
-// 最后打开一个内嵌浏览器窗口（系统 WebView2 / Edge 引擎，不用另外下载 Chromium）。
-// WebView2 走 Windows 系统代理，所以浏览器流量自动进隧道。
+//   tunnel-browser.exe -config client.yaml -unproxy  只清除旧版本残留的 Windows 系统代理，不启动
+// 双击即用：先启动 SOCKS5 + HTTP 代理，再打开一个内嵌浏览器窗口
+// （系统 WebView2 / Edge 引擎，不用另外下载 Chromium）。
+// 只有内置浏览器走代理：代理地址只通过 --proxy-server 传给这一个
+// WebView2 实例（WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS），不改 Windows
+// 系统代理；电脑里的其他软件和其他浏览器一律不受影响。
+// （旧版本是强制开系统代理的；-unproxy 就是用来清掉旧版本可能残留的系统代理。）
 //
 // 与普通客户端不同，浏览器版是全局代理模式：所有公网流量都走隧道，
 // 不按 client.yaml 的域名/geoip/geosite 规则直连（避免 ping0.cc 这类检测
 // 看到“多出口 US+CN”）。只保留 CIDR 规则（内网地址直连：隧道服务端够不着
 // 用户的局域网，而且内网 IP 不参与指纹检测）。
-// 关闭最后一个浏览器窗口即退出并恢复原来的系统代理。不要先关后面的控制台
-// 窗口，否则进程被强行结束，系统代理来不及恢复（可用 -unproxy 清除）。
+// 关闭最后一个浏览器窗口即退出。不用先关后面的控制台窗口，
+// 否则进程被强行结束（系统代理本来就没动过，所以没什么要恢复的）。
 //
 // 浏览器窗口自带工具栏（地址栏 + 后退/前进/刷新/主页/新窗口），
 // 并做了指纹伪装：时区 America/Los_Angeles、语言 en-US、UA 与引擎版本一致。
@@ -58,7 +61,7 @@ button{padding:12px 22px;font-size:16px;border:0;border-radius:8px;background:#4
 <body>
 <h1>隧道浏览器</h1>
 <p>流量全部经加密隧道出境（出口为隧道服务器）；内网地址直连。<br>
-关闭所有窗口即退出隧道并恢复原来的系统代理。</p>
+只内置浏览器走隧道，不改系统代理；关闭所有窗口即退出隧道。</p>
 <form action="https://www.google.com/search" method="get">
 <input type="text" name="q" placeholder="Google 搜索…" autofocus>
 <button type="submit">搜索</button>
@@ -287,13 +290,28 @@ const toolbarJS = `(function () {
   } catch (e) {}
   }
   // DOM 就绪后再注入；若已就绪则立即注入。
-  if (document.readyState === 'loading' || !document.documentElement) {
-    document.addEventListener('DOMContentLoaded', inject);
-    // 兜底：DOMContentLoaded 万一没触发（如 about:blank），300ms 后再试一次。
-    setTimeout(inject, 300);
-  } else {
+  // 注意：只靠 DOMContentLoaded 不够——有的页面（如 Google）导航后该事件的
+  // 时序和 documentElement 的出现时机不稳定，工具栏会再次消失。
+  // 所以用多重保障：DOMContentLoaded + load + pageshow + MutationObserver
+  //（等 documentElement 出现）+ 每 800ms 自检一次（被人/页面删了也能补回来）。
+  function ensure() {
+    try {
+      if (document.getElementById('__tunnel_tb_host')) return;
+    } catch (e) { return; }
+    if (document.readyState === 'loading' || !document.documentElement) return;
     inject();
   }
+  document.addEventListener('DOMContentLoaded', ensure);
+  window.addEventListener('load', ensure);
+  window.addEventListener('pageshow', ensure);
+  if (typeof MutationObserver !== 'undefined') {
+    try {
+      var mo = new MutationObserver(function () { ensure(); });
+      mo.observe(document, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+  setInterval(ensure, 800);
+  ensure();
 })();`
 
 // windowsMu / windows 追踪所有打开的浏览器窗口。
@@ -360,7 +378,7 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.SetOutput(os.Stderr)
 	cfgPath := flag.String("config", "client.yaml", "path to client config file (YAML)")
-	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy and exit")
+	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy left by older versions and exit")
 	flag.Parse()
 
 	if *unproxy {
@@ -369,16 +387,6 @@ func main() {
 		}
 		log.Printf("system proxy cleared")
 		return
-	}
-
-	// WebView2 附加浏览器参数：语言 en-US（影响 navigator.language 和
-	// Accept-Language 请求头）。WebView2 启动时读取该环境变量，
-	// 必须在创建第一个 webview 之前设置。
-	const browserArgs = "--lang=en-US"
-	if cur := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); cur != "" {
-		os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", cur+" "+browserArgs)
-	} else {
-		os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", browserArgs)
 	}
 
 	cfg, err := tunnel.LoadConfig(*cfgPath)
@@ -406,15 +414,34 @@ func main() {
 		}()
 	}
 
-	// 浏览器版强制开系统代理：WebView2 只认系统代理，不开它浏览器就直连了。
-	// 与 client.yaml 里 system_proxy 的值无关；退出时恢复旧值。
+	// 只让内置浏览器走代理，不动系统代理：代理地址只通过 --proxy-server
+	// 传给这一个 WebView2 实例（WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS），
+	// 电脑里的其他软件和其他浏览器一律不受影响。
+	// 优先用 HTTP 代理；HTTP 代理关了才用 SOCKS5；两个都关了就报错退出。
+	// 监听地址里的 0.0.0.0 要换成 127.0.0.1（浏览器是从本机连过去的）。
+	// WebView2 启动时读取该环境变量，所以必须在创建第一个 webview 之前设置，
+	// 而监听地址又来自配置，因此放到 LoadConfig 和启动代理服务之后。
 	socksAddr, httpAddr := proxy.LocalProxyAddrs(bcfg.SOCKSListen, bcfg.HTTPListen)
-	oldProxy, err := proxy.SetSystemProxy(socksAddr, httpAddr)
-	if err != nil {
-		log.Fatalf("set system proxy: %v", err)
+	var proxyURL string
+	switch {
+	case httpAddr != "":
+		proxyURL = "http://" + httpAddr
+	case socksAddr != "":
+		proxyURL = "socks5://" + socksAddr
+	default:
+		log.Fatalf("no proxy listen address: set socks_listen or http_listen in config")
 	}
+	// WebView2 附加浏览器参数：语言 en-US（影响 navigator.language 和
+	// Accept-Language 请求头）+ 只对本实例生效的代理。
+	browserArgs := "--lang=en-US --proxy-server=" + proxyURL
+	if cur := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); cur != "" {
+		os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", cur+" "+browserArgs)
+	} else {
+		os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", browserArgs)
+	}
+	log.Printf("browser proxy (this WebView2 instance only, system proxy untouched): %s", proxyURL)
 
-	// 信号：Ctrl+C 时让浏览器主循环退出，走正常清理流程（恢复系统代理）。
+	// 信号：Ctrl+C 时让浏览器主循环退出，走正常清理流程。
 	var wv atomic.Value // 存放第一个 webview.WebView
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -424,8 +451,7 @@ func main() {
 		if v := wv.Load(); v != nil {
 			v.(webview.WebView).Terminate()
 		} else {
-			// 窗口还没建起来：直接恢复系统代理并退出。
-			proxy.RestoreSystemProxy(oldProxy)
+			// 窗口还没建起来：直接退出（系统代理本来就没动过，无需恢复）。
 			os.Exit(0)
 		}
 	}()
@@ -438,13 +464,12 @@ func main() {
 	log.Printf("tunnel browser started: server %s:%d (global proxy, timezone America/Los_Angeles, lang en-US)", cfg.ServerHost, cfg.ServerPort)
 	w.Run()
 
-	// 所有窗口都关了才到这里：销毁窗口、恢复系统代理再退出。
+	// 所有窗口都关了才到这里：销毁窗口再退出（系统代理本来就没动过，无需恢复）。
 	windowsMu.Lock()
 	ws := append([]webview.WebView(nil), windows...)
 	windowsMu.Unlock()
 	for _, vw := range ws {
 		vw.Destroy()
 	}
-	proxy.RestoreSystemProxy(oldProxy)
 	log.Printf("tunnel browser exited")
 }
