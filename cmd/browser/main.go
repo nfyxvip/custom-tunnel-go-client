@@ -218,6 +218,9 @@ const toolbarJS = `(function () {
   'use strict';
   // Init 脚本在 document 创建时就跑，那时 DOM 还没解析，documentElement 可能为 null。
   // 必须等 DOM 就绪再注入，否则 appendChild 会抛错、工具栏静默消失（之前 bug 的根因）。
+  // 另外：YouTube 等站发了 require-trusted-types-for 'script'，给 innerHTML 赋字符串会
+  // 直接抛 TypeError，所以工具栏必须全用 DOM API + CSSOM 搭（createElement / textContent /
+  // el.style），不能用 innerHTML，也不能用 <style>（会被站点的 style-src CSP 挡掉）。
   function inject() {
   try {
     if (window !== window.top) return; // 只在顶层页面加工具栏，不进 iframe
@@ -226,31 +229,45 @@ const toolbarJS = `(function () {
     host.id = '__tunnel_tb_host';
     host.style.cssText = 'position:fixed;top:0;left:0;right:0;height:44px;z-index:2147483647;';
     var root = host.attachShadow({ mode: 'open' });
-    root.innerHTML =
-      '<style>' +
-      '.tb{display:flex;align-items:center;gap:6px;height:44px;padding:0 8px;background:#f8f9fa;border-bottom:1px solid #dadce0;font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:14px;box-sizing:border-box}' +
-      '.tb button{flex:0 0 auto;min-width:32px;height:30px;padding:0 8px;border:1px solid #dadce0;border-radius:6px;background:#fff;color:#202124;cursor:pointer;font-size:14px}' +
-      '.tb button:hover{background:#eef2f7}' +
-      '.tb input{flex:1;min-width:0;height:30px;padding:0 10px;border:1px solid #dadce0;border-radius:6px;font-size:14px;outline:none;box-sizing:border-box;background:#fff;color:#202124}' +
-      '.tb input:focus{border-color:#4a90d9}' +
-      '</style>' +
-      '<div class="tb">' +
-      '<button id="tb-back" title="后退">&#9664;</button>' +
-      '<button id="tb-fwd" title="前进">&#9654;</button>' +
-      '<button id="tb-reload" title="刷新">&#8635;</button>' +
-      '<button id="tb-home" title="主页">&#8962;</button>' +
-      '<input id="tb-addr" type="text" placeholder="输入网址或搜索…" spellcheck="false" autocomplete="off">' +
-      '<button id="tb-go" title="前往">前往</button>' +
-      '<button id="tb-new" title="新窗口">&#65291; 新窗口</button>' +
-      '</div>';
+    function mkBtn(label, title) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.title = title;
+      b.textContent = label;
+      b.style.cssText = 'flex:0 0 auto;min-width:32px;height:30px;padding:0 8px;border:1px solid #dadce0;border-radius:6px;background:#fff;color:#202124;cursor:pointer;font-size:14px';
+      b.addEventListener('mouseover', function () { b.style.background = '#eef2f7'; });
+      b.addEventListener('mouseout', function () { b.style.background = '#fff'; });
+      return b;
+    }
+    var bar = document.createElement('div');
+    bar.style.cssText = 'display:flex;align-items:center;gap:6px;height:44px;padding:0 8px;background:#f8f9fa;border-bottom:1px solid #dadce0;font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:14px;box-sizing:border-box';
+    var back = mkBtn('\u25C0', '后退');
+    var fwd = mkBtn('\u25B6', '前进');
+    var reload = mkBtn('\u21BB', '刷新');
+    var home = mkBtn('\u2302', '主页');
+    var addr = document.createElement('input');
+    addr.id = 'tb-addr';
+    addr.type = 'text';
+    addr.placeholder = '输入网址或搜索…';
+    addr.spellcheck = false;
+    addr.autocomplete = 'off';
+    addr.style.cssText = 'flex:1;min-width:0;height:30px;padding:0 10px;border:1px solid #dadce0;border-radius:6px;font-size:14px;outline:none;box-sizing:border-box;background:#fff;color:#202124';
+    var goBtn = mkBtn('前往', '前往');
+    var newBtn = mkBtn('\uFF0B 新窗口', '新窗口');
+    bar.appendChild(back);
+    bar.appendChild(fwd);
+    bar.appendChild(reload);
+    bar.appendChild(home);
+    bar.appendChild(addr);
+    bar.appendChild(goBtn);
+    bar.appendChild(newBtn);
+    root.appendChild(bar);
     var parent = document.documentElement || document.body;
     parent.appendChild(host);
     try { document.documentElement.style.paddingTop = '44px'; } catch (e) {}
-    var $ = function (id) { return root.getElementById(id); };
-    var addr = $('tb-addr');
     var addrFocused = false;
-    addr.addEventListener('focus', function () { addrFocused = true; });
-    addr.addEventListener('blur', function () { addrFocused = false; });
+    addr.addEventListener('focus', function () { addrFocused = true; addr.style.borderColor = '#4a90d9'; });
+    addr.addEventListener('blur', function () { addrFocused = false; addr.style.borderColor = '#dadce0'; });
     function curURL() { return window.location.href || ''; }
     function showURL() {
       if (addrFocused) return;
@@ -270,14 +287,14 @@ const toolbarJS = `(function () {
       var u = norm(addr.value);
       if (u) window.location.href = u;
     }
-    $('tb-back').addEventListener('click', function () { window.history.back(); });
-    $('tb-fwd').addEventListener('click', function () { window.history.forward(); });
-    $('tb-reload').addEventListener('click', function () { window.location.reload(); });
-    $('tb-home').addEventListener('click', function () {
+    back.addEventListener('click', function () { window.history.back(); });
+    fwd.addEventListener('click', function () { window.history.forward(); });
+    reload.addEventListener('click', function () { window.location.reload(); });
+    home.addEventListener('click', function () {
       if (window.__tunnelHome) { window.__tunnelHome().catch(function () {}); }
     });
-    $('tb-go').addEventListener('click', go);
-    $('tb-new').addEventListener('click', function () {
+    goBtn.addEventListener('click', go);
+    newBtn.addEventListener('click', function () {
       if (window.__tunnelNewWindow) { window.__tunnelNewWindow().catch(function () {}); }
     });
     addr.addEventListener('keydown', function (ev) {
