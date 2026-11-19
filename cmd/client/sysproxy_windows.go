@@ -1,0 +1,189 @@
+//go:build windows
+
+// 自定义加密隧道 - Go 客户端：Windows 系统代理
+// 把当前用户的系统代理指向本客户端（SOCKS5 + HTTP），一点开关全系统生效。
+// 实现：写注册表 HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+// （ProxyEnable / ProxyServer / ProxyOverride），再调 WinINET InternetSetOption
+// 通知系统刷新。启动时保存旧值，退出时恢复；-unproxy 只清除不启动。
+package main
+
+import (
+	"fmt"
+	"log"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+const inetSettingsPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+
+const (
+	internetOptionSettingsChanged = 82
+	internetOptionRefresh         = 37
+)
+
+var wininet = windows.NewLazySystemDLL("wininet.dll")
+var procInternetSetOption = wininet.NewProc("InternetSetOptionW")
+
+func internetSetOption(option uintptr) error {
+	r, _, err := procInternetSetOption.Call(0, option, 0, 0)
+	if r == 0 {
+		if err != nil && err != syscall.Errno(0) {
+			return err
+		}
+		return fmt.Errorf("InternetSetOption failed")
+	}
+	return nil
+}
+
+// sysProxyState 启动前保存的系统代理旧值，用于退出时恢复。
+type sysProxyState struct {
+	hadEnable   bool
+	enable      uint32
+	hadServer   bool
+	server      string
+	hadOverride bool
+	override    string
+	saved       bool
+}
+
+func readProxySettings() (*sysProxyState, error) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.QUERY_VALUE)
+	if err != nil {
+		return nil, err
+	}
+	defer k.Close()
+	st := &sysProxyState{}
+	if v, _, err := k.GetIntegerValue("ProxyEnable"); err == nil {
+		st.hadEnable = true
+		st.enable = uint32(v)
+	}
+	if v, _, err := k.GetStringValue("ProxyServer"); err == nil {
+		st.hadServer = true
+		st.server = v
+	}
+	if v, _, err := k.GetStringValue("ProxyOverride"); err == nil {
+		st.hadOverride = true
+		st.override = v
+	}
+	st.saved = true
+	return st, nil
+}
+
+// setSystemProxy 设置系统代理。socksAddr / httpAddr 为本机监听地址（127.0.0.1:端口）。
+func setSystemProxy(socksAddr, httpAddr string) (*sysProxyState, error) {
+	old, err := readProxySettings()
+	if err != nil {
+		return nil, fmt.Errorf("read proxy settings: %w", err)
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
+	if err != nil {
+		return nil, err
+	}
+	defer k.Close()
+	// ProxyServer 支持按协议分开：http/https 走 HTTP 代理，socks 走 SOCKS5。
+	// 若某项没启用，用已启用那项的地址。
+	proxyServer := ""
+	if httpAddr != "" {
+		proxyServer += "http=" + httpAddr + ";https=" + httpAddr
+	}
+	if socksAddr != "" {
+		if proxyServer != "" {
+			proxyServer += ";"
+		}
+		proxyServer += "socks=" + socksAddr
+	}
+	if proxyServer == "" {
+		return nil, fmt.Errorf("no proxy address configured")
+	}
+	if err := k.SetDWordValue("ProxyEnable", 1); err != nil {
+		return nil, err
+	}
+	if err := k.SetStringValue("ProxyServer", proxyServer); err != nil {
+		return nil, err
+	}
+	// <local> 表示本地地址不走代理。
+	if err := k.SetStringValue("ProxyOverride", "<local>"); err != nil {
+		return nil, err
+	}
+	if err := internetSetOption(internetOptionSettingsChanged); err != nil {
+		log.Printf("warn: InternetSetOption(SETTINGS_CHANGED): %v", err)
+	}
+	if err := internetSetOption(internetOptionRefresh); err != nil {
+		log.Printf("warn: InternetSetOption(REFRESH): %v", err)
+	}
+	log.Printf("system proxy set: %s", proxyServer)
+	return old, nil
+}
+
+// restoreSystemProxy 恢复启动前保存的旧值。
+func restoreSystemProxy(old *sysProxyState) {
+	if old == nil || !old.saved {
+		return
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
+	if err != nil {
+		log.Printf("warn: restore proxy: %v", err)
+		return
+	}
+	defer k.Close()
+	setVal := func(name string, had bool, fn func() error) {
+		if had {
+			_ = fn()
+		} else {
+			_ = k.DeleteValue(name)
+		}
+	}
+	setVal("ProxyEnable", old.hadEnable, func() error {
+		return k.SetDWordValue("ProxyEnable", old.enable)
+	})
+	setVal("ProxyServer", old.hadServer, func() error {
+		return k.SetStringValue("ProxyServer", old.server)
+	})
+	setVal("ProxyOverride", old.hadOverride, func() error {
+		return k.SetStringValue("ProxyOverride", old.override)
+	})
+	if err := internetSetOption(internetOptionSettingsChanged); err != nil {
+		log.Printf("warn: InternetSetOption(SETTINGS_CHANGED): %v", err)
+	}
+	if err := internetSetOption(internetOptionRefresh); err != nil {
+		log.Printf("warn: InternetSetOption(REFRESH): %v", err)
+	}
+	log.Printf("system proxy restored")
+}
+
+// clearSystemProxy 直接关闭系统代理（-unproxy 用）。
+func clearSystemProxy() error {
+	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
+		return err
+	}
+	_ = internetSetOption(internetOptionSettingsChanged)
+	_ = internetSetOption(internetOptionRefresh)
+	return nil
+}
+
+// localProxyAddrs 返回适合写入系统代理的本机地址（始终用 127.0.0.1，
+// 即使监听在 0.0.0.0，系统代理也是本机在用）。
+func localProxyAddrs(socksListen, httpListen string) (socksAddr, httpAddr string) {
+	strip := func(addr string) string {
+		if addr == "" {
+			return ""
+		}
+		// "0.0.0.0:10808" -> "127.0.0.1:10808"；"127.0.0.1:10808" 不变
+		if strings.HasPrefix(addr, "0.0.0.0:") {
+			return "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+		}
+		return addr
+	}
+	return strip(socksListen), strip(httpListen)
+}
+
+var _ = unsafe.Pointer(nil)

@@ -1,0 +1,9 @@
+# 真实配置含预共享密钥（PSK），绝不进 Git。
+# 用 config.example.yaml 做模板，复制为 client.yaml 后填自己的值。
+client.yaml
+config.yaml
+# 编译产物不进 Git
+tunnel-client
+tunnel-client.exe
+bench
+bench.exe

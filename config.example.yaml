@@ -1,0 +1,57 @@
+# 自定义加密隧道 - Go 客户端配置模板
+# 用法：复制为 client.yaml，然后把占位符换成你自己的值。
+# client.yaml 含预共享密钥（PSK），不要提交到 Git（见 .gitignore）。
+#
+# 运行（Windows）：tunnel-client.exe -config client.yaml
+# 运行（Linux）：  ./tunnel-client -config client.yaml
+# 只清系统代理：  tunnel-client.exe -config client.yaml -unproxy
+
+# ---- 服务端 ----
+server_host: "cca1.655343.xyz"   # 隧道域名
+server_port: 8443                # 隧道端口
+
+# 预共享密钥：32 字节随机数，hex 编码（64 个 hex 字符）。
+# 生成方法：openssl rand -hex 32
+# 必须和服务端 config.yaml 里的 psk_hex 是同一个值。
+psk_hex: "PASTE_YOUR_64_HEX_CHARS_HERE"
+
+# ---- 本地监听 ----
+# SOCKS5 代理（Firefox 填这个）。0.0.0.0 表示局域网内其他设备也能连，
+# 127.0.0.1 只允许本机。公共 Wi-Fi 下不要用 0.0.0.0。
+socks_listen: "127.0.0.1:10808"
+# HTTP/HTTPS 代理（浏览器填 HTTP 代理用这个）。空字符串表示不启用。
+http_listen: "127.0.0.1:10809"
+
+# ---- TLS 验证 ----
+# true：验证服务端证书。ca_file 指定时用该 CA 包（随客户端附带的 cacert.pem），
+# 为空时用系统根证书。false：不验证（仅本地自签证书测试用）。
+verify_peer: true
+ca_file: "cacert.pem"
+
+# ---- 分流规则（按顺序匹配，第一条命中即生效；都不命中用 default_action）----
+# pattern 写法：
+#   "example.com"      精确匹配域名
+#   "*.example.com"    匹配 example.com 及其所有子域名
+#   ".example.com"     同上（后缀匹配）
+#   "192.168.0.0/16"   CIDR，只对 IP 目标生效
+# action: "direct"（直连，不走隧道）或 "proxy"（走隧道）。
+# DNS 策略：直连的目标用本机系统 DNS 解析；走隧道的目标把域名原样发进隧道，
+# 由服务端解析，本地不解析（不泄漏、不污染）。
+rules:
+  # 下面是示例，按你的需要改：
+  # - pattern: "*.cn"
+  #   action: "direct"
+  # - pattern: "192.168.0.0/16"
+  #   action: "direct"
+
+# 默认动作：都不匹配时走隧道（proxy）或直连（direct）。
+default_action: "proxy"
+
+# ---- 系统代理（仅 Windows）----
+# true：启动时自动把 Windows 系统代理指向本客户端，退出时恢复旧值。
+# false：不碰系统设置，自己在浏览器里填代理地址。
+system_proxy: false
+
+# ---- 超时（秒）----
+dial_timeout_sec: 10   # TCP 建连超时
+setup_timeout_sec: 30  # 建隧道总时限（TLS 握手 + 认证 + 等 READY）

@@ -1,0 +1,85 @@
+// 自定义加密隧道 - Go 客户端
+// 用法：
+//   tunnel-client -config client.yaml          启动 SOCKS5 + HTTP 代理
+//   tunnel-client -config client.yaml -unproxy  只清除 Windows 系统代理，不启动
+// 配置全在 YAML 里（见 config.example.yaml），不用改代码。
+//   SOCKS5（默认 127.0.0.1:10808）+ HTTP/HTTPS 代理（默认 127.0.0.1:10809）
+//   分流：按域名/IP 段决定走隧道还是直连；直连用本机 DNS，走隧道由服务端解析。
+//   系统代理（Windows，可开关）、局域网监听（0.0.0.0，可开关）。
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+
+	"tunnel-client/tunnel"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.SetOutput(os.Stderr)
+	cfgPath := flag.String("config", "client.yaml", "path to client config file (YAML)")
+	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy and exit")
+	flag.Parse()
+
+	if *unproxy {
+		if err := clearSystemProxy(); err != nil {
+			log.Fatalf("clear system proxy: %v", err)
+		}
+		log.Printf("system proxy cleared")
+		return
+	}
+
+	cfg, err := tunnel.LoadConfig(*cfgPath)
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+
+	// 系统代理（Windows，可开关）：启动时设置，退出时恢复。
+	var oldProxy *sysProxyState
+	if cfg.SystemProxy {
+		socksAddr, httpAddr := localProxyAddrs(cfg.SOCKSListen, cfg.HTTPListen)
+		oldProxy, err = setSystemProxy(socksAddr, httpAddr)
+		if err != nil {
+			log.Fatalf("set system proxy: %v", err)
+		}
+	}
+
+	// 信号：Ctrl+C / 终止时恢复系统代理再退出。
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		log.Printf("shutting down...")
+		if oldProxy != nil {
+			restoreSystemProxy(oldProxy)
+		}
+		os.Exit(0)
+	}()
+
+	var wg sync.WaitGroup
+	if cfg.SOCKSListen != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := serveSOCKS5(cfg, cfg.SOCKSListen); err != nil {
+				log.Fatalf("socks5: %v", err)
+			}
+		}()
+	}
+	if cfg.HTTPListen != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := serveHTTPProxy(cfg, cfg.HTTPListen); err != nil {
+				log.Fatalf("http proxy: %v", err)
+			}
+		}()
+	}
+	log.Printf("tunnel client (go) started: server %s:%d", cfg.ServerHost, cfg.ServerPort)
+	wg.Wait()
+}
