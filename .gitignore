@@ -2,8 +2,8 @@
 # 用 config.example.yaml 做模板，复制为 client.yaml 后填自己的值。
 client.yaml
 config.yaml
-# 编译产物不进 Git
-tunnel-client
-tunnel-client.exe
-bench
-bench.exe
+# 编译产物不进 Git（只排除根目录下的二进制，cmd/bench 是源码要进库）
+/tunnel-client
+/tunnel-client.exe
+/bench
+/bench.exe
