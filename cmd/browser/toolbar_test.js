@@ -124,7 +124,7 @@ function runToolbar(js, opts) {
     fireMutation() { if (moCallback) moCallback(); },
     runIntervals() { intervals.slice().forEach(fn => fn()); },
     host() { return doc.getElementById('__tunnel_tb_host'); },
-    paddingTop() { return html.style.paddingTop; },
+    paddingBottom() { return html.style.paddingBottom; },
   };
 }
 
@@ -139,7 +139,7 @@ TRUSTED_TYPES = true;
 {
   const t = runToolbar(oldJS, { url: 'https://www.youtube.com/', readyState: 'complete' });
   t.fireDOMContentLoaded(); t.runIntervals();
-  check('A 旧代码在 YouTube(Trusted Types)下注入失败（复现 bug）', !t.host() && !t.paddingTop(), 'host=' + !!t.host() + ' paddingTop=' + t.paddingTop());
+  check('A 旧代码在 YouTube(Trusted Types)下注入失败（复现 bug）', !t.host() && !t.paddingBottom(), 'host=' + !!t.host() + ' paddingBottom=' + t.paddingBottom());
 }
 // B：新代码 + Trusted Types（YouTube）→ 应成功
 TRUSTED_TYPES = true;
@@ -148,7 +148,7 @@ TRUSTED_TYPES = true;
   t.fireDOMContentLoaded(); t.runIntervals();
   const h = t.host();
   check('B 新代码在 YouTube 下工具栏出现', !!h, 'host missing');
-  check('B 新代码在 YouTube 下 paddingTop=44px', t.paddingTop() === '44px', 'paddingTop=' + t.paddingTop());
+  check('B 新代码在 YouTube 下 paddingBottom=44px', t.paddingBottom() === '44px', 'paddingBottom=' + t.paddingBottom());
   if (h) {
     const bar = h._shadow && h._shadow.children[0];
     check('B 工具栏有 7 个子节点（4按钮+地址栏+2按钮）', bar && bar.children.length === 7, 'children=' + (bar && bar.children.length));
@@ -163,7 +163,7 @@ TRUSTED_TYPES = false;
 {
   const t = runToolbar(newJS, { url: 'about:blank', readyState: 'complete' });
   check('C 新代码在普通页面（无 CSP）下工具栏出现', !!t.host());
-  check('C 新代码在普通页面下 paddingTop=44px', t.paddingTop() === '44px');
+  check('C 新代码在普通页面下 paddingBottom=44px', t.paddingBottom() === '44px');
 }
 // D：自愈——页面删掉 host 后，ensure interval 能补回来
 TRUSTED_TYPES = true;
@@ -176,7 +176,7 @@ TRUSTED_TYPES = true;
     check('D 模拟页面删节点后 host 消失', !t.host());
     t.runIntervals(); // 触发 ensure 自检
     check('D ensure 自检把工具栏补回来了', !!t.host());
-    check('D 补回来后 paddingTop 仍在', t.paddingTop() === '44px');
+    check('D 补回来后 paddingBottom 仍在', t.paddingBottom() === '44px');
   }
 }
 // E：导航模拟——起始页（无 CSP）→ YouTube（Trusted Types），每页都是新 document
@@ -187,7 +187,7 @@ TRUSTED_TYPES = false;
   TRUSTED_TYPES = true;
   const t2 = runToolbar(newJS, { url: 'https://www.youtube.com/', readyState: 'complete' });
   check('E 导航到 YouTube 后工具栏出现', !!t2.host());
-  check('E 导航到 YouTube 后 paddingTop=44px', t2.paddingTop() === '44px');
+  check('E 导航到 YouTube 后 paddingBottom=44px', t2.paddingBottom() === '44px');
 }
 // F：新代码里不再有 innerHTML / <style>（静态检查；先去掉 // 注释行再查，避免注释里的说明词误报）
 const codeOnly = newJS.split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');

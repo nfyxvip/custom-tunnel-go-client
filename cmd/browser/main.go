@@ -227,7 +227,7 @@ const toolbarJS = `(function () {
     if (document.getElementById('__tunnel_tb_host')) return; // 已注入
     var host = document.createElement('div');
     host.id = '__tunnel_tb_host';
-    host.style.cssText = 'position:fixed;top:0;left:0;right:0;height:44px;z-index:2147483647;';
+    host.style.cssText = 'position:fixed;bottom:0;left:0;right:0;height:44px;z-index:2147483647;';
     var root = host.attachShadow({ mode: 'open' });
     function mkBtn(label, title) {
       var b = document.createElement('button');
@@ -264,14 +264,14 @@ const toolbarJS = `(function () {
     root.appendChild(bar);
     var parent = document.documentElement || document.body;
     parent.appendChild(host);
-    try { document.documentElement.style.paddingTop = '44px'; } catch (e) {}
-    // 全屏时工具栏会盖住视频的一部分：进全屏就把工具栏藏起来并去掉顶边距，
+    try { document.documentElement.style.paddingBottom = '44px'; } catch (e) {}
+    // 全屏时工具栏会盖住视频的一部分：进全屏就把工具栏藏起来并去掉底边距，
     // 退出全屏再恢复。host 只是 display:none（没删掉），ensure() 的自检不会重复注入。
     function syncFullscreen() {
       var isFs = false;
       try { isFs = !!document.fullscreenElement; } catch (e) {}
       host.style.display = isFs ? 'none' : '';
-      try { document.documentElement.style.paddingTop = isFs ? '0px' : '44px'; } catch (e) {}
+      try { document.documentElement.style.paddingBottom = isFs ? '0px' : '44px'; } catch (e) {}
     }
     document.addEventListener('fullscreenchange', syncFullscreen);
     document.addEventListener('webkitfullscreenchange', syncFullscreen);
