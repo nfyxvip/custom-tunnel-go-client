@@ -50,9 +50,31 @@ pattern 写法：
 | `*.example.com` | 匹配 example.com 及其所有子域名 |
 | `.example.com` | 同上（后缀匹配） |
 | `192.168.0.0/16` | CIDR，只对 IP 目标生效 |
+| `geosite:CN` | 目标域名在中国域名清单里（见下面 GeoSite 说明） |
 | `geoip:CN` | 目标 IP 在中国分配的地址段内（见下面 GeoIP 说明） |
 
 action：`direct`（直连，不走隧道）或 `proxy`（走隧道）。
+
+## GeoSite 分流（`geosite:CN`）
+
+直接按域名匹配，不用解析、不用 DoH，比 `geoip:CN` 快。数据是 v2fly
+domain-list-community（release 20261118141523 的 `dlc.dat_plain.yml`）
+的 `cn` 分类，共 6760 条：domain（后缀）6713 条、full（精确）44 条、
+regexp 3 条；keyword 型在该版本 cn 分类里是 0 条。
+以紧凑二进制形式嵌在程序里（`tunnel/geosite_cn.bin`，约 88 KB），
+suffix/full 查二分搜索，regexp 只有 3 条直接匹配。
+
+- **只对域名生效**：IP 目标一律不命中（GeoSite 只管域名），落到下一条规则。
+- **不用 DoH**：`geosite:CN` 不解析域名、不查 IP，DoH 挂了也不影响；
+  所以放 `geoip:CN` 前面——清单里的域名直接命中，省一次 DNS 查询。
+- **匹配语义与 V2Ray 的 geosite:cn 一致**：domain 型按标签后缀匹配
+  （`baidu.com` 命中 `www.baidu.com`，`notbaidu.com` 不命中）；
+  full 型只精确命中；regexp 型按 Go regexp 匹配。
+  清单里的 `@ads/@cn/@telemetry` 等属性标记已去掉，plain `geosite:CN`
+  不过滤属性。
+- **和 geoip:CN 的分工**：geosite 管“域名在清单里”的国内站（快），
+  geoip 管“域名不在清单里、但解析出的 IP 在中国”的兜底（慢一次 DoH）。
+  两个都配上，国内直连最全。
 
 ## GeoIP 分流（`geoip:CN`）
 

@@ -124,6 +124,11 @@ rules:
     action: "direct"
   - pattern: "127.0.0.0/8"
     action: "direct"
+  # GeoSite 分流：目标域名在中国域名清单（GeoSite:CN，6760 条，见 README）
+  # 里就直连。直接按域名匹配，不用解析、不用 DoH，比 geoip:CN 快，所以放
+  # 在 geoip:CN 前面；geoip:CN 是兜底（域名不在清单里时，再按解析出的 IP 判）。
+  - pattern: "geosite:CN"
+    action: "direct"
   # GeoIP 分流：目标 IP 在中国分配的地址段内就直连（不用一个个列域名）。
   # 域名目标要先解析成 IP（走 DoH，见下面 geoip_doh），所以放域名规则后面
   # ——前面的域名规则命中了就不用查 DNS，快；这里是兜底的国内直连。

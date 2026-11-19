@@ -12,11 +12,19 @@ import (
 
 // Route 返回目标 host 的路由动作："proxy" 或 "direct"。
 // host 可能是域名或 IP 字面量（不带方括号）。
-// geoip:CN 规则：IP 目标直接查内置 CN 段；域名目标先用 DoH 解析（有缓存），
-// DoH 失败/超时时该规则视为不匹配，落到下一条规则/默认动作，绝不阻塞连接。
+// geosite:CN 规则：直接按域名查内置中国域名清单，不解析、不走 DoH，
+// 不命中就落到下一条规则；geoip:CN 规则：IP 目标直接查内置 CN 段；域名目标
+// 先用 DoH 解析（有缓存），DoH 失败/超时时该规则视为不匹配，落到下一条
+// 规则/默认动作，绝不阻塞连接。
 func (c *Config) Route(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	for _, r := range c.Rules {
+		if cc, ok := parseGeoSitePattern(r.Pattern); ok {
+			if c.matchGeoSite(cc, h) {
+				return r.Action
+			}
+			continue
+		}
 		if cc, ok := parseGeoIPPattern(r.Pattern); ok {
 			if c.matchGeoIP(cc, h) {
 				return r.Action
@@ -28,6 +36,30 @@ func (c *Config) Route(host string) string {
 		}
 	}
 	return c.DefaultAction
+}
+
+// parseGeoSitePattern 解析 "geosite:CN" 形式的规则，返回国家代码（大写）。
+// 不是 geosite 规则时返回 ok=false。
+func parseGeoSitePattern(pattern string) (string, bool) {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	if !strings.HasPrefix(p, "geosite:") {
+		return "", false
+	}
+	cc := strings.ToUpper(strings.TrimSpace(p[len("geosite:"):]))
+	if cc == "" {
+		return "", false
+	}
+	return cc, true
+}
+
+// matchGeoSite 判断域名是否属于指定国家的域名清单。
+// 目前只内置了 CN 数据；其他国家无数据，一律视为不匹配。
+// 直接按域名匹配，不解析、不走 DoH；IP 目标一律不匹配（GeoSite 只管域名）。
+func (c *Config) matchGeoSite(cc, host string) bool {
+	if cc != "CN" {
+		return false
+	}
+	return MatchGeositeCN(host)
 }
 
 // parseGeoIPPattern 解析 "geoip:CN" 形式的规则，返回国家代码（大写）。
