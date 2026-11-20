@@ -80,7 +80,7 @@ type Config struct {
 
 	// pool：v3 复用连接池（懒创建，切节点时丢弃重建）。
 	pool   *Pool      `yaml:"-"`
-	poolMu sync.Mutex `yaml:"-"`
+	poolMu *sync.Mutex `yaml:"-"`
 
 	psk   []byte         `yaml:"-"`
 	geoip *geoIPResolver `yaml:"-"`
@@ -222,6 +222,7 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		return nil, err
 	}
 	cfg.mu = &sync.RWMutex{}
+	cfg.poolMu = &sync.Mutex{}
 	if cfg.SOCKSListen == "" && cfg.HTTPListen == "" {
 		return nil, errors.New("at least one of socks_listen / http_listen is required")
 	}
