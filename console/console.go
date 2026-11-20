@@ -24,15 +24,16 @@ var indexHTML []byte
 
 // Server 本地控制台。
 type Server struct {
-	cfg   *tunnel.Config
-	pm    *proxy.Manager
-	addr  string
-	start time.Time
+	cfg      *tunnel.Config
+	pm       *proxy.Manager
+	addr     string
+	start    time.Time
+	shutdown func() // main 传入的优雅退出函数（恢复系统代理后退出进程）
 }
 
 // New 新建控制台（不启动）。
-func New(cfg *tunnel.Config, pm *proxy.Manager, addr string) *Server {
-	return &Server{cfg: cfg, pm: pm, addr: addr, start: time.Now()}
+func New(cfg *tunnel.Config, pm *proxy.Manager, addr string, shutdown func()) *Server {
+	return &Server{cfg: cfg, pm: pm, addr: addr, start: time.Now(), shutdown: shutdown}
 }
 
 // Serve 启动控制台 HTTP 服务（阻塞到出错）。
@@ -43,6 +44,8 @@ func (s *Server) Serve() error {
 	mux.HandleFunc("/api/server", s.handleSwitchServer)
 	mux.HandleFunc("/api/proxy", s.handleProxy)
 	mux.HandleFunc("/api/test", s.handleTest)
+	mux.HandleFunc("/api/exit", s.handleExit)
+	mux.HandleFunc("/api/cleanup-browser", s.handleCleanupBrowser)
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return err
@@ -173,6 +176,41 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		"ms":     time.Since(start).Milliseconds(),
 		"server": s.cfg.ActiveServerName(),
 	})
+}
+
+// handleExit 退出客户端（升级前先彻底关掉旧客户端就点这个）：
+// 恢复系统代理后退出进程。响应先发出去，再在新 goroutine 里退出，
+// 避免响应没发完进程就没了。
+func (s *Server) handleExit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		log.Printf("console: exit requested, shutting down")
+		if s.shutdown != nil {
+			s.shutdown()
+		}
+	}()
+}
+
+// handleCleanupBrowser 清理浏览器版残留（WebView2 老进程问题）：
+// 杀掉 tunnel-browser.exe 和 msedgewebview2.exe，再删 %APPDATA%\tunnel-browser.exe。
+// 仅 Windows 有效；浏览器版升级后打不开网页时点这个，再重开浏览器。
+func (s *Server) handleCleanupBrowser(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	out, err := cleanupBrowserLeftovers()
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	log.Printf("console: browser cleanup done: %s", out)
+	writeJSON(w, map[string]any{"ok": true, "detail": out})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

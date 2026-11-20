@@ -55,19 +55,24 @@ func main() {
 		}
 	}
 
+	// 优雅退出：恢复系统代理再退出。信号处理和控制台的“退出客户端”按钮共用。
+	shutdown := func() {
+		log.Printf("shutting down...")
+		pm.Disable()
+		os.Exit(0)
+	}
+
 	// 信号：Ctrl+C / 终止时恢复系统代理再退出。
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigCh
-		log.Printf("shutting down...")
-		pm.Disable()
-		os.Exit(0)
+		shutdown()
 	}()
 
 	// 本地控制台（Web 界面）：默认 127.0.0.1:10810，配置 console_listen: "off" 可关闭。
 	if cfg.ConsoleListen != "" && cfg.ConsoleListen != "off" {
-		cs := console.New(cfg, pm, cfg.ConsoleListen)
+		cs := console.New(cfg, pm, cfg.ConsoleListen, shutdown)
 		go func() {
 			if err := cs.Serve(); err != nil {
 				log.Printf("console: %v", err)

@@ -64,6 +64,15 @@
     <div class="test-result" id="testResult"></div>
     <p class="note">测试会经当前线路访问 api.ipify.org，返回出口 IP；失败会显示原因。切换线路后建议先测一下再用。</p>
   </div>
+
+  <div class="card">
+    <h2>维护</h2>
+    <button class="big-btn off" id="exitBtn" onclick="exitClient()">退出客户端</button>
+    <div class="msg">升级换新版前点这个：彻底关掉客户端（同时恢复系统代理），再替换 exe 文件。</div>
+    <div style="height:10px"></div>
+    <button class="big-btn off" id="cleanupBtn" onclick="cleanupBrowser()">清理浏览器残留</button>
+    <div class="msg" id="cleanupMsg">浏览器版升级后打不开网页时点这个：杀掉残留的 tunnel-browser.exe 和 msedgewebview2.exe 进程，删掉 %APPDATA%\tunnel-browser.exe，再重开浏览器。只在 Windows 上有效。</div>
+  </div>
 </div>
 
 <script>
@@ -162,6 +171,41 @@ async function testNode() {
     }
   } catch (e) {
     out.innerHTML = '<span class="bad">测试失败：' + e + '</span>';
+  }
+  btn.disabled = false;
+}
+
+async function exitClient() {
+  if (!confirm('确定要退出客户端吗？系统代理会恢复到之前的状态。')) return;
+  const btn = document.getElementById('exitBtn');
+  btn.disabled = true;
+  btn.textContent = '正在退出…';
+  try {
+    await fetch('/api/exit', { method: 'POST' });
+  } catch (e) {
+    // 进程退出后连接会断，报错是正常的。
+  }
+  btn.textContent = '客户端已退出，可以替换 exe 文件了';
+}
+
+async function cleanupBrowser() {
+  const btn = document.getElementById('cleanupBtn');
+  const msg = document.getElementById('cleanupMsg');
+  btn.disabled = true;
+  msg.textContent = '正在清理…';
+  msg.className = 'msg';
+  try {
+    const r = await fetch('/api/cleanup-browser', { method: 'POST' });
+    const d = await r.json();
+    if (d.ok) {
+      msg.textContent = '清理完成：' + (d.detail || '') + '。现在可以重开浏览器了。';
+    } else {
+      msg.textContent = '清理失败：' + (d.error || '未知错误');
+      msg.className = 'msg err';
+    }
+  } catch (e) {
+    msg.textContent = '清理失败：' + e;
+    msg.className = 'msg err';
   }
   btn.disabled = false;
 }
