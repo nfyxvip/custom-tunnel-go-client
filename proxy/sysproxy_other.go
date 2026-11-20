@@ -6,6 +6,9 @@ package proxy
 
 import "log"
 
+// SystemProxySupported 系统代理是否受支持（非 Windows 为 false）。
+const SystemProxySupported = false
+
 // SysProxyState 空实现，仅为统一接口。
 type SysProxyState struct{}
 

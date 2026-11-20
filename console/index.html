@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>隧道控制台</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "Segoe UI", sans-serif; background: #f5f6fa; color: #222; margin: 0; padding: 24px 16px; }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: #888; font-size: 13px; margin: 0 0 20px; }
+  .card { background: #fff; border: 1px solid #dfe3ea; border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; color: #555; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; }
+  .label { color: #666; font-size: 14px; }
+  .value { font-size: 14px; font-weight: bold; }
+  .ok { color: #1a9e54; }
+  .bad { color: #d33; }
+  .muted { color: #999; font-weight: normal; }
+  .nodes { display: flex; flex-wrap: wrap; gap: 8px; }
+  .node-btn { padding: 10px 16px; font-size: 14px; border: 1px solid #ccc; border-radius: 8px; background: #fff; cursor: pointer; }
+  .node-btn:hover { border-color: #4a90d9; }
+  .node-btn.active { background: #4a90d9; border-color: #4a90d9; color: #fff; font-weight: bold; }
+  .node-btn:disabled { opacity: .5; cursor: wait; }
+  .big-btn { width: 100%; padding: 12px; font-size: 15px; border: 0; border-radius: 8px; cursor: pointer; }
+  .big-btn.on { background: #1a9e54; color: #fff; }
+  .big-btn.off { background: #e8e8e8; color: #333; }
+  .big-btn:disabled { opacity: .5; cursor: wait; }
+  .msg { font-size: 13px; color: #666; min-height: 18px; margin-top: 8px; }
+  .msg.err { color: #d33; }
+  .test-result { font-size: 14px; margin-top: 8px; }
+  .note { font-size: 12px; color: #999; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>隧道控制台</h1>
+  <p class="sub">TCP 自定义隧道 · 本地控制台（仅本机可访问）</p>
+
+  <div class="card">
+    <h2>当前状态</h2>
+    <div class="row"><span class="label">当前线路</span><span class="value" id="active">…</span></div>
+    <div class="row"><span class="label">系统代理</span><span class="value" id="proxy">…</span></div>
+    <div class="row"><span class="label">运行时间</span><span class="value muted" id="uptime">…</span></div>
+    <div class="row"><span class="label">控制台地址</span><span class="value muted" id="addr">…</span></div>
+  </div>
+
+  <div class="card">
+    <h2>切换线路</h2>
+    <div class="nodes" id="nodes"></div>
+    <div class="msg" id="nodeMsg"></div>
+  </div>
+
+  <div class="card">
+    <h2>系统代理</h2>
+    <button class="big-btn off" id="proxyBtn" onclick="toggleProxy()">开启系统代理</button>
+    <div class="msg" id="proxyMsg">开启后全系统流量按分流规则走隧道；关闭后恢复之前的状态。</div>
+  </div>
+
+  <div class="card">
+    <h2>测速 / 连通性</h2>
+    <button class="big-btn off" id="testBtn" onclick="testNode()">测试当前线路</button>
+    <div class="test-result" id="testResult"></div>
+    <p class="note">测试会经当前线路访问 api.ipify.org，返回出口 IP；失败会显示原因。切换线路后建议先测一下再用。</p>
+  </div>
+</div>
+
+<script>
+let state = { active: "", servers: [], proxyEnabled: false, proxySupported: true };
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/status');
+    state = await r.json();
+    document.getElementById('active').textContent = state.active || '—';
+    document.getElementById('proxy').innerHTML = state.proxySupported
+      ? (state.proxyEnabled ? '<span class="ok">已开启</span>' : '<span class="bad">已关闭</span>')
+      : '<span class="muted">当前系统不支持</span>';
+    document.getElementById('uptime').textContent = state.uptime || '—';
+    document.getElementById('addr').textContent = state.consoleAddr || '—';
+    const btn = document.getElementById('proxyBtn');
+    btn.textContent = state.proxyEnabled ? '关闭系统代理' : '开启系统代理';
+    btn.className = 'big-btn ' + (state.proxyEnabled ? 'on' : 'off');
+    btn.disabled = !state.proxySupported;
+    const box = document.getElementById('nodes');
+    box.innerHTML = '';
+    state.servers.forEach(name => {
+      const b = document.createElement('button');
+      b.className = 'node-btn' + (name === state.active ? ' active' : '');
+      b.textContent = name;
+      b.onclick = () => switchNode(name);
+      box.appendChild(b);
+    });
+  } catch (e) {
+    document.getElementById('nodeMsg').textContent = '控制台连接失败：' + e;
+    document.getElementById('nodeMsg').className = 'msg err';
+  }
+}
+
+async function switchNode(name) {
+  const msg = document.getElementById('nodeMsg');
+  msg.textContent = '正在切换到 ' + name + '…';
+  msg.className = 'msg';
+  document.querySelectorAll('.node-btn').forEach(b => b.disabled = true);
+  try {
+    const r = await fetch('/api/server', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const d = await r.json();
+    if (d.ok) {
+      msg.textContent = '已切换到 ' + name + '，新连接将走这条线路。';
+    } else {
+      msg.textContent = '切换失败：' + (d.error || '未知错误');
+      msg.className = 'msg err';
+    }
+  } catch (e) {
+    msg.textContent = '切换失败：' + e;
+    msg.className = 'msg err';
+  }
+  await refresh();
+}
+
+async function toggleProxy() {
+  const msg = document.getElementById('proxyMsg');
+  const want = !state.proxyEnabled;
+  msg.textContent = want ? '正在开启…' : '正在关闭…';
+  msg.className = 'msg';
+  document.getElementById('proxyBtn').disabled = true;
+  try {
+    const r = await fetch('/api/proxy', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: want })
+    });
+    const d = await r.json();
+    if (d.ok) {
+      msg.textContent = want ? '系统代理已开启。' : '系统代理已关闭，已恢复之前的状态。';
+    } else {
+      msg.textContent = '操作失败：' + (d.error || '未知错误');
+      msg.className = 'msg err';
+    }
+  } catch (e) {
+    msg.textContent = '操作失败：' + e;
+    msg.className = 'msg err';
+  }
+  await refresh();
+}
+
+async function testNode() {
+  const btn = document.getElementById('testBtn');
+  const out = document.getElementById('testResult');
+  btn.disabled = true;
+  out.innerHTML = '<span class="muted">正在测试 ' + (state.active || '') + '…</span>';
+  try {
+    const r = await fetch('/api/test');
+    const d = await r.json();
+    if (d.ok) {
+      out.innerHTML = '出口 IP：<b class="ok">' + d.exitIP + '</b>　耗时 ' + d.ms + ' ms';
+    } else {
+      out.innerHTML = '<span class="bad">失败：' + (d.error || '未知错误') + '</span>';
+    }
+  } catch (e) {
+    out.innerHTML = '<span class="bad">测试失败：' + e + '</span>';
+  }
+  btn.disabled = false;
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

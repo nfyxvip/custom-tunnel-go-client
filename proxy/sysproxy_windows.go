@@ -8,7 +8,7 @@
 package proxy
 
 import (
-	"fmt"
+	"errors"
 	"log"
 	"strings"
 	"syscall"
@@ -17,6 +17,9 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
+
+// SystemProxySupported 系统代理是否受支持（Windows 为 true）。
+const SystemProxySupported = true
 
 const inetSettingsPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 

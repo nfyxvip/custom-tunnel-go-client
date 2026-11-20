@@ -41,11 +41,12 @@ var ErrTargetConnectFailed = errors.New("server: target connect failed")
 // Read 返回解密后的载荷。背压靠阻塞写天然实现：对端慢，写就堵住，
 // 快的一方随即停下来，内存不会无限增长（PHP 版曾因此爆内存）。
 func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
-	if !cfg.failover || len(cfg.servers) <= 1 {
-		return dialTunnelServer(cfg, cfg.active, host, port)
+	servers := cfg.ServersSnapshot()
+	if !cfg.FailoverEnabled() || len(servers) <= 1 {
+		return dialTunnelServer(cfg, servers[0], host, port)
 	}
 	var lastErr error
-	for _, srv := range cfg.servers {
+	for _, srv := range servers {
 		tun, err := dialTunnelServer(cfg, srv, host, port)
 		if err == nil {
 			return tun, nil
@@ -160,6 +161,9 @@ func (t *TunnelConn) Write(p []byte) (int, error) {
 }
 
 func (t *TunnelConn) Close() error { return t.conn.Close() }
+
+// SetDeadline 设置底层连接的读写时限（控制台测连通性时防卡住）。
+func (t *TunnelConn) SetDeadline(d time.Time) error { return t.conn.SetDeadline(d) }
 
 // LocalAddr / RemoteAddr 供日志与调试用。
 func (t *TunnelConn) LocalAddr() net.Addr  { return t.conn.LocalAddr() }

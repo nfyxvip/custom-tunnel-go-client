@@ -174,7 +174,14 @@ geoip_doh: "https://cloudflare-dns.com/dns-query"
 # ---- 系统代理（仅 Windows）----
 # true：启动时自动把 Windows 系统代理指向本客户端，退出时恢复旧值。
 # false：不碰系统设置，自己在浏览器里填代理地址。
+# 不管这里是 true 还是 false，本地控制台都能随时开关系统代理。
 system_proxy: false
+
+# ---- 本地控制台（Web 界面）----
+# 浏览器打开 http://127.0.0.1:10810，就能点按钮切换线路、开关系统代理、
+# 测试当前线路连通性，不用重启客户端。只监听本机，不对外暴露。
+# 设为 "off" 可关闭控制台。
+console_listen: "127.0.0.1:10810"
 
 # ---- 超时（秒）----
 dial_timeout_sec: 10   # TCP 建连超时

@@ -1,0 +1,181 @@
+// 自定义加密隧道 - Go 客户端：本地控制台（Web 界面）
+// 在本机开一个 HTTP 服务（默认 127.0.0.1:10810，只监听本机），
+// 用浏览器打开就能点按钮切换线路、开关系统代理、测连通性。
+// 不用重启客户端：切线路只改当前节点（新连接生效），开关代理直接调系统代理。
+package console
+
+import (
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"tunnel-client/proxy"
+	"tunnel-client/tunnel"
+)
+
+//go:embed index.html
+var indexHTML []byte
+
+// Server 本地控制台。
+type Server struct {
+	cfg   *tunnel.Config
+	pm    *proxy.Manager
+	addr  string
+	start time.Time
+}
+
+// New 新建控制台（不启动）。
+func New(cfg *tunnel.Config, pm *proxy.Manager, addr string) *Server {
+	return &Server{cfg: cfg, pm: pm, addr: addr, start: time.Now()}
+}
+
+// Serve 启动控制台 HTTP 服务（阻塞到出错）。
+func (s *Server) Serve() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/server", s.handleSwitchServer)
+	mux.HandleFunc("/api/proxy", s.handleProxy)
+	mux.HandleFunc("/api/test", s.handleTest)
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("console listening on %s", s.addr)
+	return http.Serve(ln, mux)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(indexHTML)
+}
+
+type statusResp struct {
+	Active         string   `json:"active"`
+	Servers        []string `json:"servers"`
+	ProxyEnabled   bool     `json:"proxyEnabled"`
+	ProxySupported bool     `json:"proxySupported"`
+	Uptime         string   `json:"uptime"`
+	ConsoleAddr    string   `json:"consoleAddr"`
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, statusResp{
+		Active:         s.cfg.ActiveServerName(),
+		Servers:        s.cfg.ServerNames(),
+		ProxyEnabled:   s.pm.IsEnabled(),
+		ProxySupported: s.pm.IsSupported(),
+		Uptime:         time.Since(s.start).Round(time.Second).String(),
+		ConsoleAddr:    s.addr,
+	})
+}
+
+type switchReq struct {
+	Name string `json:"name"`
+}
+
+func (s *Server) handleSwitchServer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req switchReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if err := s.cfg.SetActiveServer(req.Name); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	log.Printf("console: active server switched to %s", req.Name)
+	writeJSON(w, map[string]any{"ok": true, "active": s.cfg.ActiveServerName()})
+}
+
+type proxyReq struct {
+	Enabled bool `json:"enabled"`
+}
+
+func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req proxyReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if req.Enabled {
+		if err := s.pm.Enable(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	} else {
+		s.pm.Disable()
+	}
+	writeJSON(w, map[string]any{"ok": true, "proxyEnabled": s.pm.IsEnabled()})
+}
+
+// handleTest 经当前线路访问 api.ipify.org，返回出口 IP 与耗时。
+// 失败时返回 error（节点不通、目标连不上等）。
+func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	tun, err := tunnel.DialTunnel(s.cfg, "api.ipify.org", 80)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": fmt.Sprintf("dial via %s failed: %v", s.cfg.ActiveServerName(), err)})
+		return
+	}
+	defer tun.Close()
+	_ = tun.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := io.WriteString(tun, "GET / HTTP/1.0\r\nHost: api.ipify.org\r\n\r\n"); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "send request: " + err.Error()})
+		return
+	}
+	buf := make([]byte, 4096)
+	n, err := tun.Read(buf)
+	if err != nil && n == 0 {
+		writeJSON(w, map[string]any{"ok": false, "error": "read response: " + err.Error()})
+		return
+	}
+	body := string(buf[:n])
+	// 响应体在最后一个空行之后；IP 就是那一行。
+	idx := strings.LastIndex(body, "\r\n\r\n")
+	ip := strings.TrimSpace(body)
+	if idx >= 0 {
+		ip = strings.TrimSpace(body[idx+4:])
+	}
+	// 只取第一行（防多余内容）。
+	if i := strings.Index(ip, "\r"); i >= 0 {
+		ip = ip[:i]
+	}
+	if i := strings.Index(ip, "\n"); i >= 0 {
+		ip = ip[:i]
+	}
+	ip = strings.TrimSpace(ip)
+	if ip == "" || !strings.Contains(ip, ".") {
+		writeJSON(w, map[string]any{"ok": false, "error": "unexpected response: " + body})
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":     true,
+		"exitIP": ip,
+		"ms":     time.Since(start).Milliseconds(),
+		"server": s.cfg.ActiveServerName(),
+	})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
+}

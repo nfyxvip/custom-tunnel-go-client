@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"sync"
 
 	utls "github.com/refraction-networking/utls"
 	"gopkg.in/yaml.v3"
@@ -68,6 +69,10 @@ type Config struct {
 	DialTimeoutSec int  `yaml:"dial_timeout_sec"`
 	SetupTimeoutSec int `yaml:"setup_timeout_sec"` // 建隧道总时限（TLS+认证+READY），默认 30 秒
 
+	// ConsoleListen：本地控制台（Web 界面）的监听地址，默认 127.0.0.1:10810；
+	// 设为 "off" 关闭控制台。控制台只监听本机，不对外暴露。
+	ConsoleListen string `yaml:"console_listen"`
+
 	psk   []byte         `yaml:"-"`
 	geoip *geoIPResolver `yaml:"-"`
 
@@ -75,6 +80,9 @@ type Config struct {
 	servers  []*Server `yaml:"-"`
 	active   *Server   `yaml:"-"`
 	failover bool      `yaml:"-"` // 故障转移开关，默认 true；bench 压测时关掉（只测指定节点）
+
+	// mu 保护 servers / active / 顶层节点字段：控制台切节点时与 DialTunnel 并发读写。
+	mu sync.RWMutex `yaml:"-"`
 }
 
 // PSK 返回当前节点的预共享密钥（解码后）。
@@ -82,6 +90,8 @@ func (c *Config) PSK() []byte { return c.psk }
 
 // ActiveServerName 返回当前节点的名。
 func (c *Config) ActiveServerName() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if c.active != nil {
 		return c.active.Name
 	}
@@ -97,9 +107,63 @@ func (c *Config) ServerNames() []string {
 	return names
 }
 
+// ServersSnapshot 返回当前候选节点列表的快照（active 在第一位）。
+// DialTunnel 用它代替直接读 c.servers，避免与控制台切节点并发冲突。
+func (c *Config) ServersSnapshot() []*Server {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*Server, len(c.servers))
+	copy(out, c.servers)
+	return out
+}
+
+// FailoverEnabled 返回故障转移开关的当前值。
+func (c *Config) FailoverEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.failover
+}
+
+// SetActiveServer 把指定节点设为当前节点（控制台切线路用）：
+// 该节点移到候选列表第一位，active 与顶层节点字段同步更新。
+// 名字不存在时返回错误，原节点不变。
+func (c *Config) SetActiveServer(name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var target *Server
+	for i := range c.Servers {
+		if c.Servers[i].Name == name {
+			target = &c.Servers[i]
+			break
+		}
+	}
+	if target == nil {
+		return errors.New("server not found: " + name)
+	}
+	if c.active == target {
+		return nil
+	}
+	c.active = target
+	c.servers = []*Server{target}
+	for i := range c.Servers {
+		if &c.Servers[i] != target {
+			c.servers = append(c.servers, &c.Servers[i])
+		}
+	}
+	c.ServerHost, c.ServerPort, c.PSKHex, c.KeyID, c.psk = target.Host, target.Port, target.PSKHex, target.KeyID, target.psk
+	if c.CAFile == "" {
+		c.CAFile = target.CAFile
+	}
+	return nil
+}
+
 // SetFailover 开/关故障转移。关掉后 DialTunnel 只试当前节点（bench 压测指定节点时用，
 // 避免上限打满时悄悄切到另一个节点、把压测数字算到别人头上）。
-func (c *Config) SetFailover(enabled bool) { c.failover = enabled }
+func (c *Config) SetFailover(enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failover = enabled
+}
 
 func LoadConfig(path string) (*Config, error) {
 	return LoadConfigWithServer(path, "")
@@ -144,6 +208,9 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	if cfg.SetupTimeoutSec <= 0 {
 		cfg.SetupTimeoutSec = 30
+	}
+	if cfg.ConsoleListen == "" {
+		cfg.ConsoleListen = "127.0.0.1:10810"
 	}
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err

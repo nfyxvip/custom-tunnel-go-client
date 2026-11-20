@@ -6,6 +6,8 @@
 //   SOCKS5（默认 127.0.0.1:10808）+ HTTP/HTTPS 代理（默认 127.0.0.1:10809）
 //   分流：按域名/IP 段决定走隧道还是直连；直连用本机 DNS，走隧道由服务端解析。
 //   系统代理（Windows，可开关）、局域网监听（0.0.0.0，可开关）。
+//   本地控制台（Web 界面，默认 http://127.0.0.1:10810）：浏览器打开，
+//   点按钮切线路、开关系统代理、测连通性，不用重启客户端。
 // 代理服务与系统代理的实现在 proxy 包里（与浏览器内置版共用）。
 package main
 
@@ -17,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 
+	"tunnel-client/console"
 	"tunnel-client/proxy"
 	"tunnel-client/tunnel"
 )
@@ -42,12 +45,12 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	// 系统代理（Windows，可开关）：启动时设置，退出时恢复。
-	var oldProxy *proxy.SysProxyState
+	// 系统代理管理器：启动时按配置决定是否开启，控制台的按钮可随时开关，
+	// 退出时恢复 Enable() 前保存的旧值。
+	socksAddr, httpAddr := proxy.LocalProxyAddrs(cfg.SOCKSListen, cfg.HTTPListen)
+	pm := proxy.NewManager(socksAddr, httpAddr)
 	if cfg.SystemProxy {
-		socksAddr, httpAddr := proxy.LocalProxyAddrs(cfg.SOCKSListen, cfg.HTTPListen)
-		oldProxy, err = proxy.SetSystemProxy(socksAddr, httpAddr)
-		if err != nil {
+		if err := pm.Enable(); err != nil {
 			log.Fatalf("set system proxy: %v", err)
 		}
 	}
@@ -58,11 +61,19 @@ func main() {
 	go func() {
 		<-sigCh
 		log.Printf("shutting down...")
-		if oldProxy != nil {
-			proxy.RestoreSystemProxy(oldProxy)
-		}
+		pm.Disable()
 		os.Exit(0)
 	}()
+
+	// 本地控制台（Web 界面）：默认 127.0.0.1:10810，配置 console_listen: "off" 可关闭。
+	if cfg.ConsoleListen != "" && cfg.ConsoleListen != "off" {
+		cs := console.New(cfg, pm, cfg.ConsoleListen)
+		go func() {
+			if err := cs.Serve(); err != nil {
+				log.Printf("console: %v", err)
+			}
+		}()
+	}
 
 	var wg sync.WaitGroup
 	if cfg.SOCKSListen != "" {
@@ -84,5 +95,8 @@ func main() {
 		}()
 	}
 	log.Printf("tunnel client (go) started: server %s (%s:%d), failover to %v", cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, cfg.ServerNames())
+	if cfg.ConsoleListen != "" && cfg.ConsoleListen != "off" {
+		log.Printf("console: open http://%s in your browser to switch servers and toggle the system proxy", cfg.ConsoleListen)
+	}
 	wg.Wait()
 }
