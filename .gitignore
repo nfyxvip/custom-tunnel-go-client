@@ -10,3 +10,4 @@ config.yaml
 /bench
 /bench.exe
 /bench-v2
+tunnel-client-android
