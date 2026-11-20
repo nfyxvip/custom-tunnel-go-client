@@ -28,18 +28,44 @@ type TunnelConn struct {
 	Port   int
 }
 
+// ErrTargetConnectFailed 服务端回 ERROR：节点通了，但目标连不上。
+// 这是目标的问题，不是节点的问题，DialTunnel 遇到它不做故障转移。
+var ErrTargetConnectFailed = errors.New("server: target connect failed")
+
 // DialTunnel 拨通隧道（协议 v2）：uTLS 外层（模仿 Chrome ClientHello）-> 认证
 // （X25519 临时密钥交换，前向保密）-> 等 READY。
+// 多服务器时带基础故障转移：先试当前节点，连不上（TCP/TLS/认证失败）就按
+// 列表顺序试下一个节点；都连不上才报错。目标连接失败（ErrTargetConnectFailed）
+// 不转移——节点是通的，换节点也没用。故障转移关掉时（bench 压测）只试当前节点。
 // 返回的 TunnelConn 实现 io.ReadWriteCloser：Write 把数据打包成帧发走，
 // Read 返回解密后的载荷。背压靠阻塞写天然实现：对端慢，写就堵住，
 // 快的一方随即停下来，内存不会无限增长（PHP 版曾因此爆内存）。
 func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
-	tlsCfg, err := cfg.TLSConfig()
+	if !cfg.failover || len(cfg.servers) <= 1 {
+		return dialTunnelServer(cfg, cfg.active, host, port)
+	}
+	var lastErr error
+	for _, srv := range cfg.servers {
+		tun, err := dialTunnelServer(cfg, srv, host, port)
+		if err == nil {
+			return tun, nil
+		}
+		if errors.Is(err, ErrTargetConnectFailed) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// dialTunnelServer 对指定节点拨通一条隧道（DialTunnel 的单节点实现）。
+func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelConn, error) {
+	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer)
 	if err != nil {
 		return nil, err
 	}
 	d := &net.Dialer{Timeout: time.Duration(cfg.DialTimeoutSec) * time.Second}
-	raw, err := d.Dial("tcp", net.JoinHostPort(cfg.ServerHost, strconv.Itoa(cfg.ServerPort)))
+	raw, err := d.Dial("tcp", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("tcp connect: %w", err)
 	}
@@ -57,7 +83,7 @@ func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("tls handshake: %w", err)
 	}
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(cfg.PSK(), cfg.KeyID, host, port)
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, host, port)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -75,7 +101,7 @@ func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
 	}
 	if string(payload) == "ERROR" {
 		_ = conn.Close()
-		return nil, errors.New("server: target connect failed")
+		return nil, ErrTargetConnectFailed
 	}
 	sPub, err := ParseReady(payload)
 	if err != nil {
@@ -89,7 +115,7 @@ func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("ecdh: %w", err)
 	}
-	c2s, s2c := deriveSessionKeys(shared, cfg.PSK(), salt)
+	c2s, s2c := deriveSessionKeys(shared, srv.psk, salt)
 	// 建连完成：清掉时限，进转发阶段
 	_ = conn.SetDeadline(time.Time{})
 	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, Host: host, Port: port}, nil

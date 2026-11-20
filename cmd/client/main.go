@@ -25,6 +25,7 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.SetOutput(os.Stderr)
 	cfgPath := flag.String("config", "client.yaml", "path to client config file (YAML)")
+	server := flag.String("server", "", "use this server from the servers list (overrides active_server in config)")
 	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy and exit")
 	flag.Parse()
 
@@ -36,7 +37,7 @@ func main() {
 		return
 	}
 
-	cfg, err := tunnel.LoadConfig(*cfgPath)
+	cfg, err := tunnel.LoadConfigWithServer(*cfgPath, *server)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
@@ -82,6 +83,6 @@ func main() {
 			}
 		}()
 	}
-	log.Printf("tunnel client (go) started: server %s:%d", cfg.ServerHost, cfg.ServerPort)
+	log.Printf("tunnel client (go) started: server %s (%s:%d), failover to %v", cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, cfg.ServerNames())
 	wg.Wait()
 }

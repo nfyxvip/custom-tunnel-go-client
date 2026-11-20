@@ -25,12 +25,31 @@ type Rule struct {
 	Action  string `yaml:"action"`
 }
 
+// Server 一个隧道服务端节点（多服务器配置里的一项）。
+// 每个节点有自己的域名、端口、PSK；客户端按 active_server 选当前节点，
+// 连不上时按列表顺序自动试下一个（故障转移，见 DialTunnel）。
+type Server struct {
+	Name   string `yaml:"name"`
+	Host   string `yaml:"host"`
+	Port   int    `yaml:"port"`
+	PSKHex string `yaml:"psk_hex"`
+	KeyID  string `yaml:"key_id"` // v2：PSK 的标识，默认 "main"
+	CAFile string `yaml:"ca_file"` // 可选：为空时用顶层 ca_file
+
+	psk []byte `yaml:"-"`
+}
+
 // Config 客户端配置。
 type Config struct {
+	// 旧版单服务器字段（向后兼容：servers 为空时用这些）。
 	ServerHost string `yaml:"server_host"`
 	ServerPort int    `yaml:"server_port"`
 	PSKHex     string `yaml:"psk_hex"`
 	KeyID      string `yaml:"key_id"` // v2：PSK 的标识（服务端按它选 PSK），为空默认 "main"
+
+	// 多服务器：servers 为空时走上面旧版字段；非空时用这张表。
+	Servers      []Server `yaml:"servers"`
+	ActiveServer string   `yaml:"active_server"` // 当前节点名；为空时用 servers[0]
 
 	SOCKSListen string `yaml:"socks_listen"` // 如 "127.0.0.1:10808"，空表示不启用
 	HTTPListen  string `yaml:"http_listen"`  // 如 "127.0.0.1:10809"，空表示不启用
@@ -51,12 +70,45 @@ type Config struct {
 
 	psk   []byte         `yaml:"-"`
 	geoip *geoIPResolver `yaml:"-"`
+
+	// 解析后的节点（active 在第一位，其余按配置顺序，供 DialTunnel 故障转移用）。
+	servers  []*Server `yaml:"-"`
+	active   *Server   `yaml:"-"`
+	failover bool      `yaml:"-"` // 故障转移开关，默认 true；bench 压测时关掉（只测指定节点）
 }
 
-// PSK 返回解码后的预共享密钥。
+// PSK 返回当前节点的预共享密钥（解码后）。
 func (c *Config) PSK() []byte { return c.psk }
 
+// ActiveServerName 返回当前节点的名。
+func (c *Config) ActiveServerName() string {
+	if c.active != nil {
+		return c.active.Name
+	}
+	return ""
+}
+
+// ServerNames 按配置顺序返回所有节点名。
+func (c *Config) ServerNames() []string {
+	names := make([]string, 0, len(c.Servers))
+	for i := range c.Servers {
+		names = append(names, c.Servers[i].Name)
+	}
+	return names
+}
+
+// SetFailover 开/关故障转移。关掉后 DialTunnel 只试当前节点（bench 压测指定节点时用，
+// 避免上限打满时悄悄切到另一个节点、把压测数字算到别人头上）。
+func (c *Config) SetFailover(enabled bool) { c.failover = enabled }
+
 func LoadConfig(path string) (*Config, error) {
+	return LoadConfigWithServer(path, "")
+}
+
+// LoadConfigWithServer 加载配置，并用 serverName（命令行 -server）覆盖
+// active_server；serverName 为空时用配置里的 active_server，
+// 再为空时用 servers[0]。旧版单服务器配置（无 servers）不受影响。
+func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -64,12 +116,6 @@ func LoadConfig(path string) (*Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, err
-	}
-	if cfg.ServerHost == "" {
-		return nil, errors.New("server_host is required")
-	}
-	if cfg.ServerPort == 0 {
-		cfg.ServerPort = 8443
 	}
 	if cfg.SOCKSListen == "" && cfg.HTTPListen == "" {
 		return nil, errors.New("at least one of socks_listen / http_listen is required")
@@ -99,38 +145,141 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.SetupTimeoutSec <= 0 {
 		cfg.SetupTimeoutSec = 30
 	}
-	if len(cfg.PSKHex) != 64 {
-		return nil, errors.New("psk_hex must be 64 hex chars")
+	if err := cfg.resolveServers(serverName); err != nil {
+		return nil, err
 	}
-	psk, err := hex.DecodeString(cfg.PSKHex)
-	if err != nil {
-		return nil, errors.New("psk_hex is not valid hex")
-	}
-	cfg.psk = psk
-	if cfg.KeyID == "" {
-		cfg.KeyID = "main"
-	}
-	if len(cfg.KeyID) > 64 {
-		return nil, errors.New("key_id must be at most 64 chars")
-	}
+	cfg.failover = true
 	return &cfg, nil
 }
 
-// TLSConfig 按配置生成 TLS 客户端配置（uTLS：外层握手模仿 Chrome 的 ClientHello，
+// resolveServers 把 servers 列表（或旧版单服务器字段）解析成候选节点，
+// active 放第一位。旧版字段同时填进 Config 顶层，保持现有代码和日志能用。
+func (c *Config) resolveServers(serverName string) error {
+	if len(c.Servers) == 0 {
+		// 旧版单服务器配置。
+		if c.ServerHost == "" {
+			return errors.New("server_host is required")
+		}
+		if c.ServerPort == 0 {
+			c.ServerPort = 8443
+		}
+		srv, err := c.normalizeServer(Server{
+			Name:   "default",
+			Host:   c.ServerHost,
+			Port:   c.ServerPort,
+			PSKHex: c.PSKHex,
+			KeyID:  c.KeyID,
+			CAFile: c.CAFile,
+		})
+		if err != nil {
+			return err
+		}
+		c.servers = []*Server{srv}
+		c.active = srv
+		c.Servers = []Server{*srv}
+		c.ServerHost, c.ServerPort, c.PSKHex, c.KeyID, c.psk = srv.Host, srv.Port, srv.PSKHex, srv.KeyID, srv.psk
+		return nil
+	}
+	// 多服务器配置。
+	seen := make(map[string]bool, len(c.Servers))
+	for i := range c.Servers {
+		s := &c.Servers[i]
+		if s.Name == "" {
+			return errors.New("servers: name is required")
+		}
+		if seen[s.Name] {
+			return errors.New("servers: duplicate name " + s.Name)
+		}
+		seen[s.Name] = true
+		if s.Host == "" {
+			return errors.New("servers: host is required for " + s.Name)
+		}
+		norm, err := c.normalizeServer(*s)
+		if err != nil {
+			return err
+		}
+		*s = *norm
+	}
+	activeName := serverName
+	if activeName == "" {
+		activeName = c.ActiveServer
+	}
+	if activeName == "" {
+		activeName = c.Servers[0].Name
+	}
+	var active *Server
+	for i := range c.Servers {
+		if c.Servers[i].Name == activeName {
+			active = &c.Servers[i]
+			break
+		}
+	}
+	if active == nil {
+		return errors.New("active_server not found: " + activeName)
+	}
+	// 候选顺序：active 在第一位，其余按配置顺序（故障转移用）。
+	c.servers = []*Server{active}
+	for i := range c.Servers {
+		if &c.Servers[i] != active {
+			c.servers = append(c.servers, &c.Servers[i])
+		}
+	}
+	c.active = active
+	// 顶层字段填成当前节点，保持现有代码和日志能用。
+	c.ServerHost, c.ServerPort, c.PSKHex, c.KeyID, c.psk = active.Host, active.Port, active.PSKHex, active.KeyID, active.psk
+	if c.CAFile == "" {
+		c.CAFile = active.CAFile
+	}
+	return nil
+}
+
+// normalizeServer 补默认值并解码 PSK：端口默认 8443，key_id 默认 "main"，
+// ca_file 为空时用顶层 ca_file；psk_hex 必须是 64 个 hex 字符。
+func (c *Config) normalizeServer(s Server) (*Server, error) {
+	if s.Port == 0 {
+		s.Port = 8443
+	}
+	if s.KeyID == "" {
+		s.KeyID = "main"
+	}
+	if len(s.KeyID) > 64 {
+		return nil, errors.New("key_id must be at most 64 chars")
+	}
+	if s.CAFile == "" {
+		s.CAFile = c.CAFile
+	}
+	if len(s.PSKHex) != 64 {
+		return nil, errors.New("psk_hex must be 64 hex chars")
+	}
+	psk, err := hex.DecodeString(s.PSKHex)
+	if err != nil {
+		return nil, errors.New("psk_hex is not valid hex")
+	}
+	s.psk = psk
+	return &s, nil
+}
+
+// TLSConfig 按当前节点生成 TLS 客户端配置（uTLS：外层握手模仿 Chrome 的 ClientHello，
 // 见 tunnel.go 的 DialTunnel）。verify_peer=false 时跳过验证（仅本地自签测试用）。
 // verify_peer=true 且 ca_file 指定时，用该 CA 包做根证书；
 // ca_file 为空时用系统根证书。
 func (c *Config) TLSConfig() (*utls.Config, error) {
+	return c.active.tlsConfig(c.VerifyPeer)
+}
+
+// tlsConfig 按本节点生成 TLS 客户端配置：ServerName 用本节点的 host，
+// CA 用本节点的 ca_file（为空时用系统根证书）。
+func (s *Server) tlsConfig(verifyPeer bool) (*utls.Config, error) {
 	t := &utls.Config{
-		ServerName: c.ServerHost,
+		ServerName: s.Host,
 		MinVersion: utls.VersionTLS12,
 	}
-	if !c.VerifyPeer {
+	if !verifyPeer {
 		t.InsecureSkipVerify = true
 		return t, nil
 	}
-	if c.CAFile != "" {
-		pem, err := os.ReadFile(c.CAFile)
+	if s.CAFile != "" {
+		pem, err := os.ReadFile(s.CAFile)
 		if err != nil {
 			return nil, err
 		}

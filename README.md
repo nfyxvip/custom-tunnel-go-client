@@ -114,7 +114,19 @@ geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 
 
 见 `config.example.yaml`，每项都有中文注释。关键项：
 
-- `server_host` / `server_port`：隧道服务端地址。
+- `servers`：服务端节点列表。每个节点有自己的 `name`（唯一）、`host`、
+  `port`、`psk_hex`、`key_id`；`ca_file` 可按节点单独指定，为空时用全局的。
+  不同节点的 PSK 不同，各自和对应服务端 config.yaml 里同一 key_id 的值一致。
+- `active_server`：当前用的节点名；为空时用 `servers[0]`。
+  换节点有两种办法：改 `active_server` 后重启，或启动时加 `-server <名字>`
+  临时覆盖（例如 `tunnel-client.exe -config client.yaml -server friend-vps`）。
+- 故障转移（基础版）：当前节点连不上（TCP/TLS/认证失败）时，客户端按
+  `servers` 列表顺序自动试下一个节点；都连不上才报错。目标连接失败
+  （服务端回 ERROR）不转移——那是目标的问题，不是节点的问题。
+  压测工具 bench 默认关掉故障转移，只测指定节点，避免上限打满时悄悄
+  切到另一个节点、把数字算到别人头上。
+- 旧版单服务器配置（只有 `server_host` / `server_port` / `psk_hex` /
+  `key_id`，没有 `servers`）仍然能用，行为和原来一样。
 - `psk_hex`：预共享密钥。真实配置文件含密钥，**绝不进 Git**（见 `.gitignore`）。
 - `socks_listen` / `http_listen`：监听地址。`127.0.0.1` 只允许本机，
   `0.0.0.0` 允许局域网；空字符串表示不启用该代理。
@@ -123,6 +135,29 @@ geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 
 - `system_proxy`：Windows 系统代理开关（默认关）。
 - `geoip_doh`：GeoIP 分流查域名用的 DoH 端点（默认 Cloudflare）。
 - `dial_timeout_sec` / `setup_timeout_sec`：建连超时（秒）。
+
+## 多服务器（v3.2 起）
+
+一个客户端可以配多个隧道服务端节点（多 VPS），切换节点不用换客户端：
+
+```yaml
+servers:
+  - name: "cloudcone"
+    host: "cca1.655343.xyz"
+    port: 8443
+    psk_hex: "PASTE_CLOUDCONE_64_HEX_CHARS_HERE"
+    key_id: "main"
+  - name: "friend-vps"
+    host: "朋友 VPS 的域名"
+    port: 8443
+    psk_hex: "PASTE_FRIEND_VPS_64_HEX_CHARS_HERE"
+    key_id: "main"
+active_server: "cloudcone"
+```
+
+每台 VPS 上跑同一份服务端（二进制 + 配置），各用各的域名、证书、PSK；
+每个 VPS 的并发上限（`max_conns`）要单独压测再定（CloudCone 是 85）。
+加新节点就是往 `servers` 里加一行，客户端不用重新编译。
 
 ## 浏览器内置版（Windows，cmd/browser/）
 

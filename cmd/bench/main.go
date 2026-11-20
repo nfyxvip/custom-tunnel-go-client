@@ -24,16 +24,20 @@ import (
 func main() {
 	log.SetFlags(log.LstdFlags)
 	cfgPath := flag.String("config", "client.yaml", "path to client config file (YAML)")
+	server := flag.String("server", "", "use this server from the servers list (overrides active_server in config)")
 	n := flag.Int("n", 20, "concurrent tunnel connections")
 	target := flag.String("target", "127.0.0.1:18080", "target host:port to fetch through the tunnel")
 	path := flag.String("path", "/big.bin", "HTTP path to GET on target")
 	readyOnly := flag.Bool("ready-only", false, "only test READY (no download)")
 	flag.Parse()
 
-	cfg, err := tunnel.LoadConfig(*cfgPath)
+	cfg, err := tunnel.LoadConfigWithServer(*cfgPath, *server)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
+	// 压测只测指定节点：故障转移关掉，避免上限打满时悄悄切到另一个节点、
+	// 把数字算到别人头上。
+	cfg.SetFailover(false)
 	host, portStr, err := net.SplitHostPort(*target)
 	if err != nil {
 		log.Fatalf("bad target: %v", err)
@@ -43,8 +47,8 @@ func main() {
 		log.Fatalf("bad target port: %v", err)
 	}
 
-	fmt.Printf("bench: server %s:%d, target %s, path %s, concurrency %d, ready-only=%v\n",
-		cfg.ServerHost, cfg.ServerPort, *target, *path, *n, *readyOnly)
+	fmt.Printf("bench: server %s (%s:%d), target %s, path %s, concurrency %d, ready-only=%v\n",
+		cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, *target, *path, *n, *readyOnly)
 
 	var mu sync.Mutex
 	var readyTimes []time.Duration
