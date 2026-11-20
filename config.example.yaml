@@ -23,7 +23,7 @@ servers:
     key_id: "main"
     # ca_file: "cacert.pem"         # 本节点用的 CA 包；为空时用下面的全局 ca_file
   - name: "friend-vps"
-    host: "friend-vps.example.invalid"  # 换成你给朋友 VPS 绑的域名（等绑定后再填）
+    host: "sanfo.655343.xyz"  # 朋友 VPS 域名
     port: 8443
     psk_hex: "PASTE_FRIEND_VPS_64_HEX_CHARS_HERE"
     key_id: "main"
