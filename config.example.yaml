@@ -27,6 +27,11 @@ servers:
     port: 8443
     psk_hex: "PASTE_FRIEND_VPS_64_HEX_CHARS_HERE"
     key_id: "main"
+  - name: "lsj33"
+    host: "lsj33.yqyw.us"  # 朋友给的第二台 VPS（2026-11-20），新节点
+    port: 8443
+    psk_hex: "PASTE_LSJ33_64_HEX_CHARS_HERE"
+    key_id: "main"
 
 # 当前用的节点名；为空时用 servers[0]。
 active_server: "cloudcone"
