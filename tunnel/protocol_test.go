@@ -91,7 +91,7 @@ func TestX25519SessionKeysMatch(t *testing.T) {
 }
 
 func TestBuildAuthPacketV2(t *testing.T) {
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(testPSK, "main", "example.com", 443)
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(testPSK, "main", "example.com", 443, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,11 +119,11 @@ func TestBuildAuthPacketV2(t *testing.T) {
 }
 
 func TestBuildAuthPacketBadKeyID(t *testing.T) {
-	if _, _, _, _, err := BuildAuthPacket(testPSK, "", "example.com", 443); err == nil {
+	if _, _, _, _, err := BuildAuthPacket(testPSK, "", "example.com", 443, 0); err == nil {
 		t.Fatal("empty key_id must fail")
 	}
 	longID := string(bytes.Repeat([]byte{'x'}, 65))
-	if _, _, _, _, err := BuildAuthPacket(testPSK, longID, "example.com", 443); err == nil {
+	if _, _, _, _, err := BuildAuthPacket(testPSK, longID, "example.com", 443, 0); err == nil {
 		t.Fatal("key_id > 64 must fail")
 	}
 }
@@ -131,7 +131,7 @@ func TestBuildAuthPacketBadKeyID(t *testing.T) {
 func TestFullHandshakeRoundtrip(t *testing.T) {
 	// 完整 v2 握手模拟（只用客户端包里的函数，两边各走一遍）：
 	// 客户端建认证包 -> 服务端解析 + 回 READY -> 客户端派生会话密钥 -> 数据帧往返。
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(testPSK, "main", "example.com", 443)
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(testPSK, "main", "example.com", 443, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestFullHandshakeRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sPub2, err := ParseReady(payload)
+	sPub2, _, err := ParseReady(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,24 +191,24 @@ func TestFullHandshakeRoundtrip(t *testing.T) {
 }
 
 func TestParseReadyBad(t *testing.T) {
-	if _, err := ParseReady([]byte("not json")); err == nil {
+	if _, _, err := ParseReady([]byte("not json")); err == nil {
 		t.Fatal("bad json must fail")
 	}
-	if _, err := ParseReady([]byte(`{"t":"ready","ecdh":"!!!"}`)); err == nil {
+	if _, _, err := ParseReady([]byte(`{"t":"ready","ecdh":"!!!"}`)); err == nil {
 		t.Fatal("bad ecdh must fail")
 	}
-	if _, err := ParseReady([]byte(`{"t":"error","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err == nil {
+	if _, _, err := ParseReady([]byte(`{"t":"error","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err == nil {
 		t.Fatal("wrong type must fail")
 	}
 	// 32 字节全零公钥是合法的 base64（虽然不是有效曲线点，解析只验长度）。
-	if _, err := ParseReady([]byte(`{"t":"ready","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err != nil {
+	if _, _, err := ParseReady([]byte(`{"t":"ready","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err != nil {
 		t.Fatalf("valid ready must parse: %v", err)
 	}
 }
 
 func TestForwardSecrecyOnlyPSKCannotDecrypt(t *testing.T) {
 	// 前向保密验证：只用 PSK（+ 录下的 salt / 认证包 / 数据帧），不用临时私钥，解不出会话数据。
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(testPSK, "main", "example.com", 443)
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(testPSK, "main", "example.com", 443, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

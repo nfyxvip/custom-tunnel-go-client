@@ -73,6 +73,15 @@ type Config struct {
 	// 设为 "off" 关闭控制台。控制台只监听本机，不对外暴露。
 	ConsoleListen string `yaml:"console_listen"`
 
+	// PoolSize：v3 复用连接池大小（默认 4，范围 1-16）：客户端维持这么多条
+	// 长连接到当前节点，新目标连接在池里开流，不再每次新建 TLS 连接。
+	// 服务端不支持 v3 时自动回落到 v2 单连接，池不生效。
+	PoolSize int `yaml:"pool_size"`
+
+	// pool：v3 复用连接池（懒创建，切节点时丢弃重建）。
+	pool   *Pool      `yaml:"-"`
+	poolMu sync.Mutex `yaml:"-"`
+
 	psk   []byte         `yaml:"-"`
 	geoip *geoIPResolver `yaml:"-"`
 
@@ -89,6 +98,32 @@ type Config struct {
 
 // PSK 返回当前节点的预共享密钥（解码后）。
 func (c *Config) PSK() []byte { return c.psk }
+
+// Pool 返回当前节点的 v3 复用连接池（懒创建）。切节点时 SetActiveServer
+// 会丢弃旧池，下次调用按新节点重建。
+func (c *Config) Pool() *Pool {
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	if c.pool == nil {
+		size := c.PoolSize
+		if size <= 0 {
+			size = DefaultPoolSize
+		}
+		c.pool = newPool(c, size)
+	}
+	return c.pool
+}
+
+// resetPool 丢弃连接池（切节点时调用；旧池的连接全部关闭）。
+func (c *Config) resetPool() {
+	c.poolMu.Lock()
+	p := c.pool
+	c.pool = nil
+	c.poolMu.Unlock()
+	if p != nil {
+		p.Close()
+	}
+}
 
 // ActiveServerName 返回当前节点的名。
 func (c *Config) ActiveServerName() string {
@@ -156,6 +191,9 @@ func (c *Config) SetActiveServer(name string) error {
 	if c.CAFile == "" {
 		c.CAFile = target.CAFile
 	}
+	// 切节点：丢弃旧连接池（旧节点的长连接全部关闭），下次按新节点重建。
+	// 注意：这里持有 c.mu，resetPool 只动 poolMu，不形成锁顺序问题。
+	c.resetPool()
 	return nil
 }
 
@@ -214,6 +252,12 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	if cfg.ConsoleListen == "" {
 		cfg.ConsoleListen = "127.0.0.1:10810"
+	}
+	if cfg.PoolSize <= 0 {
+		cfg.PoolSize = DefaultPoolSize
+	}
+	if cfg.PoolSize > 16 {
+		cfg.PoolSize = 16
 	}
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err

@@ -134,13 +134,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 // 失败时返回 error（节点不通、目标连不上等）。
 func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	tun, err := tunnel.DialTunnel(s.cfg, "api.ipify.org", 80)
+	tun, err := tunnel.DialStream(s.cfg, "api.ipify.org", 80)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": fmt.Sprintf("dial via %s failed: %v", s.cfg.ActiveServerName(), err)})
 		return
 	}
 	defer tun.Close()
-	_ = tun.SetDeadline(time.Now().Add(15 * time.Second))
+	// DialStream 返回 io.ReadWriteCloser；Stream 和 TunnelConn 都有 SetDeadline，
+	// 用类型断言取到它（读超时防卡住）。
+	if sd, ok := tun.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = sd.SetDeadline(time.Now().Add(15 * time.Second))
+	}
 	if _, err := io.WriteString(tun, "GET / HTTP/1.0\r\nHost: api.ipify.org\r\n\r\n"); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "send request: " + err.Error()})
 		return

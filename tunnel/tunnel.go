@@ -19,13 +19,13 @@ import (
 
 // TunnelConn 一条已建立的隧道连接。
 type TunnelConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	keyC2S []byte // 客户端->服务端
-	keyS2C []byte // 服务端->客户端
+	conn    net.Conn
+	br      *bufio.Reader
+	keyC2S  []byte // 客户端->服务端
+	keyS2C  []byte // 服务端->客户端
 	pending []byte // 上一帧解密后还没读完的载荷
-	Host   string
-	Port   int
+	Host    string
+	Port    int
 }
 
 // ErrTargetConnectFailed 服务端回 ERROR：节点通了，但目标连不上。
@@ -84,7 +84,7 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 		_ = conn.Close()
 		return nil, fmt.Errorf("tls handshake: %w", err)
 	}
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, host, port)
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, host, port, 0)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -104,7 +104,7 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 		_ = conn.Close()
 		return nil, ErrTargetConnectFailed
 	}
-	sPub, err := ParseReady(payload)
+	sPub, _, err := ParseReady(payload)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("server: unexpected reply %q", payload)

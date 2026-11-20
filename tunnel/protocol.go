@@ -107,22 +107,25 @@ func aeadDecrypt(key, nonce, ct []byte) ([]byte, error) {
 }
 
 type authData struct {
-	T    string `json:"t"`
-	Ts   int64  `json:"ts"`
-	Host string `json:"host"`
-	Port int    `json:"port"`
-	ECDH string `json:"ecdh"` // base64 编码的客户端 X25519 临时公钥（32 字节）
+	T     string `json:"t"`
+	Ts    int64  `json:"ts"`
+	Host  string `json:"host"`
+	Port  int    `json:"port"`
+	ECDH  string `json:"ecdh"` // base64 编码的客户端 X25519 临时公钥（32 字节）
+	Proto int    `json:"proto,omitempty"` // 协议版本：v3 发 3（复用模式）；v2 不发
 }
 
 type readyData struct {
-	T    string `json:"t"`
-	ECDH string `json:"ecdh"` // base64 编码的服务端 X25519 临时公钥（32 字节）
+	T     string `json:"t"`
+	ECDH  string `json:"ecdh"` // base64 编码的服务端 X25519 临时公钥（32 字节）
+	Proto int    `json:"proto,omitempty"` // 服务端支持的协议版本：v3 服务端发 3
 }
 
-// BuildAuthPacket 构造 v2 认证包。返回：完整包体
-// （[u16 总长][u8 key_id 长度][key_id][salt][nonce][密文]）、认证密钥、
-// 客户端临时私钥（DialTunnel 收到 READY 后用它派生会话密钥，然后丢弃）、salt。
-func BuildAuthPacket(psk []byte, keyID, host string, port int) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
+// BuildAuthPacket 构造 v2/v3 认证包。proto=3 时认证帧里带 proto 字段并允许
+// host/port 为空（目标改由 v3 OPEN 帧携带）；proto=0 时与 v2 完全相同。
+// 返回：完整包体（[u16 总长][u8 key_id 长度][key_id][salt][nonce][密文]）、
+// 认证密钥、客户端临时私钥（DialTunnel 收到 READY 后用它派生会话密钥，然后丢弃）、salt。
+func BuildAuthPacket(psk []byte, keyID, host string, port, proto int) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
 	if len(keyID) < 1 || len(keyID) > 64 {
 		return nil, nil, nil, nil, errors.New("key_id length must be 1-64")
 	}
@@ -135,7 +138,7 @@ func BuildAuthPacket(psk []byte, keyID, host string, port int) (packet, authKey 
 		return nil, nil, nil, nil, err
 	}
 	authKey = deriveAuthKey(psk, salt)
-	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub)}
+	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub), Proto: proto}
 	pt, err := json.Marshal(a)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -156,20 +159,21 @@ func BuildAuthPacket(psk []byte, keyID, host string, port int) (packet, authKey 
 	return out, authKey, cPriv, salt, nil
 }
 
-// ParseReady 解析 READY 帧的明文（认证密钥解密后的 JSON），返回服务端临时公钥字节。
-func ParseReady(payload []byte) ([]byte, error) {
+// ParseReady 解析 READY 帧的明文（认证密钥解密后的 JSON），
+// 返回服务端临时公钥字节和服务端支持的协议版本（v2 服务端为 0）。
+func ParseReady(payload []byte) ([]byte, int, error) {
 	var r readyData
 	if err := json.Unmarshal(payload, &r); err != nil {
-		return nil, errors.New("ready bad json")
+		return nil, 0, errors.New("ready bad json")
 	}
 	if r.T != "ready" {
-		return nil, errors.New("ready bad type")
+		return nil, 0, errors.New("ready bad type")
 	}
 	sPub, err := base64.StdEncoding.DecodeString(r.ECDH)
 	if err != nil || len(sPub) != 32 {
-		return nil, errors.New("ready bad ecdh")
+		return nil, 0, errors.New("ready bad ecdh")
 	}
-	return sPub, nil
+	return sPub, r.Proto, nil
 }
 
 // BuildDataFrame 生成一个带随机填充的数据帧（与服务端一致）。
@@ -230,6 +234,46 @@ func ReadDataFrame(r io.Reader, key []byte) ([]byte, error) {
 		return nil, errors.New("bad pad length")
 	}
 	return pt[2+padLen:], nil
+}
+
+// ---- 协议 v3：多路复用 ----
+// 外层数据帧与 v2 完全相同，v3 只在载荷里加 5 字节流头：
+//   载荷 = [u8 帧类型][u32 BE 流 ID][帧体]
+const (
+	FrameOpen  = 0x01 // 新建流，帧体 JSON {"host":"...","port":...}
+	FrameData  = 0x02 // 流数据，帧体为原始字节
+	FrameClose = 0x03 // 优雅关闭本流，帧体为空
+	FrameReset = 0x04 // 立即中止本流（目标连不上、协议错误），帧体为空
+	FramePing  = 0x05 // 保活，帧体为空
+	FramePong  = 0x06 // 回复 PING，帧体为空
+	FrameOpenAck = 0x07 // OPEN 确认：目标已拨通，帧体为空
+)
+
+const MaxStreamsPerConn = 64 // 每条隧道连接的流上限（与服务端一致）
+
+// MuxOpenData OPEN 帧的帧体。
+type MuxOpenData struct {
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+// BuildMuxPayload 把帧类型 + 流 ID + 帧体拼成 v3 载荷（再由 BuildDataFrame 加密打包）。
+func BuildMuxPayload(typ byte, streamID uint32, body []byte) []byte {
+	out := make([]byte, 0, 5+len(body))
+	out = append(out, typ)
+	var tmp [4]byte
+	binary.BigEndian.PutUint32(tmp[:], streamID)
+	out = append(out, tmp[:]...)
+	out = append(out, body...)
+	return out
+}
+
+// ParseMuxPayload 拆 v3 载荷，返回帧类型、流 ID、帧体。
+func ParseMuxPayload(payload []byte) (typ byte, streamID uint32, body []byte, err error) {
+	if len(payload) < 5 {
+		return 0, 0, nil, errors.New("mux payload too short")
+	}
+	return payload[0], binary.BigEndian.Uint32(payload[1:5]), payload[5:], nil
 }
 
 func WriteAll(w io.Writer, b []byte) (int, error) {

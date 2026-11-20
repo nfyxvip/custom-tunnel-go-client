@@ -109,7 +109,7 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 		}
 		target = tc
 	} else {
-		tun, err := tunnel.DialTunnel(cfg, host, port)
+		tun, err := tunnel.DialStream(cfg, host, port)
 		if err != nil {
 			log.Printf("[socks] %s:%d proxy failed: %v", host, port, err)
 			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})

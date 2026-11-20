@@ -158,7 +158,7 @@ func dialByRoute(cfg *tunnel.Config, host string, port int, timeout time.Duratio
 		c, err := tunnel.DialDirect(host, port, timeout)
 		return c, route, err
 	}
-	tun, err := tunnel.DialTunnel(cfg, host, port)
+	tun, err := tunnel.DialStream(cfg, host, port)
 	if err != nil {
 		return nil, route, err
 	}
