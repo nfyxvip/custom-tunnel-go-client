@@ -8,7 +8,7 @@
 package proxy
 
 import (
-	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"syscall"
