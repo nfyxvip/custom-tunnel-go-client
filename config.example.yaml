@@ -14,7 +14,7 @@
 servers:
   - name: "cloudcone"               # 节点名（自己起，唯一）
     host: "cca1.655343.xyz"         # 隧道域名
-    port: 8443                      # 隧道端口
+    port: 443                       # 隧道端口（2026-11-20 起改走 443，s-ui 已删）
     # 预共享密钥：32 字节随机数，hex 编码（64 个 hex 字符）。
     # 生成方法：openssl rand -hex 32
     # 必须和该节点服务端 config.yaml 里同一 key_id 的 psk_hex 是同一个值。
