@@ -82,7 +82,9 @@ type Config struct {
 	failover bool      `yaml:"-"` // 故障转移开关，默认 true；bench 压测时关掉（只测指定节点）
 
 	// mu 保护 servers / active / 顶层节点字段：控制台切节点时与 DialTunnel 并发读写。
-	mu sync.RWMutex `yaml:"-"`
+	// 用指针：browserConfig() 会复制整个 Config，复制锁值会被 go vet 报错，
+	// 复制指针则两份配置共用同一把锁（它们本来就共享 servers 列表）。
+	mu *sync.RWMutex `yaml:"-"`
 }
 
 // PSK 返回当前节点的预共享密钥（解码后）。
@@ -181,6 +183,7 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
+	cfg.mu = &sync.RWMutex{}
 	if cfg.SOCKSListen == "" && cfg.HTTPListen == "" {
 		return nil, errors.New("at least one of socks_listen / http_listen is required")
 	}
