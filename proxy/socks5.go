@@ -37,6 +37,8 @@ func ServeSOCKS5(cfg *tunnel.Config, addr string) error {
 
 func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 	defer c.Close()
+	// HTTP-1 同理：握手阶段设 30 秒读时限，进转发前清掉。
+	_ = c.SetReadDeadline(time.Now().Add(proxyHeaderTimeout))
 	br := bufio.NewReader(c)
 	// 问候：VER(5) NMETHODS 方法列表
 	var hdr [2]byte
@@ -124,6 +126,7 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 		return
 	}
 	// 转发：br 里可能已缓冲了浏览器后续数据，用它做读源
+	_ = c.SetReadDeadline(time.Time{})
 	tunnel.Relay(&bufConn{Conn: c, br: br}, target)
 }
 

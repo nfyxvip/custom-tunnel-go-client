@@ -77,6 +77,7 @@
 
 <script>
 let state = { active: "", servers: [], proxyEnabled: false, proxySupported: true };
+const CONSOLE_TOKEN = "__CONSOLE_TOKEN__"; // 启动时替换成本进程的随机 token，POST 都要带它
 
 async function refresh() {
   try {
@@ -114,7 +115,7 @@ async function switchNode(name) {
   document.querySelectorAll('.node-btn').forEach(b => b.disabled = true);
   try {
     const r = await fetch('/api/server', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Console-Token': CONSOLE_TOKEN },
       body: JSON.stringify({ name })
     });
     const d = await r.json();
@@ -139,7 +140,7 @@ async function toggleProxy() {
   document.getElementById('proxyBtn').disabled = true;
   try {
     const r = await fetch('/api/proxy', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Console-Token': CONSOLE_TOKEN },
       body: JSON.stringify({ enabled: want })
     });
     const d = await r.json();
@@ -181,7 +182,7 @@ async function exitClient() {
   btn.disabled = true;
   btn.textContent = '正在退出…';
   try {
-    await fetch('/api/exit', { method: 'POST' });
+    await fetch('/api/exit', { method: 'POST', headers: { 'X-Console-Token': CONSOLE_TOKEN } });
   } catch (e) {
     // 进程退出后连接会断，报错是正常的。
   }
@@ -195,7 +196,7 @@ async function cleanupBrowser() {
   msg.textContent = '正在清理…';
   msg.className = 'msg';
   try {
-    const r = await fetch('/api/cleanup-browser', { method: 'POST' });
+    const r = await fetch('/api/cleanup-browser', { method: 'POST', headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     const d = await r.json();
     if (d.ok) {
       msg.textContent = '清理完成：' + (d.detail || '') + '。现在可以重开浏览器了。';

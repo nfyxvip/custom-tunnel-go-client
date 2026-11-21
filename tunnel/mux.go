@@ -52,6 +52,7 @@ type Stream struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	closed    atomic.Bool
+	timer     *time.Timer // SetDeadline 的定时器，干净关闭时停掉（MUX-7）
 }
 
 // Read 返回解密后的载荷。流关闭/RESET/池连接断开时返回错误。
@@ -99,6 +100,9 @@ func (s *Stream) Write(p []byte) (int, error) {
 func (s *Stream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		if s.timer != nil {
+			s.timer.Stop() // MUX-7：干净关闭后定时器不再触发 fail
+		}
 		_ = s.mc.writeFrame(FrameClose, s.id, nil)
 		s.mc.removeStream(s.id)
 		close(s.done)
@@ -118,11 +122,12 @@ func (s *Stream) SetDeadline(d time.Time) error {
 		s.fail(io.EOF)
 		return nil
 	}
-	time.AfterFunc(delay, func() { s.fail(io.EOF) })
+	s.timer = time.AfterFunc(delay, func() { s.fail(io.EOF) })
 	return nil
 }
 
-// fail 池连接断开或收到 RESET 时调用：标记关闭，唤醒正在 Read 的调用方。
+// fail 池连接断开或收到 RESET 时调用：标记关闭，唤醒正在 Read 的调用方，
+// 并从池 map 里删掉本流（MUX-7：否则过期条目一直撑大 streamCount()）。
 func (s *Stream) fail(err error) {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
@@ -134,6 +139,8 @@ func (s *Stream) fail(err error) {
 		}
 		close(s.done)
 	})
+	// 在 closeOnce 之外删 map：closeAll 先换 map 再调 fail，删空 map 是空操作。
+	s.mc.removeStream(s.id)
 }
 
 // MuxConn 一条复用隧道连接：底层是一条已认证的 TunnelConn（TLS + 会话密钥），
@@ -179,6 +186,8 @@ func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
 		_ = conn.Close()
 		return nil, 0, err
 	}
+	// CRY-1：认证密钥只用于解密 READY，派生完会话密钥即清。
+	defer zeroBytes(authKey)
 	if _, err := WriteAll(conn, packet); err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("send auth: %w", err)
@@ -213,6 +222,7 @@ func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
 		return nil, 0, fmt.Errorf("ecdh: %w", err)
 	}
 	c2s, s2c := deriveSessionKeys(shared, srv.psk, salt)
+	zeroBytes(shared) // CRY-1：共享秘密已派生进会话密钥，用完即清
 	_ = conn.SetDeadline(time.Time{})
 	tc := &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c}
 	mc := &MuxConn{
@@ -409,14 +419,16 @@ func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 // 服务端不支持 v3 时 v2only 置位，DialStream 回落到 DialTunnel（v2 单连接）。
 // v2only 10 分钟后自动清除，再试一次复用（以便服务端升级后能切回 v3）。
 type Pool struct {
-	cfg     *Config
-	size    int
-	mu      sync.Mutex
-	conns   []*MuxConn
-	v2only  bool
-	v2since time.Time
-	stop    chan struct{}
-	once    sync.Once
+	cfg        *Config
+	size       int
+	mu         sync.Mutex
+	conns      []*MuxConn
+	v2only     bool
+	v2since    time.Time
+	stop       chan struct{}
+	once       sync.Once
+	closed     bool          // Close() 后为 true，在途 refill / DialStream 不再往池里加连接
+	refillDone chan struct{} // refillLoop 退出时关闭，Close() 等它（MUX-6）
 }
 
 // v2RetryInterval v2only 标记多久后重试图复用（服务端可能已升级）。
@@ -430,7 +442,7 @@ func newPool(cfg *Config, size int) *Pool {
 	if size > 16 {
 		size = 16
 	}
-	p := &Pool{cfg: cfg, size: size, stop: make(chan struct{})}
+	p := &Pool{cfg: cfg, size: size, stop: make(chan struct{}), refillDone: make(chan struct{})}
 	go p.refillLoop()
 	return p
 }
@@ -439,6 +451,7 @@ func newPool(cfg *Config, size int) *Pool {
 func (p *Pool) refillLoop() {
 	t := time.NewTicker(poolRefillInterval)
 	defer t.Stop()
+	defer close(p.refillDone)
 	for {
 		select {
 		case <-p.stop:
@@ -466,6 +479,12 @@ func (p *Pool) refill() {
 			live = append(live, mc)
 		}
 	}
+	// MUX-6：裁掉多余的活连接，池永不超过 pool_size。
+	for len(live) > p.size {
+		excess := live[len(live)-1]
+		live = live[:len(live)-1]
+		go excess.Close()
+	}
 	need := p.size - len(live)
 	p.conns = live
 	p.mu.Unlock()
@@ -478,8 +497,14 @@ func (p *Pool) refill() {
 				return
 			}
 			p.mu.Lock()
-			p.conns = append(p.conns, mc)
-			p.mu.Unlock()
+			if !p.closed && len(p.conns) < p.size {
+				p.conns = append(p.conns, mc)
+				p.mu.Unlock()
+			} else {
+				// 池已关闭或并发补连接已把池填满：多余的关掉，不超上限。
+				p.mu.Unlock()
+				_ = mc.Close()
+			}
 		} else {
 			if errors.Is(err, ErrMuxNotSupported) {
 				p.markV2Only()
@@ -496,6 +521,22 @@ func (p *Pool) markV2Only() {
 	p.v2only = true
 	p.v2since = time.Now()
 	p.mu.Unlock()
+}
+
+// isV2Only 当前节点是否已知不支持 v3 且重试期未到（MUX-5：
+// DialStream 用它直接走 v2，不再每次先付一次复用握手）。
+// 重试期已过时清标记、返回 false，让调用方再试一次复用。
+func (p *Pool) isV2Only() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.v2only {
+		return false
+	}
+	if time.Since(p.v2since) >= v2RetryInterval {
+		p.v2only = false
+		return false
+	}
+	return true
 }
 
 // dialOne 对当前节点拨一条复用连接。
@@ -533,9 +574,13 @@ func (p *Pool) pick() *MuxConn {
 }
 
 // Close 关闭池及全部连接（只执行一次）。
+// MUX-6：先等 refillLoop 退出（在途的 refill 拨号完成后才退出），
+// 再取连接列表关闭，避免 refill 在 Close 之后又往旧池里加新连接。
 func (p *Pool) Close() {
 	p.once.Do(func() { close(p.stop) })
+	<-p.refillDone
 	p.mu.Lock()
+	p.closed = true
 	conns := p.conns
 	p.conns = nil
 	p.mu.Unlock()
@@ -550,6 +595,11 @@ func (p *Pool) Close() {
 // 返回 io.ReadWriteCloser，代理层直接当普通连接用。
 func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
 	pool := cfg.Pool()
+	// MUX-5：已知当前节点不支持 v3 且重试期未到，直接走 v2，
+	// 不再每次先拨一次复用连接（TCP+uTLS+认证）再回落。
+	if pool.isV2Only() {
+		return DialTunnel(cfg, host, port)
+	}
 	// 先看池里有没有可用的复用连接
 	if mc := pool.pick(); mc != nil {
 		if s, err := mc.openStream(host, port); err == nil {
@@ -578,9 +628,11 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 		pool.markV2Only()
 		return DialTunnel(cfg, host, port)
 	}
-	// 把新连接放进池里，再开流
+	// 把新连接放进池里，再开流；池已满或已关闭时不追加，直接用这条连接开流。
 	pool.mu.Lock()
-	pool.conns = append(pool.conns, mc)
+	if !pool.closed && len(pool.conns) < pool.size {
+		pool.conns = append(pool.conns, mc)
+	}
 	pool.mu.Unlock()
 	return mc.openStream(host, port)
 }

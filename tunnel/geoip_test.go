@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -114,9 +115,9 @@ func TestGeoIPDoHFailureFallsThrough(t *testing.T) {
 
 // TestDoHResolveAndCache：DoH JSON 解析 + 缓存（本地 httptest，不依赖外网）。
 func TestDoHResolveAndCache(t *testing.T) {
-	hits := 0
+	var hits atomic.Int32 // A 与 AAAA 并行查询，计数器必须原子（-race 曾报这里）
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
+		hits.Add(1)
 		w.Header().Set("Content-Type", "application/dns-json")
 		if strings.Contains(r.URL.RawQuery, "type=AAAA") {
 			fmt.Fprint(w, `{"Status":0,"Answer":[{"name":"example.com.","type":28,"data":"2400:3200::1"}]}`)
@@ -144,8 +145,8 @@ func TestDoHResolveAndCache(t *testing.T) {
 	if _, err := res.resolveIPs("example.com"); err != nil {
 		t.Fatalf("second resolveIPs: %v", err)
 	}
-	if hits != 2 {
-		t.Errorf("DoH requests = %d, want 2 (A+AAAA once, second call cached)", hits)
+	if hits.Load() != 2 {
+		t.Errorf("DoH requests = %d, want 2 (A+AAAA once, second call cached)", hits.Load())
 	}
 }
 

@@ -114,15 +114,15 @@ func (c *Config) Pool() *Pool {
 	return c.pool
 }
 
-// resetPool 丢弃连接池（切节点时调用；旧池的连接全部关闭）。
-func (c *Config) resetPool() {
+// takePool 丢弃连接池并返回旧池（切节点时调用）：
+// 只换指针、不关闭——关闭要等 refillLoop 退出，而 refill 可能在等 c.mu
+// 的读锁，调用方必须先放 c.mu 再关旧池，否则死锁（MUX-6）。
+func (c *Config) takePool() *Pool {
 	c.poolMu.Lock()
 	p := c.pool
 	c.pool = nil
 	c.poolMu.Unlock()
-	if p != nil {
-		p.Close()
-	}
+	return p
 }
 
 // ActiveServerName 返回当前节点的名。
@@ -166,7 +166,6 @@ func (c *Config) FailoverEnabled() bool {
 // 名字不存在时返回错误，原节点不变。
 func (c *Config) SetActiveServer(name string) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	var target *Server
 	for i := range c.Servers {
 		if c.Servers[i].Name == name {
@@ -175,9 +174,11 @@ func (c *Config) SetActiveServer(name string) error {
 		}
 	}
 	if target == nil {
+		c.mu.Unlock()
 		return errors.New("server not found: " + name)
 	}
 	if c.active == target {
+		c.mu.Unlock()
 		return nil
 	}
 	c.active = target
@@ -191,9 +192,14 @@ func (c *Config) SetActiveServer(name string) error {
 	if c.CAFile == "" {
 		c.CAFile = target.CAFile
 	}
-	// 切节点：丢弃旧连接池（旧节点的长连接全部关闭），下次按新节点重建。
-	// 注意：这里持有 c.mu，resetPool 只动 poolMu，不形成锁顺序问题。
-	c.resetPool()
+	// 切节点：丢弃旧连接池，下次按新节点重建。先放 c.mu 再关旧池：
+	// Pool.Close() 会等 refillLoop 退出，而 refill 可能在等 c.mu 的读锁，
+	// 持有 c.mu 时关池会死锁（MUX-6）。
+	oldPool := c.takePool()
+	c.mu.Unlock()
+	if oldPool != nil {
+		oldPool.Close()
+	}
 	return nil
 }
 

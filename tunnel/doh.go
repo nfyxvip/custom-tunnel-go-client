@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,9 @@ const dohTimeout = 3 * time.Second
 const (
 	dohCacheTTL    = 5 * time.Minute
 	dohNegativeTTL = 30 * time.Second
+	// maxDoHCacheEntries 缓存上限（DOH-2）：超了先淘汰过期项，
+	// 再淘汰最早过期的那条，缓存永不无限增长。
+	maxDoHCacheEntries = 1024
 )
 
 type dohCacheEntry struct {
@@ -66,12 +70,67 @@ func newGeoIPResolver(endpoint string) *geoIPResolver {
 	}
 }
 
+// isValidDomain 校验域名是否合理（DOH-1）：只允许字母数字、连字符、点，
+// 每段 1–63 字符、不以连字符开头/结尾，总长 ≤253。含 &、#、空格等字符
+// 的 host 直接拒绝，不发 DoH 查询。
+func isValidDomain(domain string) bool {
+	if len(domain) == 0 || len(domain) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// evictExpiredLocked 删掉已过期的缓存条目（调用方持有 r.mu）。
+func (r *geoIPResolver) evictExpiredLocked(now time.Time) {
+	for k, e := range r.cache {
+		if !now.Before(e.expires) {
+			delete(r.cache, k)
+		}
+	}
+}
+
+// storeLocked 写入一条缓存（调用方持有 r.mu）：先淘汰过期项，
+// 满了再淘汰最早过期的那条，保证缓存有界（DOH-2）。
+func (r *geoIPResolver) storeLocked(domain string, e dohCacheEntry, now time.Time) {
+	r.evictExpiredLocked(now)
+	if len(r.cache) >= maxDoHCacheEntries {
+		if _, ok := r.cache[domain]; !ok {
+			var oldest string
+			var oldestExp time.Time
+			for k, v := range r.cache {
+				if oldest == "" || v.expires.Before(oldestExp) {
+					oldest, oldestExp = k, v.expires
+				}
+			}
+			delete(r.cache, oldest)
+		}
+	}
+	r.cache[domain] = e
+}
+
 // resolveIPs 用 DoH 解析域名，返回去重后的 IP 列表（A + AAAA 并行查询）。
 // 缓存命中直接返回；失败返回 error（调用方把 geoip 规则当作不匹配）。
 func (r *geoIPResolver) resolveIPs(domain string) ([]net.IP, error) {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	if domain == "" {
 		return nil, errors.New("empty domain")
+	}
+	if !isValidDomain(domain) {
+		return nil, errors.New("doh: invalid domain")
 	}
 	now := time.Now()
 	r.mu.Lock()
@@ -115,10 +174,10 @@ func (r *geoIPResolver) resolveIPs(domain string) ([]net.IP, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(uniq) == 0 {
-		r.cache[domain] = dohCacheEntry{neg: true, expires: now.Add(dohNegativeTTL)}
+		r.storeLocked(domain, dohCacheEntry{neg: true, expires: now.Add(dohNegativeTTL)}, now)
 		return nil, errors.New("doh: no records")
 	}
-	r.cache[domain] = dohCacheEntry{ips: uniq, expires: now.Add(dohCacheTTL)}
+	r.storeLocked(domain, dohCacheEntry{ips: uniq, expires: now.Add(dohCacheTTL)}, now)
 	return uniq, nil
 }
 
@@ -133,7 +192,8 @@ type dohJSONResponse struct {
 
 // query 单次 DoH JSON 查询（type A 或 AAAA）。
 func (r *geoIPResolver) query(ctx context.Context, domain, qtype string) ([]net.IP, error) {
-	u := fmt.Sprintf("%s?name=%s&type=%s", r.endpoint, domain, qtype)
+	// DOH-1：域名和类型都做 URL 转义，构造的 host 不能注入额外 DoH 参数。
+	u := fmt.Sprintf("%s?name=%s&type=%s", r.endpoint, url.QueryEscape(domain), url.QueryEscape(qtype))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err

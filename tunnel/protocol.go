@@ -38,6 +38,14 @@ const (
 	RelayChunk    = 32768 // 转发时单帧最大载荷（留足填充+tag 空间，帧总长 < 65535）
 )
 
+// zeroBytes 把字节切片清零（审计 v3 CRY-1：密钥材料用完即清，
+// 与服务端 protocol.go 的 zeroBytes 一致）。
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
 // deriveAuthKey 认证密钥：HKDF-SHA256，IKM=PSK，salt=每连接随机 16 字节，info "tunnel-auth-v2"。
 func deriveAuthKey(psk, salt []byte) []byte {
 	out := make([]byte, 32)
@@ -54,6 +62,8 @@ func deriveSessionKeys(shared, psk, salt []byte) (c2s, s2c []byte) {
 	ikm := make([]byte, 0, len(shared)+len(psk))
 	ikm = append(ikm, shared...)
 	ikm = append(ikm, psk...)
+	// CRY-1：ikm 是共享秘密与 PSK 的拼接副本，用完即清。
+	defer zeroBytes(ikm)
 	c2s = make([]byte, 32)
 	s2c = make([]byte, 32)
 	r := hkdf.New(sha256.New, ikm, salt, []byte("tunnel-c2s-v2"))

@@ -89,6 +89,8 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 		_ = conn.Close()
 		return nil, err
 	}
+	// CRY-1：认证密钥只用于解密 READY，派生完会话密钥即清。
+	defer zeroBytes(authKey)
 	if _, err := WriteAll(conn, packet); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("send auth: %w", err)
@@ -117,6 +119,7 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 		return nil, fmt.Errorf("ecdh: %w", err)
 	}
 	c2s, s2c := deriveSessionKeys(shared, srv.psk, salt)
+	zeroBytes(shared) // CRY-1：共享秘密已派生进会话密钥，用完即清
 	// 建连完成：清掉时限，进转发阶段
 	_ = conn.SetDeadline(time.Time{})
 	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, Host: host, Port: port}, nil

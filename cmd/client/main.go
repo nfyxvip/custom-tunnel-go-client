@@ -78,6 +78,9 @@ func main() {
 				log.Printf("console: %v", err)
 			}
 		}()
+		// CON-1：控制台 token 只在启动时打印这一次（改状态的 POST 要带它，
+		// 控制台页面里已内嵌，浏览器打开页面直接可用；curl 等外部调用可从这里取）。
+		log.Printf("console token: %s", cs.Token())
 	}
 
 	var wg sync.WaitGroup

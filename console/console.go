@@ -5,7 +5,11 @@
 package console
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,12 +33,23 @@ type Server struct {
 	addr     string
 	start    time.Time
 	shutdown func() // main 传入的优雅退出函数（恢复系统代理后退出进程）
+	// token 本进程随机生成的控制台 token（CON-1）：所有改状态的 POST
+	// 都要带 X-Console-Token 头；页面里内嵌了它，浏览器打开页面就能用，
+	// 不用手动复制。启动时 main 会把它打印一次到日志。
+	token string
 }
 
 // New 新建控制台（不启动）。
 func New(cfg *tunnel.Config, pm *proxy.Manager, addr string, shutdown func()) *Server {
-	return &Server{cfg: cfg, pm: pm, addr: addr, start: time.Now(), shutdown: shutdown}
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return &Server{cfg: cfg, pm: pm, addr: addr, start: time.Now(), shutdown: shutdown, token: hex.EncodeToString(b[:])}
 }
+
+// Token 返回本进程的控制台 token（main 启动时打印一次到日志）。
+func (s *Server) Token() string { return s.token }
 
 // Serve 启动控制台 HTTP 服务（阻塞到出错）。
 func (s *Server) Serve() error {
@@ -51,7 +66,48 @@ func (s *Server) Serve() error {
 		return err
 	}
 	log.Printf("console listening on %s", s.addr)
-	return http.Serve(ln, mux)
+	// CON-1：读头时限 5 秒，防慢速占连接。
+	return (&http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}).Serve(ln)
+}
+
+// checkOrigin 校验 Origin/Referer 是否来自本控制台（CON-1）：
+// 同源请求、curl/本地脚本（不带 Origin）放行；其他来源的浏览器请求拒绝。
+// 这样任意网页的跨域 POST 到不了改状态的接口。
+func (s *Server) checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		origin = r.Header.Get("Referer")
+	}
+	if origin == "" {
+		return true
+	}
+	_, port, err := net.SplitHostPort(s.addr)
+	if err != nil {
+		return false
+	}
+	for _, host := range []string{"127.0.0.1", "localhost", "[::1]"} {
+		for _, scheme := range []string{"http", "https"} {
+			if origin == scheme+"://"+net.JoinHostPort(host, port) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// requireAuth 校验改状态 POST 的 token 与来源（CON-1）：
+// token 错或缺失、来源不是本控制台，一律 403。
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
+	if !s.checkOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return false
+	}
+	got := r.Header.Get("X-Console-Token")
+	if len(got) != len(s.token) || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+		http.Error(w, "forbidden: bad console token", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +116,9 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(indexHTML)
+	// CON-1：把本进程 token 内嵌进页面，JS 的 POST 会带上它。
+	// 页面只在本机浏览器打开，token 不会离开本机。
+	_, _ = w.Write(bytes.Replace(indexHTML, []byte("__CONSOLE_TOKEN__"), []byte(s.token), 1))
 }
 
 type statusResp struct {
@@ -73,6 +131,10 @@ type statusResp struct {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.checkOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	writeJSON(w, statusResp{
 		Active:         s.cfg.ActiveServerName(),
 		Servers:        s.cfg.ServerNames(),
@@ -90,6 +152,9 @@ type switchReq struct {
 func (s *Server) handleSwitchServer(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuth(w, r) {
 		return
 	}
 	var req switchReq
@@ -114,6 +179,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAuth(w, r) {
+		return
+	}
 	var req proxyReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
@@ -133,6 +201,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 // handleTest 经当前线路访问 api.ipify.org，返回出口 IP 与耗时。
 // 失败时返回 error（节点不通、目标连不上等）。
 func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
+	if !s.checkOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	start := time.Now()
 	tun, err := tunnel.DialStream(s.cfg, "api.ipify.org", 80)
 	if err != nil {
@@ -190,6 +262,9 @@ func (s *Server) handleExit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAuth(w, r) {
+		return
+	}
 	writeJSON(w, map[string]any{"ok": true})
 	go func() {
 		time.Sleep(200 * time.Millisecond)
@@ -206,6 +281,9 @@ func (s *Server) handleExit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCleanupBrowser(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuth(w, r) {
 		return
 	}
 	out, err := cleanupBrowserLeftovers()

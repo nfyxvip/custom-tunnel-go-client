@@ -39,11 +39,41 @@ func ServeHTTPProxy(cfg *tunnel.Config, addr string) error {
 	}
 }
 
+// HTTP-1：头部读取上限——单行最多 8192 字节、最多 64 个头、
+// 头部总共最多 32KB；读头部设 30 秒时限，防慢速占用 goroutine。
+const (
+	maxProxyHeaderLine  = 8192
+	maxProxyHeaders     = 64
+	maxProxyHeaderTotal = 32 * 1024
+	proxyHeaderTimeout  = 30 * time.Second
+)
+
+// readProxyLine 读一行（不含换行），行超长时报错，不做无界分配。
+func readProxyLine(br *bufio.Reader) (string, error) {
+	var sb strings.Builder
+	for {
+		frag, err := br.ReadSlice('\n')
+		sb.Write(frag)
+		if sb.Len() > maxProxyHeaderLine {
+			return "", fmt.Errorf("header line too long")
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(sb.String(), "\r\n"), nil
+	}
+}
+
 func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	defer c.Close()
+	// 读头部阶段设时限；上游拨通、进转发前清掉（长连接不受限）。
+	_ = c.SetReadDeadline(time.Now().Add(proxyHeaderTimeout))
 	br := bufio.NewReader(c)
 	// 请求行：METHOD SP TARGET SP VERSION
-	line, err := br.ReadString('\n')
+	line, err := readProxyLine(br)
 	if err != nil {
 		return
 	}
@@ -60,12 +90,15 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	if strings.EqualFold(method, "CONNECT") {
 		// 必须先把 CONNECT 的请求头读完（到空行），否则残留的头行会漏进隧道，
 		// 被目标当成请求正文，响应就错位了。
-		for {
-			l, err := br.ReadString('\n')
+		for count := 0; ; count++ {
+			if count >= maxProxyHeaders {
+				return
+			}
+			l, err := readProxyLine(br)
 			if err != nil {
 				return
 			}
-			if strings.TrimRight(l, "\r\n") == "" {
+			if l == "" {
 				break
 			}
 		}
@@ -88,6 +121,7 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 		if _, err := fmt.Fprintf(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
+		_ = c.SetReadDeadline(time.Time{})
 		tunnel.Relay(&bufConn{Conn: c, br: br}, up)
 		return
 	}
@@ -116,17 +150,21 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	defer up.Close()
 	log.Printf("[http] %s %s via %s", method, target, route)
 
-	// 读完请求头
+	// 读完请求头（数量与总大小都设上限，见 HTTP-1）。
 	var headers []string
+	headerTotal := 0
 	for {
-		l, err := br.ReadString('\n')
+		if len(headers) >= maxProxyHeaders || headerTotal > maxProxyHeaderTotal {
+			return
+		}
+		l, err := readProxyLine(br)
 		if err != nil {
 			return
 		}
-		l = strings.TrimRight(l, "\r\n")
 		if l == "" {
 			break
 		}
+		headerTotal += len(l)
 		headers = append(headers, l)
 	}
 	// 改写请求行：绝对 URI -> origin-form（path + query），其余头原样转发。
@@ -148,6 +186,7 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 		return
 	}
 	// 之后双向转发：请求体（br 里可能已缓冲一部分）-> 上游；响应 -> 浏览器
+	_ = c.SetReadDeadline(time.Time{})
 	tunnel.Relay(&bufConn{Conn: c, br: br}, up)
 }
 
