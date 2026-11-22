@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 	"gopkg.in/yaml.v3"
@@ -15,11 +16,13 @@ import (
 
 // Rule 一条分流规则：pattern 匹配目标，action 决定走直连还是走隧道。
 // pattern 写法：
-//   "example.com"       精确匹配域名
-//   "*.example.com"     匹配 example.com 及其所有子域名
-//   ".example.com"      同上（后缀匹配）
-//   "192.168.0.0/16"    CIDR，只对 IP 目标生效
-//   "geoip:CN"          目标 IP 在中国分配的地址段内（域名目标先用 DoH 解析）
+//
+//	"example.com"       精确匹配域名
+//	"*.example.com"     匹配 example.com 及其所有子域名
+//	".example.com"      同上（后缀匹配）
+//	"192.168.0.0/16"    CIDR，只对 IP 目标生效
+//	"geoip:CN"          目标 IP 在中国分配的地址段内（域名目标先用 DoH 解析）
+//
 // action: "direct"（直连）或 "proxy"（走隧道）。
 type Rule struct {
 	Pattern string `yaml:"pattern"`
@@ -34,7 +37,7 @@ type Server struct {
 	Host   string `yaml:"host"`
 	Port   int    `yaml:"port"`
 	PSKHex string `yaml:"psk_hex"`
-	KeyID  string `yaml:"key_id"` // v2：PSK 的标识，默认 "main"
+	KeyID  string `yaml:"key_id"`  // v2：PSK 的标识，默认 "main"
 	CAFile string `yaml:"ca_file"` // 可选：为空时用顶层 ca_file
 
 	psk []byte `yaml:"-"`
@@ -65,21 +68,36 @@ type Config struct {
 	// 可改成 https://dns.google/dns-query。空表示用默认值。
 	GeoIPDoH string `yaml:"geoip_doh"`
 
-	SystemProxy    bool `yaml:"system_proxy"` // Windows 才有效：设系统代理（默认关）
-	DialTimeoutSec int  `yaml:"dial_timeout_sec"`
-	SetupTimeoutSec int `yaml:"setup_timeout_sec"` // 建隧道总时限（TLS+认证+READY），默认 30 秒
+	SystemProxy     bool `yaml:"system_proxy"` // Windows 才有效：设系统代理（默认关）
+	DialTimeoutSec  int  `yaml:"dial_timeout_sec"`
+	SetupTimeoutSec int  `yaml:"setup_timeout_sec"` // 建隧道总时限（TLS+认证+READY），默认 30 秒
 
 	// ConsoleListen：本地控制台（Web 界面）的监听地址，默认 127.0.0.1:10810；
 	// 设为 "off" 关闭控制台。控制台只监听本机，不对外暴露。
 	ConsoleListen string `yaml:"console_listen"`
 
-	// PoolSize：v3 复用连接池大小（默认 4，范围 1-16）：客户端维持这么多条
+	// PoolSize：v3 复用连接池大小（默认 8，范围 1-16）：客户端维持这么多条
 	// 长连接到当前节点，新目标连接在池里开流，不再每次新建 TLS 连接。
 	// 服务端不支持 v3 时自动回落到 v2 单连接，池不生效。
 	PoolSize int `yaml:"pool_size"`
 
+	// PoolMaxAgeSec：v4.5 池连接最长存活时间（秒）。到时的连接不再接新流，
+	// 只在流走完后才关闭（正在跑的视频绝不因年龄被掐断），同时补一条新连接——
+	// 长连接跑大流量久了会被越压越慢，轮换让长时间看视频也能保持速度。
+	// 未配置默认 300；有效范围 60-3600（超出会钳住）；设为 0 关闭轮换。
+	// 用指针：不填（nil）和填 0 要区分开。
+	PoolMaxAgeSec *int `yaml:"pool_max_age_sec"`
+
+	// PoolMinSize / PoolMaxSize：v4.5 自适应池的下限/上限。
+	// pool_size 是起始大小，池会按需在 min-max 之间自动调：
+	// 需求高（流等空位或连接用到 75% 以上）每 10 秒加 1 条，
+	// 空闲（总流数不到容量 25%）连续 30 秒每 10 秒减 1 条。
+	// 默认 min 4、max 16；须满足 1 <= min <= size <= max <= 16。
+	PoolMinSize int `yaml:"pool_min_size"`
+	PoolMaxSize int `yaml:"pool_max_size"`
+
 	// pool：v3 复用连接池（懒创建，切节点时丢弃重建）。
-	pool   *Pool      `yaml:"-"`
+	pool   *Pool       `yaml:"-"`
 	poolMu *sync.Mutex `yaml:"-"`
 
 	psk   []byte         `yaml:"-"`
@@ -98,6 +116,25 @@ type Config struct {
 
 // PSK 返回当前节点的预共享密钥（解码后）。
 func (c *Config) PSK() []byte { return c.psk }
+
+// PoolMaxAge 返回池连接最长存活时间（v4.5 轮换用）；0 表示不轮换。
+// 未配置时默认 DefaultPoolMaxAgeSec 秒；配置值钳在 60-3600 秒之间。
+func (c *Config) PoolMaxAge() time.Duration {
+	if c.PoolMaxAgeSec == nil {
+		return DefaultPoolMaxAgeSec * time.Second
+	}
+	v := *c.PoolMaxAgeSec
+	if v <= 0 {
+		return 0
+	}
+	if v < 60 {
+		v = 60
+	}
+	if v > 3600 {
+		v = 3600
+	}
+	return time.Duration(v) * time.Second
+}
 
 // Pool 返回当前节点的 v3 复用连接池（懒创建）。切节点时 SetActiveServer
 // 会丢弃旧池，下次调用按新节点重建。
@@ -265,6 +302,32 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	if cfg.PoolSize > 16 {
 		cfg.PoolSize = 16
+	}
+	// v4.5 自适应上下限：未配置用默认值，钳在 1-16，并保证
+	// 1 <= min <= size <= max <= 16。
+	if cfg.PoolMinSize <= 0 {
+		cfg.PoolMinSize = DefaultPoolMinSize
+	}
+	if cfg.PoolMaxSize <= 0 {
+		cfg.PoolMaxSize = DefaultPoolMaxSize
+	}
+	if cfg.PoolMinSize < 1 {
+		cfg.PoolMinSize = 1
+	}
+	if cfg.PoolMinSize > 16 {
+		cfg.PoolMinSize = 16
+	}
+	if cfg.PoolMaxSize < 1 {
+		cfg.PoolMaxSize = 1
+	}
+	if cfg.PoolMaxSize > 16 {
+		cfg.PoolMaxSize = 16
+	}
+	if cfg.PoolMinSize > cfg.PoolSize {
+		cfg.PoolMinSize = cfg.PoolSize
+	}
+	if cfg.PoolMaxSize < cfg.PoolSize {
+		cfg.PoolMaxSize = cfg.PoolSize
 	}
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err

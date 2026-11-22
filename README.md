@@ -18,6 +18,14 @@ Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/
 - **PSK 多把 + 轮换**（v2）：`key_id` 标识用哪把 PSK，服务端可多把并存、按过期时间拒绝。
 - **Chrome TLS 指纹**（v2）：外层 TLS 用 uTLS，ClientHello 模仿 Chrome（HelloChrome_Auto），
   不再是 Go 默认的 ClientHello；证书校验行为不变（verify_peer / ca_file）。
+- **连接池复用 + 轮换 + 自适应（v3/v4.5）**：默认 8 条长连接跑多目标流，
+  不再每次新建 TLS 连接；每条连接最多活 300 秒就自动轮换（长连接跑大流量
+  久了会被越压越慢，轮换让长时间看视频也能保持速度）——超龄连接不再接
+  新流，只在流走完后才关闭，正在跑的视频绝不因年龄被掐断；整池都超龄也
+  有流时，仍会主动拨新连接顶上。池大小按需在 4–16 之间自动调（需求高每
+  10 秒加 1 条，空闲连续 30 秒每 10 秒减 1 条，服务端压力大时不扩）。
+  `pool_size`（起始 8）、`pool_min_size`（4）、`pool_max_size`（16）、
+  `pool_max_age_sec`（300，0 关闭轮换）都可在 client.yaml 里改。
 
 ## 协议 v2（与服务端逐字节一致）
 
