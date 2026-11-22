@@ -410,6 +410,31 @@ func newBrowserWindow() webview.WebView {
 	return w
 }
 
+// reexecWithEdgeSwitches 用给定的 argv（已带上 --edge-webview-switches）
+// 重起当前进程，然后父进程直接退出。重起发生在绑定端口、碰系统代理
+// 之前，所以父进程什么都不用清理。失败时只记日志并返回，让浏览器继续
+// 在本进程里跑（只剩环境变量那条通道，非管理员运行时仍能工作）。
+func reexecWithEdgeSwitches(newArgs []string) {
+	exe, err := os.Executable()
+	if err != nil {
+		exe = os.Args[0]
+	}
+	files := []*os.File{os.Stdin, os.Stdout, os.Stderr}
+	for _, f := range files {
+		if f == nil {
+			files = nil
+			break
+		}
+	}
+	attr := &os.ProcAttr{Files: files, Env: os.Environ()}
+	if _, err := os.StartProcess(exe, newArgs, attr); err != nil {
+		log.Printf("re-exec with --edge-webview-switches failed: %v; continuing without it", err)
+		return
+	}
+	log.Printf("re-launched with --edge-webview-switches (elevated WebView2 ignores the environment variable)")
+	os.Exit(0)
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.SetOutput(os.Stderr)
@@ -417,6 +442,9 @@ func main() {
 	server := flag.String("server", "", "use this server from the servers list (overrides active_server in config)")
 	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy left by older versions and exit")
 	sysproxy := flag.Bool("sysproxy", false, "also set the Windows system proxy to this browser's HTTP proxy while running (use when WebView2 ignores the per-instance proxy); restored on exit")
+	// WebView2 自己从命令行读这个参数（见下面的重起说明）；本程序不使用它的值，
+	// 但必须注册，否则重起后的子进程会在 flag.Parse() 里因为未知参数而退出。
+	flag.String("edge-webview-switches", "", "WebView2 browser switches (read by WebView2 itself from the app command line; ignored by this app)")
 	flag.Parse()
 
 	if *unproxy {
@@ -436,6 +464,31 @@ func main() {
 	bcfg := browserConfig(cfg)
 	log.Printf("browser global-proxy mode: %d CIDR rule(s) kept (LAN direct), all public traffic via tunnel", len(bcfg.Rules))
 
+	// 代理地址：优先用 HTTP 代理；HTTP 代理关了才用 SOCKS5；两个都关了就报错退出。
+	// 监听地址里的 0.0.0.0 要换成 127.0.0.1（浏览器是从本机连过去的）。
+	socksAddr, httpAddr := proxy.LocalProxyAddrs(bcfg.SOCKSListen, bcfg.HTTPListen)
+	var proxyURL string
+	switch {
+	case httpAddr != "":
+		proxyURL = "http://" + httpAddr
+	case socksAddr != "":
+		proxyURL = "socks5://" + socksAddr
+	default:
+		log.Fatalf("no proxy listen address: set socks_listen or http_listen in config")
+	}
+
+	// 以管理员身份运行时，WebView2 会忽略通过本地设备环境
+	// （WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量 / 注册表）传的
+	// 浏览器参数，只认代码里设的 AdditionalBrowserArguments，或本进程
+	// 命令行上的 --edge-webview-switches。webview_go 传给
+	// CreateCoreWebView2EnvironmentWithOptions 的是 nullptr，没法走前者，
+	// 所以这里用后者：第一次启动时带上 --edge-webview-switches 重起一次；
+	// 子进程命令行里已经带了这个参数，不再重起。重起发生在绑定任何端口
+	// 之前，所以父进程什么都不用清理，直接退出。
+	if newArgs := proxy.EdgeSwitchesArgs(proxyURL, os.Args); newArgs != nil {
+		reexecWithEdgeSwitches(newArgs)
+	}
+
 	// 先启动代理服务（用浏览器版的全局代理配置）。
 	if bcfg.SOCKSListen != "" {
 		go func() {
@@ -454,21 +507,10 @@ func main() {
 
 	// 只让内置浏览器走代理，不动系统代理：代理地址只通过 --proxy-server
 	// 传给这一个 WebView2 实例（WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS），
-	// 电脑里的其他软件和其他浏览器一律不受影响。
-	// 优先用 HTTP 代理；HTTP 代理关了才用 SOCKS5；两个都关了就报错退出。
-	// 监听地址里的 0.0.0.0 要换成 127.0.0.1（浏览器是从本机连过去的）。
-	// WebView2 启动时读取该环境变量，所以必须在创建第一个 webview 之前设置，
-	// 而监听地址又来自配置，因此放到 LoadConfig 和启动代理服务之后。
-	socksAddr, httpAddr := proxy.LocalProxyAddrs(bcfg.SOCKSListen, bcfg.HTTPListen)
-	var proxyURL string
-	switch {
-	case httpAddr != "":
-		proxyURL = "http://" + httpAddr
-	case socksAddr != "":
-		proxyURL = "socks5://" + socksAddr
-	default:
-		log.Fatalf("no proxy listen address: set socks_listen or http_listen in config")
-	}
+	// 电脑里的其他软件和其他浏览器一律不受影响。管理员运行时 WebView2
+	// 会忽略这个环境变量，所以它现在只是双保险（非管理员运行时仍生效），
+	// 真正起作用的是上面重起时带上的 --edge-webview-switches。
+	// WebView2 启动时读取该环境变量，所以必须在创建第一个 webview 之前设置。
 	// WebView2 附加浏览器参数：语言 en-US（影响 navigator.language 和
 	// Accept-Language 请求头）+ 只对本实例生效的代理。
 	browserArgs := "--lang=en-US --proxy-server=" + proxyURL
