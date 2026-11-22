@@ -854,18 +854,61 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 		pool.markV2Only()
 		return DialTunnel(cfg, host, port)
 	}
-	// 把新连接放进池里，再开流；池已满或已关闭时不追加，直接用这条连接开流。
+	// 把新连接放进池里，再开流。先清掉已死的连接再算名额：池死后 conns 里
+	// 仍占着死连接，旧代码按健康数算满时新连接进不了池、用完一次就成
+	// 孤儿——孤儿的 pingLoop 永远跑下去，服务端永不回收，2026-11-22
+	// 安卓手机就是这样占满 CloudCone 85 个名额的。实在进不了池
+	// （池已关或全是活连接）时，用完即关，不留孤儿。
 	pool.mu.Lock()
+	pool.pruneDeadLocked()
+	pooled := false
 	// v4.5：按健康连接数算名额（排水中的不占名额）。
 	if !pool.closed && pool.healthyCountLocked() < pool.size {
 		pool.conns = append(pool.conns, mc)
+		pooled = true
 	}
 	pool.mu.Unlock()
 	// v4.5：建流延迟进 EMA，超 2 秒不扩池。
 	start := time.Now()
 	s, err := mc.openStream(host, port)
-	if err == nil {
-		pool.noteLatency(time.Since(start))
+	if err != nil {
+		// 开流失败：这条连接没进池也不会再被用，立即关掉。
+		_ = mc.Close()
+		return nil, err
 	}
-	return s, err
+	pool.noteLatency(time.Since(start))
+	if pooled {
+		return s, nil
+	}
+	return &ownedStream{Stream: s, mc: mc}, nil
+}
+
+// pruneDeadLocked 从池里删掉已死的连接（调用方须持 p.mu）。
+// 只删引用，不 Close——死连接的 closeAll 早已执行过（幂等）。
+func (p *Pool) pruneDeadLocked() {
+	live := p.conns[:0]
+	for _, mc := range p.conns {
+		if mc != nil && !mc.isDead() {
+			live = append(live, mc)
+		}
+	}
+	// 清掉尾部残留引用，避免已死连接被切片尾部继续引用。
+	for i := len(live); i < len(p.conns); i++ {
+		p.conns[i] = nil
+	}
+	p.conns = live
+}
+
+// ownedStream 没进池的连接只为本流服务：流关闭时连同连接一起关闭，
+// 不留孤儿连接（DialStream 孤儿泄漏修复，2026-11-23）。
+type ownedStream struct {
+	*Stream
+	mc   *MuxConn
+	once sync.Once
+}
+
+func (s *ownedStream) Close() error {
+	err := s.Stream.Close()
+	s.once.Do(func() { _ = s.mc.Close() })
+	return err
 }

@@ -162,6 +162,29 @@ func (c *Config) takePool() *Pool {
 	return p
 }
 
+// ClosePool 关闭当前连接池并丢弃它（安卓断开时调用）：释放全部服务端
+// 名额。下次 Pool() 按需重建。多次调用安全；池不存在时是空操作。
+// 注意：只关池，不动配置本身，之后可照常用同一个 Config 重连。
+func (c *Config) ClosePool() {
+	if p := c.takePool(); p != nil {
+		p.Close()
+	}
+}
+
+// PoolStats 返回池的实时状态（安卓状态页诊断用）：live 为健康连接数，
+// size 为当前目标池大小，closed 表示池已关闭。池不存在时全为 0/false。
+func (c *Config) PoolStats() (live, size int, closed bool) {
+	c.poolMu.Lock()
+	p := c.pool
+	c.poolMu.Unlock()
+	if p == nil {
+		return 0, 0, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.healthyCountLocked(), p.size, p.closed
+}
+
 // ActiveServerName 返回当前节点的名。
 func (c *Config) ActiveServerName() string {
 	c.mu.RLock()
