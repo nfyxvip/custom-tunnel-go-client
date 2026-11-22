@@ -1,12 +1,18 @@
 // 自定义加密隧道 - 浏览器内置版（Windows）
 // 用法：
-//   tunnel-browser.exe -config client.yaml          启动隧道 + 内嵌浏览器
-//   tunnel-browser.exe -config client.yaml -unproxy  只清除旧版本残留的 Windows 系统代理，不启动
+//
+//	tunnel-browser.exe -config client.yaml          启动隧道 + 内嵌浏览器
+//	tunnel-browser.exe -config client.yaml -unproxy  只清除旧版本残留的 Windows 系统代理，不启动
+//	tunnel-browser.exe -config client.yaml -sysproxy  启动时同时设 Windows 系统代理（见下），退出时恢复
+//
 // 双击即用：先启动 SOCKS5 + HTTP 代理，再打开一个内嵌浏览器窗口
 // （系统 WebView2 / Edge 引擎，不用另外下载 Chromium）。
 // 只有内置浏览器走代理：代理地址只通过 --proxy-server 传给这一个
 // WebView2 实例（WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS），不改 Windows
 // 系统代理；电脑里的其他软件和其他浏览器一律不受影响。
+// 例外：-sysproxy 模式会同时设 Windows 系统代理（和普通客户端一样，
+// 指向本浏览器自己的 HTTP 代理），退出时恢复。给 WebView2 不认内置
+// 代理参数的机器用：它启动时读系统代理，比环境变量可靠。
 // （旧版本是强制开系统代理的；-unproxy 就是用来清掉旧版本可能残留的系统代理。）
 //
 // 与普通客户端不同，浏览器版是全局代理模式：所有公网流量都走隧道，
@@ -14,7 +20,8 @@
 // 看到“多出口 US+CN”）。只保留 CIDR 规则（内网地址直连：隧道服务端够不着
 // 用户的局域网，而且内网 IP 不参与指纹检测）。
 // 关闭最后一个浏览器窗口即退出。不用先关后面的控制台窗口，
-// 否则进程被强行结束（系统代理本来就没动过，所以没什么要恢复的）。
+// 否则进程被强行结束（默认模式下系统代理本来就没动过，所以没什么要恢复的；
+// -sysproxy 模式下被强行结束会留下系统代理，跑一次 -unproxy 就能清掉）。
 //
 // 浏览器窗口自带工具栏（地址栏 + 后退/前进/刷新/主页/新窗口），
 // 并做了指纹伪装：时区 America/Los_Angeles、语言 en-US、UA 与引擎版本一致。
@@ -89,6 +96,7 @@ button{padding:12px 22px;font-size:16px;border:0;border-radius:8px;background:#4
 //     （--lang=en-US 浏览器参数是第一道；这里是兜底，保证 JS 读到的也是 en-US。）
 //   - UA：把 navigator.userAgent 规范化成与当前引擎版本一致的干净 Chrome UA
 //     （版本号取自真实运行时，不硬编码；去掉 Edg/ 标记）。
+//
 // 注意：HTTP 请求头里的 User-Agent 不受 JS 影响，仍是 WebView2 原生的；
 // 但 ping0.cc 这类检测读的是 JS 的 navigator.userAgent，所以这里改的够用。
 const fingerprintJS = `(function () {
@@ -408,6 +416,7 @@ func main() {
 	cfgPath := flag.String("config", "client.yaml", "path to client config file (YAML)")
 	server := flag.String("server", "", "use this server from the servers list (overrides active_server in config)")
 	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy left by older versions and exit")
+	sysproxy := flag.Bool("sysproxy", false, "also set the Windows system proxy to this browser's HTTP proxy while running (use when WebView2 ignores the per-instance proxy); restored on exit")
 	flag.Parse()
 
 	if *unproxy {
@@ -468,9 +477,35 @@ func main() {
 	} else {
 		os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", browserArgs)
 	}
-	log.Printf("browser proxy (this WebView2 instance only, system proxy untouched): %s", proxyURL)
+	// -sysproxy：同时设 Windows 系统代理（和普通客户端一样的机制：
+	// 注册表 + WinINET 刷新，指向本浏览器自己的 HTTP 代理），退出时恢复。
+	// 给 WebView2 不认内置代理参数的机器用：WebView2 启动时读系统代理。
+	// 内置参数照样设（双保险）。默认不开，行为和以前一样。
+	var pm *proxy.Manager
+	if *sysproxy {
+		pm = proxy.NewManager(socksAddr, httpAddr)
+		if !pm.IsSupported() {
+			log.Fatalf("sysproxy is Windows-only")
+		}
+		if err := pm.Enable(); err != nil {
+			log.Fatalf("set system proxy: %v", err)
+		}
+		log.Printf("browser proxy mode: system proxy (-sysproxy) enabled -> %s, will restore on exit", proxyURL)
+	} else {
+		log.Printf("browser proxy (this WebView2 instance only, system proxy untouched): %s", proxyURL)
+	}
+	// 退出时恢复系统代理（-sysproxy 才开启过；Disable() 本身是幂等的，
+	// 没开启时什么都不做）。defer 覆盖正常退出路径；信号处理里窗口还没
+	// 建起来的那条路直接调 os.Exit，会单独再调一次 Disable()。
+	defer func() {
+		if pm != nil {
+			pm.Disable()
+		}
+	}()
 
 	// 信号：Ctrl+C 时让浏览器主循环退出，走正常清理流程。
+	// 窗口已建好时只调 Terminate()，w.Run() 返回后走正常清理（含 defer 恢复系统代理）；
+	// 窗口还没建起来时直接退出，这里先恢复系统代理（defer 不会在 os.Exit 时跑）。
 	var wv atomic.Value // 存放第一个 webview.WebView
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -480,7 +515,9 @@ func main() {
 		if v := wv.Load(); v != nil {
 			v.(webview.WebView).Terminate()
 		} else {
-			// 窗口还没建起来：直接退出（系统代理本来就没动过，无需恢复）。
+			if pm != nil {
+				pm.Disable()
+			}
 			os.Exit(0)
 		}
 	}()
@@ -493,7 +530,8 @@ func main() {
 	log.Printf("tunnel browser started: server %s (%s:%d), failover to %v (global proxy, timezone America/Los_Angeles, lang en-US)", cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, cfg.ServerNames())
 	w.Run()
 
-	// 所有窗口都关了才到这里：销毁窗口再退出（系统代理本来就没动过，无需恢复）。
+	// 所有窗口都关了才到这里：销毁窗口再退出（defer 会恢复系统代理，
+	// 只在 -sysproxy 模式下真正做过什么；默认模式下系统代理本来就没动过）。
 	windowsMu.Lock()
 	ws := append([]webview.WebView(nil), windows...)
 	windowsMu.Unlock()
