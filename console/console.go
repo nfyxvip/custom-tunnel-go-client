@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -73,6 +74,11 @@ func (s *Server) Serve() error {
 // checkOrigin 校验 Origin/Referer 是否来自本控制台（CON-1）：
 // 同源请求、curl/本地脚本（不带 Origin）放行；其他来源的浏览器请求拒绝。
 // 这样任意网页的跨域 POST 到不了改状态的接口。
+//
+// 只比 scheme + host + 端口，忽略 path/query/fragment：浏览器对同源 GET
+// 不发 Origin，只发 Referer，而 Referer 总是带 path（如
+// http://127.0.0.1:10810/）。v4.1 直接字符串比对，等于把所有同源 GET
+// （/api/status、/api/test）都拒了，控制台在浏览器里状态刷不出来。
 func (s *Server) checkOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -81,15 +87,30 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 	if origin == "" {
 		return true
 	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
 	_, port, err := net.SplitHostPort(s.addr)
 	if err != nil {
 		return false
 	}
-	for _, host := range []string{"127.0.0.1", "localhost", "[::1]"} {
-		for _, scheme := range []string{"http", "https"} {
-			if origin == scheme+"://"+net.JoinHostPort(host, port) {
-				return true
-			}
+	// 有显式端口必须等于控制台端口；没有显式端口时按 scheme 默认端口比对。
+	if p := u.Port(); p != "" {
+		if p != port {
+			return false
+		}
+	} else if (u.Scheme == "http" && port != "80") || (u.Scheme == "https" && port != "443") {
+		return false
+	}
+	// 只认本机 host：解析后比 hostname，防止 "127.0.0.1:10810.evil.com"
+	// 这类前缀把戏。
+	for _, host := range []string{"127.0.0.1", "localhost", "::1"} {
+		if u.Hostname() == host {
+			return true
 		}
 	}
 	return false
