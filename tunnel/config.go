@@ -6,13 +6,21 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"log"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
 	"gopkg.in/yaml.v3"
 )
+
+// knownCountryCodes 加载期校验用的国家码清单（M-31）：目前只内置了 CN 的
+// GeoIP/GeoSite 数据，其他国家码的规则永不匹配，加载时直接报错。
+var knownCountryCodes = map[string]bool{"CN": true}
 
 // Rule 一条分流规则：pattern 匹配目标，action 决定走直连还是走隧道。
 // pattern 写法：
@@ -115,7 +123,15 @@ type Config struct {
 }
 
 // PSK 返回当前节点的预共享密钥（解码后）。
-func (c *Config) PSK() []byte { return c.psk }
+// M-30：持 RLock 读快照再释放，并返回一份副本——与持写锁的 SetActiveServer
+// 并发时不读到中间状态，调用方也改不到共享的密钥字节。
+func (c *Config) PSK() []byte {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]byte, len(c.psk))
+	copy(out, c.psk)
+	return out
+}
 
 // PoolMaxAge 返回池连接最长存活时间（v4.5 轮换用）；0 表示不轮换。
 // 未配置时默认 DefaultPoolMaxAgeSec 秒；配置值钳在 60-3600 秒之间。
@@ -305,10 +321,28 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		if r.Pattern == "" {
 			return nil, errors.New("rule pattern must not be empty")
 		}
+		// M-31：加载时校验 CIDR 合法性与国家码是否在内置清单内，非法即启动报错
+		// （以前是静默永不匹配，流量按默认动作走，极难发现配错了）。
+		if strings.Contains(r.Pattern, "/") {
+			if _, _, err := net.ParseCIDR(r.Pattern); err != nil {
+				return nil, fmt.Errorf("rule %q: invalid CIDR: %v", r.Pattern, err)
+			}
+		}
+		if cc, ok := parseGeoIPPattern(r.Pattern); ok && !knownCountryCodes[cc] {
+			return nil, fmt.Errorf("rule %q: unknown country code %q (only CN is built in)", r.Pattern, cc)
+		}
+		if cc, ok := parseGeoSitePattern(r.Pattern); ok && !knownCountryCodes[cc] {
+			return nil, fmt.Errorf("rule %q: unknown country code %q (only CN is built in)", r.Pattern, cc)
+		}
 		cfg.Rules[i].Action = r.Action
 	}
 	if cfg.GeoIPDoH == "" {
 		cfg.GeoIPDoH = defaultGeoIPDoH
+	}
+	// M-27：geoip_doh 须为 https://，否则启动报错——明文 DoH 可被中间人操纵，
+	// 进而把 geoip:CN 路由判为直连。
+	if !strings.HasPrefix(cfg.GeoIPDoH, "https://") {
+		return nil, errors.New("geoip_doh must use https://")
 	}
 	cfg.geoip = newGeoIPResolver(cfg.GeoIPDoH)
 	if cfg.DialTimeoutSec <= 0 {
@@ -355,8 +389,27 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err
 	}
+	// H-15：监听地址配成 0.0.0.0 时启动打一条醒目警告（保留 LAN 监听功能，
+	// 不硬拦；空 host 如 ":10808" 同样是全网监听，也警告）。
+	warnListenAddr("socks", cfg.SOCKSListen)
+	warnListenAddr("http", cfg.HTTPListen)
+	warnListenAddr("console", cfg.ConsoleListen)
 	cfg.failover = true
 	return &cfg, nil
+}
+
+// warnListenAddr 监听地址是全网监听（0.0.0.0 或空 host）时打醒目警告。
+func warnListenAddr(kind, addr string) {
+	if addr == "" || addr == "off" {
+		return
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return
+	}
+	if host == "" || host == "0.0.0.0" {
+		log.Printf("WARNING: %s listening on all interfaces (%s): anyone on the LAN can reach it; use 127.0.0.1 unless LAN access is intended", kind, addr)
+	}
 }
 
 // resolveServers 把 servers 列表（或旧版单服务器字段）解析成候选节点，
@@ -470,8 +523,16 @@ func (c *Config) normalizeServer(s Server) (*Server, error) {
 // 见 tunnel.go 的 DialTunnel）。verify_peer=false 时跳过验证（仅本地自签测试用）。
 // verify_peer=true 且 ca_file 指定时，用该 CA 包做根证书；
 // ca_file 为空时用系统根证书。
+// M-30：持 RLock 读 active 快照再释放（与 SetActiveServer 的写锁并发安全）。
 func (c *Config) TLSConfig() (*utls.Config, error) {
-	return c.active.tlsConfig(c.VerifyPeer)
+	c.mu.RLock()
+	active := c.active
+	verifyPeer := c.VerifyPeer
+	c.mu.RUnlock()
+	if active == nil {
+		return nil, errors.New("no active server")
+	}
+	return active.tlsConfig(verifyPeer)
 }
 
 // tlsConfig 按本节点生成 TLS 客户端配置：ServerName 用本节点的 host，

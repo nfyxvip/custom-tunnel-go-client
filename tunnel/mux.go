@@ -18,6 +18,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -40,11 +41,26 @@ const (
 	DefaultPoolMaxSize = 16
 	// pingInterval 池连接保活间隔（PING 帧，防 NAT/防火墙丢弃，也刷新服务端空闲计时）。
 	pingInterval = 60 * time.Second
-	// openTimeout 等 OPEN-ACK 的时限。
-	openTimeout = 15 * time.Second
 	// poolRefillInterval 池后台补连接的检查间隔。
 	poolRefillInterval = 5 * time.Second
 )
+
+// 以下时限是 var 而非 const，供测试调小以快速触发超时路径；生产用默认值。
+var (
+	// openTimeout 等 OPEN-ACK 的时限。
+	openTimeout = 15 * time.Second
+	// muxWriteTimeout 隧道写方向的写时限（M-4）：超时则标记连接死亡并重建。
+	muxWriteTimeout = 30 * time.Second
+	// recvDeliverTimeout readLoop 向流投递 DATA 的超时（M-29）：超时后 fail 本流并发 RESET。
+	recvDeliverTimeout = 5 * time.Second
+	// slowOpenLogThreshold OPEN 等待超过该值即记一条慢目标日志（M-7）。
+	slowOpenLogThreshold = 5 * time.Second
+	// poolCloseWaitTimeout Pool.Close 等 refillLoop 退出的时限（L-23）。
+	poolCloseWaitTimeout = 35 * time.Second
+)
+
+// errStreamDeadline 流的 SetDeadline 到期（M-20）。
+var errStreamDeadline = errors.New("mux: stream deadline exceeded")
 
 // ErrMuxNotSupported 服务端不支持 v3 复用（认证被拒或 READY 无 proto）。
 // 客户端据此回落到 v2 单连接，并标记该节点为 v2only，10 分钟后再试复用
@@ -66,7 +82,10 @@ type Stream struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	closed    atomic.Bool
-	timer     *time.Timer // SetDeadline 的定时器，干净关闭时停掉（MUX-7）
+	// M-32：timer 与 deadline 由 dlMu 保护，SetDeadline/Close/fail 都经它停 timer。
+	dlMu     sync.Mutex
+	timer    *time.Timer // SetDeadline 的定时器，干净关闭时停掉（MUX-7）
+	deadline time.Time   // 最近一次 SetDeadline 设的值，零值表示未设
 }
 
 // Read 返回解密后的载荷。流关闭/RESET/池连接断开时返回错误。
@@ -91,17 +110,26 @@ func (s *Stream) Read(p []byte) (int, error) {
 }
 
 // Write 把数据分片打包成 DATA 帧发往服务端。
+// M-20：分片循环每片之前都检查 deadline，超时则 fail 本流，不再只依赖
+// 底层连接 deadline（建连后它已被清零，写阻塞时不会触发）。
 func (s *Stream) Write(p []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
 	total := 0
 	for len(p) > 0 {
+		if err := s.checkDeadline(); err != nil {
+			s.fail(err)
+			return total, err
+		}
 		n := len(p)
 		if n > RelayChunk {
 			n = RelayChunk
 		}
-		if err := s.mc.writeFrame(FrameData, s.id, p[:n]); err != nil {
+		if err := s.mc.writeFrameDeadline(FrameData, s.id, p[:n], s.deadlineValue()); err != nil {
+			if errors.Is(err, errStreamDeadline) {
+				s.fail(err)
+			}
 			return total, err
 		}
 		total += n
@@ -110,13 +138,48 @@ func (s *Stream) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+// deadlineValue 返回当前 deadline（dlMu 保护，零值表示未设）。
+func (s *Stream) deadlineValue() time.Time {
+	s.dlMu.Lock()
+	defer s.dlMu.Unlock()
+	return s.deadline
+}
+
+// checkDeadline 检查 deadline 是否已过。
+func (s *Stream) checkDeadline() error {
+	d := s.deadlineValue()
+	if !d.IsZero() && time.Now().After(d) {
+		return errStreamDeadline
+	}
+	return nil
+}
+
+// LocalAddr / RemoteAddr（M-21）：透传底层 MuxConn.tc.conn 的地址。
+func (s *Stream) LocalAddr() net.Addr {
+	if s.mc == nil || s.mc.tc == nil || s.mc.tc.conn == nil {
+		return nil
+	}
+	return s.mc.tc.conn.LocalAddr()
+}
+
+// RemoteAddr 透传底层 MuxConn.tc.conn 的地址。
+func (s *Stream) RemoteAddr() net.Addr {
+	if s.mc == nil || s.mc.tc == nil || s.mc.tc.conn == nil {
+		return nil
+	}
+	return s.mc.tc.conn.RemoteAddr()
+}
+
 // Close 发 CLOSE 帧并清理本流（幂等）。
 func (s *Stream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.dlMu.Lock()
 		if s.timer != nil {
 			s.timer.Stop() // MUX-7：干净关闭后定时器不再触发 fail
+			s.timer = nil
 		}
+		s.dlMu.Unlock()
 		_ = s.mc.writeFrame(FrameClose, s.id, nil)
 		s.mc.removeStream(s.id)
 		close(s.done)
@@ -127,22 +190,39 @@ func (s *Stream) Close() error {
 // SetDeadline 设置读写时限（控制台测连通性时防卡住）：
 // 到时即关闭本流（只影响本流，不影响池里其他流）。
 // 用 time.AfterFunc 实现，流正常结束后定时器触发也是空操作（fail 幂等）。
+// M-32：每次设新 deadline 前先停掉旧 timer；零值 deadline 明确停掉已有
+// timer；timer/deadline 字段由 dlMu 保护。
 func (s *Stream) SetDeadline(d time.Time) error {
+	s.dlMu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.deadline = d
 	if d.IsZero() {
+		s.dlMu.Unlock()
 		return nil
 	}
 	delay := time.Until(d)
 	if delay <= 0 {
+		s.dlMu.Unlock()
 		s.fail(io.EOF)
 		return nil
 	}
 	s.timer = time.AfterFunc(delay, func() { s.fail(io.EOF) })
+	s.dlMu.Unlock()
 	return nil
 }
 
 // fail 池连接断开或收到 RESET 时调用：标记关闭，唤醒正在 Read 的调用方，
 // 并从池 map 里删掉本流（MUX-7：否则过期条目一直撑大 streamCount()）。
 func (s *Stream) fail(err error) {
+	s.dlMu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.dlMu.Unlock()
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		if err != nil {
@@ -163,6 +243,8 @@ func (s *Stream) fail(err error) {
 // （零值表示未排水），由 Pool.mu 保护，pick/refill 在持 Pool.mu 时读写。
 type MuxConn struct {
 	tc         *TunnelConn
+	proto      int    // 协商出的协议版本：4（v4 AAD 帧）或 3（v3 无 AAD 帧）
+	serverName string // 节点名（日志用）
 	writeMu    sync.Mutex
 	mu         sync.Mutex
 	streams    map[uint32]*Stream
@@ -174,9 +256,14 @@ type MuxConn struct {
 	drainingAt time.Time
 }
 
-// dialMuxServer 对指定节点拨通一条复用连接：TLS -> 认证（proto=3）-> 等 READY。
+// dialMuxServer 对指定节点拨通一条复用连接：TLS -> 认证（proto=4）-> 等 READY。
 // 返回 MuxConn 和服务端协议版本（v2 服务端为 0，调用方据此决定是否回落）。
 func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
+	return dialMuxServerProto(cfg, srv, 4)
+}
+
+// dialMuxServerProto 同 dialMuxServer，但认证 proto 可指定（测试 3↔4 协商用）。
+func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, error) {
 	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer)
 	if err != nil {
 		return nil, 0, err
@@ -198,8 +285,8 @@ func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("tls handshake: %w", err)
 	}
-	// v3 认证：proto=3，host/port 为空（目标由 OPEN 帧携带）。
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, "", 0, 3)
+	// v4 认证：proto=4，host/port 为空（目标由 OPEN 帧携带）。
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, "", 0, proto)
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, err
@@ -211,10 +298,12 @@ func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
 		return nil, 0, fmt.Errorf("send auth: %w", err)
 	}
 	br := bufio.NewReader(conn)
-	payload, err := ReadDataFrame(br, authKey)
+	// 第一帧（READY 或 ERROR）用认证密钥解密：v4 服务端可能用 AAD 加密它，
+	// v3/v2 服务端不用——readFirstFrame 两种都试。
+	payload, err := readFirstFrame(br, authKey)
 	if err != nil {
-		// 认证被拒（v2 服务端不认 proto=3 的空 host 认证）或中途断开：
-		// 视为服务端不支持 v3，调用方回落 v2。TCP/TLS 阶段的错误在前面
+		// 认证被拒（v2 服务端不认 proto=4 的空 host 认证）或中途断开：
+		// 视为服务端不支持 v3/v4，调用方回落 v2。TCP/TLS 阶段的错误在前面
 		// 已返回，不会走到这里。
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("%w: read READY: %v", ErrMuxNotSupported, err)
@@ -223,13 +312,18 @@ func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
 		_ = conn.Close()
 		return nil, 0, ErrTargetConnectFailed
 	}
-	sPub, proto, err := ParseReady(payload)
+	sPub, readyProto, readySalt, readyKeyID, err := ParseReady(payload)
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("server: unexpected reply %q", payload)
 	}
-	if proto < 3 {
-		// 服务端接受了认证但 READY 里没有 proto：不支持 v3。
+	// M-17：READY 回显的 salt/key_id 须与发送的认证一致（proto 4 强制，proto 3 有则校验）。
+	if err := validateReadyBinding(readyProto, readySalt, readyKeyID, srv.KeyID, salt); err != nil {
+		_ = conn.Close()
+		return nil, 0, fmt.Errorf("ready binding: %w", err)
+	}
+	if readyProto < 3 {
+		// 服务端接受了认证但 READY 里没有 proto：不支持 v3/v4。
 		_ = conn.Close()
 		return nil, 0, ErrMuxNotSupported
 	}
@@ -242,42 +336,86 @@ func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
 	c2s, s2c := deriveSessionKeys(shared, srv.psk, salt)
 	zeroBytes(shared) // CRY-1：共享秘密已派生进会话密钥，用完即清
 	_ = conn.SetDeadline(time.Time{})
-	tc := &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c}
+	tc := &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: readyProto}
 	mc := &MuxConn{
-		tc: tc, streams: make(map[uint32]*Stream),
+		tc: tc, proto: readyProto, serverName: srv.Name, streams: make(map[uint32]*Stream),
 		done: make(chan struct{}), createdAt: time.Now(),
 	}
 	go mc.readLoop()
 	go mc.pingLoop()
-	return mc, proto, nil
+	return mc, readyProto, nil
 }
 
 // writeFrame 加密打包一帧并写给隧道（加写锁，防多 goroutine 交错）。
 func (m *MuxConn) writeFrame(typ byte, streamID uint32, body []byte) error {
+	return m.writeFrameDeadline(typ, streamID, body, time.Time{})
+}
+
+// writeFrameDeadline 同 writeFrame，但带流的 deadline（M-20）：
+// 发之前与拿到 writeMu 之后各检查一次，超时则 fail 本流（由调用方执行），
+// 不再只依赖底层连接 deadline。
+// M-4：每次写都设 30 秒写时限，超时则标记连接死亡（closeAll，池后台重建）。
+func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, deadline time.Time) error {
 	if m.dead.Load() {
 		return io.ErrClosedPipe
 	}
-	payload := BuildMuxPayload(typ, streamID, body)
-	fr, err := BuildDataFrame(m.tc.keyC2S, payload)
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return errStreamDeadline
+	}
+	var fr []byte
+	var err error
+	if m.proto == 4 {
+		fr, err = BuildMuxFrameV4(m.tc.keyC2SCopy(), typ, streamID, body)
+	} else {
+		payload := BuildMuxPayload(typ, streamID, body)
+		fr, err = BuildDataFrame(m.tc.keyC2SCopy(), payload)
+	}
 	if err != nil {
 		return err
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	_, err = WriteAll(m.tc.conn, fr)
-	return err
+	if m.dead.Load() {
+		return io.ErrClosedPipe
+	}
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return errStreamDeadline
+	}
+	_ = m.tc.conn.SetWriteDeadline(time.Now().Add(muxWriteTimeout))
+	_, werr := WriteAll(m.tc.conn, fr)
+	_ = m.tc.conn.SetWriteDeadline(time.Time{})
+	if werr != nil {
+		if errors.Is(werr, os.ErrDeadlineExceeded) {
+			log.Printf("mux: write timeout to server %s, marking conn dead", m.serverName)
+			m.closeAll()
+		} else if ne, ok := werr.(net.Error); ok && ne.Timeout() {
+			log.Printf("mux: write timeout to server %s, marking conn dead", m.serverName)
+			m.closeAll()
+		}
+		return werr
+	}
+	return nil
 }
 
 // readLoop 单 goroutine 读帧，按流 ID 分发到各 Stream 的 recv 通道。
 // 隧道断开/解密失败时关闭全部流并标记死亡。
+// proto 4 时读 v4 复用帧（流头在密文外做 AAD），proto 3 时读 v3 帧。
 func (m *MuxConn) readLoop() {
 	defer m.closeAll()
 	for {
-		payload, err := ReadDataFrame(m.tc.br, m.tc.keyS2C)
-		if err != nil {
-			return
+		var typ byte
+		var id uint32
+		var body []byte
+		var err error
+		if m.proto == 4 {
+			typ, id, body, err = ReadMuxFrameV4(m.tc.br, m.tc.keyS2CCopy())
+		} else {
+			var payload []byte
+			payload, err = ReadDataFrame(m.tc.br, m.tc.keyS2CCopy())
+			if err == nil {
+				typ, id, body, err = ParseMuxPayload(payload)
+			}
 		}
-		typ, id, body, err := ParseMuxPayload(payload)
 		if err != nil {
 			return
 		}
@@ -289,9 +427,15 @@ func (m *MuxConn) readLoop() {
 			if !ok || s == nil {
 				continue
 			}
+			// M-29：recv 投递加超时——某条存活慢流的 recv 一满，readLoop
+			// 不能无限堵住（否则整条池连接上所有流都被头堵）；超时后
+			// fail 本流并发 RESET，让其他流继续走。
 			select {
 			case s.recv <- body:
 			case <-s.done:
+			case <-time.After(recvDeliverTimeout):
+				log.Printf("mux: stream %d slow reader, resetting (server %s)", id, m.serverName)
+				m.failStream(id)
 			}
 		case FrameOpenAck:
 			m.mu.Lock()
@@ -329,6 +473,21 @@ func (m *MuxConn) readLoop() {
 	}
 }
 
+// failStream 因本端原因中止一条流（M-29 慢读超时）：fail 它、从表里删除，
+// 再发 RESET 告诉对端（发 RESET 不阻塞 readLoop，writeMu 可能正被
+// 慢写占住，M-4 的写时限会兜底）。
+func (m *MuxConn) failStream(id uint32) {
+	m.mu.Lock()
+	s, ok := m.streams[id]
+	m.mu.Unlock()
+	if !ok || s == nil {
+		return
+	}
+	s.fail(ErrTargetConnectFailed)
+	m.removeStream(id)
+	go func() { _ = m.writeFrame(FrameReset, id, nil) }()
+}
+
 // pingLoop 每 60 秒发一个 PING（流 ID 0，不对应任何流），保活并刷新服务端空闲计时。
 func (m *MuxConn) pingLoop() {
 	t := time.NewTicker(pingInterval)
@@ -363,6 +522,7 @@ func (m *MuxConn) streamCount() int {
 func (m *MuxConn) isDead() bool { return m.dead.Load() }
 
 // closeAll 关闭全部流并标记死亡（只执行一次）。
+// M-24：tc.Close() 会先 zeroBytes 两把会话密钥再关连接。
 func (m *MuxConn) closeAll() {
 	m.once.Do(func() {
 		m.dead.Store(true)
@@ -387,10 +547,13 @@ func (m *MuxConn) Close() error {
 }
 
 // openStream 开一条流：分配流 ID、发 OPEN、等 OPEN-ACK 或 RESET（15 秒超时）。
+// M-7：OPEN-ACK 等得久（目标拨号慢）时记一条含目标与耗时的日志——
+// 流槽位在等待期间一直被占用，慢目标占位要有可见性。
 func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 	if m.dead.Load() {
 		return nil, io.ErrClosedPipe
 	}
+	openStart := time.Now()
 	m.mu.Lock()
 	if len(m.streams) >= MaxStreamsPerConn {
 		m.mu.Unlock()
@@ -422,8 +585,12 @@ func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 			m.removeStream(id)
 			return nil, err
 		}
+		if d := time.Since(openStart); d > slowOpenLogThreshold {
+			log.Printf("mux: open stream to %s:%d slow: %v (target dial slow, stream slot held)", host, port, d.Round(time.Millisecond))
+		}
 		return s, nil
 	case <-time.After(openTimeout):
+		log.Printf("mux: open stream to %s:%d timed out after %v (slow target holding a stream slot)", host, port, openTimeout)
 		m.removeStream(id)
 		s.fail(errors.New("mux: open stream timeout"))
 		return nil, errors.New("mux: open stream timeout")
@@ -591,7 +758,7 @@ func (p *Pool) refill() {
 			p.mu.Unlock()
 			return
 		}
-		p.v2only = false
+		p.clearV2OnlyLocked()
 	}
 	now := time.Now()
 	var healthy, draining []*MuxConn
@@ -674,7 +841,7 @@ func (p *Pool) refill() {
 	p.mu.Unlock()
 	for i := 0; i < need; i++ {
 		if mc, proto, err := p.dialOne(); err == nil {
-			if proto < 3 {
+			if proto != 3 && proto != 4 {
 				// 服务端是 v2：不支持复用，标记回落并关闭这条连接
 				_ = mc.Close()
 				p.markV2Only()
@@ -700,15 +867,27 @@ func (p *Pool) refill() {
 	}
 }
 
-// markV2Only 标记当前节点不支持 v3（记录时间，供 10 分钟后重试）。
+// markV2Only 标记当前节点不支持 v3/v4（记录时间，供 10 分钟后重试）。
+// M-25：记一条明确日志（含节点名与模式），用户能从日志分辨当前走 mux 还是 v2。
 func (p *Pool) markV2Only() {
 	p.mu.Lock()
 	p.v2only = true
 	p.v2since = time.Now()
 	p.mu.Unlock()
+	log.Printf("pool: server %s does not support mux (v3/v4), falling back to v2 single-conn (retry mux in 10m)", p.cfg.ActiveServerName())
 }
 
-// isV2Only 当前节点是否已知不支持 v3 且重试期未到（MUX-5：
+// clearV2OnlyLocked 清除 v2only 标记并记一条重回 mux 的日志（M-26）；
+// 调用方须持 p.mu。
+func (p *Pool) clearV2OnlyLocked() {
+	if !p.v2only {
+		return
+	}
+	p.v2only = false
+	log.Printf("pool: server %s v2only expired, retrying mux", p.cfg.ActiveServerName())
+}
+
+// isV2Only 当前节点是否已知不支持 v3/v4 且重试期未到（MUX-5：
 // DialStream 用它直接走 v2，不再每次先付一次复用握手）。
 // 重试期已过时清标记、返回 false，让调用方再试一次复用。
 func (p *Pool) isV2Only() bool {
@@ -718,7 +897,7 @@ func (p *Pool) isV2Only() bool {
 		return false
 	}
 	if time.Since(p.v2since) >= v2RetryInterval {
-		p.v2only = false
+		p.clearV2OnlyLocked()
 		return false
 	}
 	return true
@@ -730,6 +909,11 @@ func (p *Pool) isV2Only() bool {
 // 由 DialTunnel 做跨节点故障转移。跨节点复用会违背用户显式切的节点。
 func (p *Pool) dialOne() (*MuxConn, int, error) {
 	servers := p.cfg.ServersSnapshot()
+	// L-22：取首节点前判空（Config 被绕开 LoadConfig 手工构造且列表为空时
+	// 直接取 [0] 会 panic），返回明确错误。
+	if len(servers) == 0 {
+		return nil, 0, errors.New("mux: no servers configured")
+	}
 	start := time.Now()
 	mc, proto, err := dialMuxServer(p.cfg, servers[0])
 	if err != nil {
@@ -788,9 +972,15 @@ func (p *Pool) pick() *MuxConn {
 // Close 关闭池及全部连接（只执行一次）。
 // MUX-6：先等 refillLoop 退出（在途的 refill 拨号完成后才退出），
 // 再取连接列表关闭，避免 refill 在 Close 之后又往旧池里加新连接。
+// L-23：等 refill 设 35 秒时限——在途拨号最长约 DialTimeoutSec+SetupTimeoutSec，
+// 超时后不再等，直接关池，避免 Close 无限期卡住。
 func (p *Pool) Close() {
 	p.once.Do(func() { close(p.stop) })
-	<-p.refillDone
+	select {
+	case <-p.refillDone:
+	case <-time.After(poolCloseWaitTimeout):
+		log.Printf("pool: close timed out waiting for refill after %v, closing anyway", poolCloseWaitTimeout)
+	}
 	p.mu.Lock()
 	p.closed = true
 	conns := p.conns
@@ -848,7 +1038,7 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 		// 复用连接拨不通：回落 v2 单连接（DialTunnel 自带故障转移）
 		return DialTunnel(cfg, host, port)
 	}
-	if proto < 3 {
+	if proto != 3 && proto != 4 {
 		// 服务端是 v2：标记回落，关闭这条连接，走 v2 单连接
 		_ = mc.Close()
 		pool.markV2Only()

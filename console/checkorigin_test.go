@@ -18,10 +18,10 @@ func TestCheckOrigin(t *testing.T) {
 	s := New(cfg, &proxy.Manager{}, "127.0.0.1:10810", func() {})
 
 	cases := []struct {
-		name    string
-		header  string
-		value   string
-		wantOK  bool
+		name   string
+		header string
+		value  string
+		wantOK bool
 	}{
 		{"exact origin", "Origin", "http://127.0.0.1:10810", true},
 		{"referer with trailing slash", "Referer", "http://127.0.0.1:10810/", true},
@@ -29,7 +29,7 @@ func TestCheckOrigin(t *testing.T) {
 		{"referer with path and query", "Referer", "http://127.0.0.1:10810/api/status?x=1", true},
 		{"localhost origin", "Origin", "http://localhost:10810", true},
 		{"https same port", "Origin", "https://127.0.0.1:10810", true},
-		{"empty headers", "", "", true},
+		{"empty headers", "", "", false},
 		{"evil origin", "Origin", "http://evil.example.com/", false},
 		{"evil origin same-looking host", "Origin", "http://127.0.0.1:10810.evil.com/", false},
 		{"wrong port referer", "Referer", "http://127.0.0.1:9999/", false},
@@ -61,6 +61,7 @@ func TestStatusWithBrowserReferer(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 	req.Header.Set("Referer", "http://127.0.0.1:10810/")
+	req.Header.Set("X-Console-Token", s.token)
 	rec := httptest.NewRecorder()
 	s.handleStatus(rec, req)
 	if rec.Code != http.StatusOK {
@@ -74,6 +75,7 @@ func TestStatusWithBrowserReferer(t *testing.T) {
 	// 跨域 Origin 仍要拒绝。
 	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
 	req.Header.Set("Origin", "http://evil.example.com/")
+	req.Header.Set("X-Console-Token", s.token)
 	rec = httptest.NewRecorder()
 	s.handleStatus(rec, req)
 	if rec.Code != http.StatusForbidden {

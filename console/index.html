@@ -81,7 +81,7 @@ const CONSOLE_TOKEN = "__CONSOLE_TOKEN__"; // 启动时替换成本进程的随�
 
 async function refresh() {
   try {
-    const r = await fetch('/api/status');
+    const r = await fetch('/api/status', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     state = await r.json();
     document.getElementById('active').textContent = state.active || '—';
     document.getElementById('proxy').innerHTML = state.proxySupported
@@ -163,7 +163,7 @@ async function testNode() {
   btn.disabled = true;
   out.innerHTML = '<span class="muted">正在测试 ' + (state.active || '') + '…</span>';
   try {
-    const r = await fetch('/api/test');
+    const r = await fetch('/api/test', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     const d = await r.json();
     if (d.ok) {
       out.innerHTML = '出口 IP：<b class="ok">' + d.exitIP + '</b>　耗时 ' + d.ms + ' ms';

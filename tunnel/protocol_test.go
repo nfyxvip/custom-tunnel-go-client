@@ -156,7 +156,7 @@ func TestFullHandshakeRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sPub2, _, err := ParseReady(payload)
+	sPub2, _, _, _, err := ParseReady(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,17 +191,17 @@ func TestFullHandshakeRoundtrip(t *testing.T) {
 }
 
 func TestParseReadyBad(t *testing.T) {
-	if _, _, err := ParseReady([]byte("not json")); err == nil {
+	if _, _, _, _, err := ParseReady([]byte("not json")); err == nil {
 		t.Fatal("bad json must fail")
 	}
-	if _, _, err := ParseReady([]byte(`{"t":"ready","ecdh":"!!!"}`)); err == nil {
+	if _, _, _, _, err := ParseReady([]byte(`{"t":"ready","ecdh":"!!!"}`)); err == nil {
 		t.Fatal("bad ecdh must fail")
 	}
-	if _, _, err := ParseReady([]byte(`{"t":"error","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err == nil {
+	if _, _, _, _, err := ParseReady([]byte(`{"t":"error","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err == nil {
 		t.Fatal("wrong type must fail")
 	}
 	// 32 字节全零公钥是合法的 base64（虽然不是有效曲线点，解析只验长度）。
-	if _, _, err := ParseReady([]byte(`{"t":"ready","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err != nil {
+	if _, _, _, _, err := ParseReady([]byte(`{"t":"ready","ecdh":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err != nil {
 		t.Fatalf("valid ready must parse: %v", err)
 	}
 }

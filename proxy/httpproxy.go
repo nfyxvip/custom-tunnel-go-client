@@ -1,7 +1,9 @@
 // 自定义加密隧道 - Go 客户端：HTTP/HTTPS 代理
 // 监听一个端口，同时处理两种请求：
-//   CONNECT host:port   -> HTTPS：回 200 后双向转发原始字节
-//   METHOD http://host[:port]/path ... -> 明文 HTTP：改写请求行为 origin-form 后发进隧道/直连
+//
+//	CONNECT host:port   -> HTTPS：回 200 后双向转发原始字节
+//	METHOD http://host[:port]/path ... -> 明文 HTTP：改写请求行为 origin-form 后发进隧道/直连
+//
 // 路由按分流规则决定（与 SOCKS5 相同）。
 package proxy
 
@@ -175,8 +177,12 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	var sb strings.Builder
 	sb.WriteString(method + " " + path + " " + version + "\r\n")
 	for _, h := range headers {
-		// Proxy-Connection 不是标准头，去掉
+		// Proxy-Connection 不是标准头，去掉；Proxy-Authorization 也去掉（L-21）：
+		// 明文 HTTP 分支不能把浏览器填的代理凭据原样发给目标站。
 		if strings.HasPrefix(strings.ToLower(h), "proxy-connection:") {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(h), "proxy-authorization:") {
 			continue
 		}
 		sb.WriteString(h + "\r\n")

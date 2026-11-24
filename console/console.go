@@ -5,10 +5,10 @@
 package console
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
-	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"tunnel-client/proxy"
@@ -37,7 +38,11 @@ type Server struct {
 	// token 本进程随机生成的控制台 token（CON-1）：所有改状态的 POST
 	// 都要带 X-Console-Token 头；页面里内嵌了它，浏览器打开页面就能用，
 	// 不用手动复制。启动时 main 会把它打印一次到日志。
+	// H-14：GET /api/status、/api/test 也要带 token（见 requireAuth）。
 	token string
+	// testMu/testHits：/api/test 的速率限制状态（L-24），按客户端 IP 计。
+	testMu   sync.Mutex
+	testHits map[string][]time.Time
 }
 
 // New 新建控制台（不启动）。
@@ -72,7 +77,10 @@ func (s *Server) Serve() error {
 }
 
 // checkOrigin 校验 Origin/Referer 是否来自本控制台（CON-1）：
-// 同源请求、curl/本地脚本（不带 Origin）放行；其他来源的浏览器请求拒绝。
+// 同源请求放行；其他来源的浏览器请求拒绝。
+// H-14：无 Origin 又无 Referer 的 /api/* 请求不再放行——token 是鉴权，
+// Origin 校验保留作第二层；curl/本地脚本调接口须带 Origin 或 Referer 头
+// （如 -H "Origin: http://127.0.0.1:10810"）。
 // 这样任意网页的跨域 POST 到不了改状态的接口。
 //
 // 只比 scheme + host + 端口，忽略 path/query/fragment：浏览器对同源 GET
@@ -85,7 +93,7 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 		origin = r.Header.Get("Referer")
 	}
 	if origin == "" {
-		return true
+		return false
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
@@ -118,6 +126,8 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 
 // requireAuth 校验改状态 POST 的 token 与来源（CON-1）：
 // token 错或缺失、来源不是本控制台，一律 403。
+// H-14：所有 /api/* 端点（含 GET /api/status、/api/test）都经它鉴权，
+// 光有同源 Referer 不够，还须带 X-Console-Token。
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
 	if !s.checkOrigin(r) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
@@ -152,8 +162,7 @@ type statusResp struct {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.checkOrigin(r) {
-		http.Error(w, "forbidden origin", http.StatusForbidden)
+	if !s.requireAuth(w, r) {
 		return
 	}
 	writeJSON(w, statusResp{
@@ -221,9 +230,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 // handleTest 经当前线路访问 api.ipify.org，返回出口 IP 与耗时。
 // 失败时返回 error（节点不通、目标连不上等）。
+// L-24：循环读满响应体再解析 IP（不要只读一次——首个 Read 可能只返回
+// 响应头，body 尚未到达）；并做速率限制（见 checkTestRate）。
 func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
-	if !s.checkOrigin(r) {
-		http.Error(w, "forbidden origin", http.StatusForbidden)
+	if !s.requireAuth(w, r) {
+		return
+	}
+	if !s.checkTestRate(r) {
+		http.Error(w, "too many test requests", http.StatusTooManyRequests)
 		return
 	}
 	start := time.Now()
@@ -242,13 +256,14 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": "send request: " + err.Error()})
 		return
 	}
-	buf := make([]byte, 4096)
-	n, err := tun.Read(buf)
-	if err != nil && n == 0 {
+	// L-24：循环读满整个响应（上限 1MB，防无界分配）再解析，
+	// 不要只读一次——首个 Read 可能只返回响应头。
+	resp, err := io.ReadAll(io.LimitReader(tun, 1<<20))
+	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "read response: " + err.Error()})
 		return
 	}
-	body := string(buf[:n])
+	body := string(resp)
 	// 响应体在最后一个空行之后；IP 就是那一行。
 	idx := strings.LastIndex(body, "\r\n\r\n")
 	ip := strings.TrimSpace(body)
@@ -273,6 +288,38 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		"ms":     time.Since(start).Milliseconds(),
 		"server": s.cfg.ActiveServerName(),
 	})
+}
+
+// testRateLimitPerMin /api/test 每 IP 每分钟最多 10 次（L-24）：
+// 控制台手动点测连通性每分钟 10 次足够；超了返回 429，
+// 本机任意进程反复调 /api/test 触发隧道拨号的面被限住。
+const testRateLimitPerMin = 10
+
+// checkTestRate /api/test 的速率限制：同一 IP 一分钟窗口内超过上限返回 false。
+func (s *Server) checkTestRate(r *http.Request) bool {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	now := time.Now()
+	s.testMu.Lock()
+	defer s.testMu.Unlock()
+	if s.testHits == nil {
+		s.testHits = make(map[string][]time.Time)
+	}
+	hits := s.testHits[ip]
+	fresh := hits[:0]
+	for _, t := range hits {
+		if now.Sub(t) < time.Minute {
+			fresh = append(fresh, t)
+		}
+	}
+	if len(fresh) >= testRateLimitPerMin {
+		s.testHits[ip] = fresh
+		return false
+	}
+	s.testHits[ip] = append(fresh, now)
+	return true
 }
 
 // handleExit 退出客户端（升级前先彻底关掉旧客户端就点这个）：

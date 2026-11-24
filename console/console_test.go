@@ -73,6 +73,7 @@ func TestConsoleTokenRequired(t *testing.T) {
 	body = strings.NewReader(`{"name":"node1"}`)
 	req = httptest.NewRequest(http.MethodPost, "/api/server", body)
 	req.Header.Set("X-Console-Token", s.token)
+	req.Header.Set("Origin", "http://127.0.0.1:10810")
 	rec = httptest.NewRecorder()
 	s.handleSwitchServer(rec, req)
 	if rec.Code != http.StatusOK {
@@ -97,10 +98,30 @@ func TestConsoleStatusOrigin(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:10810")
+	req.Header.Set("X-Console-Token", s.token)
 	rec = httptest.NewRecorder()
 	s.handleStatus(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("same-origin status: %d, want 200", rec.Code)
+	}
+
+	// 无 token 的 GET 被拒（H-14）。
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:10810")
+	rec = httptest.NewRecorder()
+	s.handleStatus(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("no-token status: %d, want 403", rec.Code)
+	}
+
+	// 无 Origin 又无 Referer 的请求被拒（H-14 空头收紧）。
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("X-Console-Token", s.token)
+	rec = httptest.NewRecorder()
+	s.handleStatus(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("empty-headers status: %d, want 403", rec.Code)
 	}
 }
 

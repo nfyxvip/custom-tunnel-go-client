@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -19,10 +21,12 @@ import (
 
 // TunnelConn 一条已建立的隧道连接。
 type TunnelConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	keyC2S  []byte // 客户端->服务端
-	keyS2C  []byte // 服务端->客户端
+	conn   net.Conn
+	br     *bufio.Reader
+	keyMu  sync.RWMutex // 保护 keyC2S/keyS2C：Close 清零时与读写帧并发（M-24）
+	keyC2S []byte       // 客户端->服务端
+	keyS2C []byte       // 服务端->客户端
+	proto  int          // 协商出的协议版本：4（v4 AAD 帧）或 0（v2/v3 无 AAD 帧）
 	pending []byte // 上一帧解密后还没读完的载荷
 	Host    string
 	Port    int
@@ -42,17 +46,26 @@ var ErrTargetConnectFailed = errors.New("server: target connect failed")
 // 快的一方随即停下来，内存不会无限增长（PHP 版曾因此爆内存）。
 func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
 	servers := cfg.ServersSnapshot()
+	// L-22：取首节点前判空（Config 被绕开 LoadConfig 手工构造且列表为空时
+	// 直接取 [0] 会 panic），返回明确错误。
+	if len(servers) == 0 {
+		return nil, errors.New("tunnel: no servers configured")
+	}
 	if !cfg.FailoverEnabled() || len(servers) <= 1 {
 		return dialTunnelServer(cfg, servers[0], host, port)
 	}
 	var lastErr error
-	for _, srv := range servers {
+	for i, srv := range servers {
 		tun, err := dialTunnelServer(cfg, srv, host, port)
 		if err == nil {
 			return tun, nil
 		}
 		if errors.Is(err, ErrTargetConnectFailed) {
 			return nil, err
+		}
+		// M-26：跨节点故障转移记一条日志（含节点名）。
+		if i+1 < len(servers) {
+			log.Printf("tunnel: node %s failed (%v), trying next node %s", srv.Name, err, servers[i+1].Name)
 		}
 		lastErr = err
 	}
@@ -84,7 +97,9 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 		_ = conn.Close()
 		return nil, fmt.Errorf("tls handshake: %w", err)
 	}
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, host, port, 0)
+	// v4 认证：proto=4（带 host/port 的单连接模式；v4 服务端回 READY proto:4
+	// 即走 AAD 单连接帧，v3/v2 服务端回 proto:3/无 proto 即走无 AAD 的 v2 帧）。
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, host, port, 4)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -97,7 +112,8 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 	}
 	br := bufio.NewReader(conn)
 	// 第一帧（READY 或 ERROR）用认证密钥解密——客户端还没算出会话密钥。
-	payload, err := ReadDataFrame(br, authKey)
+	// v4 服务端可能用 AAD 加密它，v3/v2 服务端不用——readFirstFrame 两种都试。
+	payload, err := readFirstFrame(br, authKey)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("read READY: %w", err)
@@ -106,10 +122,15 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 		_ = conn.Close()
 		return nil, ErrTargetConnectFailed
 	}
-	sPub, _, err := ParseReady(payload)
+	sPub, readyProto, readySalt, readyKeyID, err := ParseReady(payload)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("server: unexpected reply %q", payload)
+	}
+	// M-17：READY 回显的 salt/key_id 须与发送的认证一致（proto 4 强制，proto 3 有则校验；v2 忽略）。
+	if err := validateReadyBinding(readyProto, readySalt, readyKeyID, srv.KeyID, salt); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ready binding: %w", err)
 	}
 	// 前向保密：用临时私钥 + 服务端临时公钥算共享秘密，派生会话密钥，然后丢掉临时私钥。
 	shared, err := ecdhShared(cPriv, sPub)
@@ -122,13 +143,43 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 	zeroBytes(shared) // CRY-1：共享秘密已派生进会话密钥，用完即清
 	// 建连完成：清掉时限，进转发阶段
 	_ = conn.SetDeadline(time.Time{})
-	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, Host: host, Port: port}, nil
+	// proto 4 → v4 AAD 单连接帧；其他（3/0）→ 无 AAD 的 v2 帧。
+	proto := 0
+	if readyProto == 4 {
+		proto = 4
+	}
+	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: proto, Host: host, Port: port}, nil
+}
+
+// keyC2SCopy/keyS2CCopy 返回会话密钥的一份副本（每帧加密/解密前取一份）：
+// Close 清零的是存储的那份，与在途帧用的副本不共享底层数组，
+// 读写与 Close 并发时不产生数据竞争（M-24 的清零不能反过来制造竞态）。
+func (t *TunnelConn) keyC2SCopy() []byte {
+	t.keyMu.RLock()
+	defer t.keyMu.RUnlock()
+	out := make([]byte, len(t.keyC2S))
+	copy(out, t.keyC2S)
+	return out
+}
+
+func (t *TunnelConn) keyS2CCopy() []byte {
+	t.keyMu.RLock()
+	defer t.keyMu.RUnlock()
+	out := make([]byte, len(t.keyS2C))
+	copy(out, t.keyS2C)
+	return out
 }
 
 // Read 返回解密后的载荷。上一帧没读完时先返回剩余部分。
 func (t *TunnelConn) Read(p []byte) (int, error) {
 	for len(t.pending) == 0 {
-		payload, err := ReadDataFrame(t.br, t.keyS2C)
+		var payload []byte
+		var err error
+		if t.proto == 4 {
+			payload, err = ReadDataFrameV4(t.br, t.keyS2CCopy())
+		} else {
+			payload, err = ReadDataFrame(t.br, t.keyS2CCopy())
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -143,6 +194,7 @@ func (t *TunnelConn) Read(p []byte) (int, error) {
 }
 
 // Write 把数据分片打包成帧发往服务端。
+// M-4：每次写都设 30 秒写时限（与 mux writeFrame 同理），超时即返回错误。
 func (t *TunnelConn) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
@@ -150,12 +202,21 @@ func (t *TunnelConn) Write(p []byte) (int, error) {
 		if n > RelayChunk {
 			n = RelayChunk
 		}
-		fr, err := BuildDataFrame(t.keyC2S, p[:n])
+		var fr []byte
+		var err error
+		if t.proto == 4 {
+			fr, err = BuildDataFrameV4(t.keyC2SCopy(), p[:n])
+		} else {
+			fr, err = BuildDataFrame(t.keyC2SCopy(), p[:n])
+		}
 		if err != nil {
 			return total, err
 		}
-		if _, err := WriteAll(t.conn, fr); err != nil {
-			return total, err
+		_ = t.conn.SetWriteDeadline(time.Now().Add(muxWriteTimeout))
+		_, werr := WriteAll(t.conn, fr)
+		_ = t.conn.SetWriteDeadline(time.Time{})
+		if werr != nil {
+			return total, werr
 		}
 		total += n
 		p = p[n:]
@@ -163,7 +224,17 @@ func (t *TunnelConn) Write(p []byte) (int, error) {
 	return total, nil
 }
 
-func (t *TunnelConn) Close() error { return t.conn.Close() }
+// Close 关闭连接。M-24：先 zeroBytes 两把会话密钥（持写锁，只清存储的那份，
+// 在途帧用的副本不受影响、不产生竞态）再关连接。
+func (t *TunnelConn) Close() error {
+	t.keyMu.Lock()
+	zeroBytes(t.keyC2S)
+	zeroBytes(t.keyS2C)
+	t.keyC2S = nil
+	t.keyS2C = nil
+	t.keyMu.Unlock()
+	return t.conn.Close()
+}
 
 // SetDeadline 设置底层连接的读写时限（控制台测连通性时防卡住）。
 func (t *TunnelConn) SetDeadline(d time.Time) error { return t.conn.SetDeadline(d) }
@@ -172,8 +243,22 @@ func (t *TunnelConn) SetDeadline(d time.Time) error { return t.conn.SetDeadline(
 func (t *TunnelConn) LocalAddr() net.Addr  { return t.conn.LocalAddr() }
 func (t *TunnelConn) RemoteAddr() net.Addr { return t.conn.RemoteAddr() }
 
+// DefaultDirectDialConcurrency 直连拨号的全局并发上限（M-28）：
+// 信号量，超限快速失败，不让直连路径绕过池上限无限起 goroutine/连接。
+// 128 条并发直连已远超正常浏览器用量。
+const DefaultDirectDialConcurrency = 128
+
+// directDialSem 直连拨号信号量（var，供测试调小）。
+var directDialSem = make(chan struct{}, DefaultDirectDialConcurrency)
+
 // DialDirect 直连目标（走本机系统 DNS 解析域名）。
 func DialDirect(host string, port int, timeout time.Duration) (net.Conn, error) {
+	select {
+	case directDialSem <- struct{}{}:
+		defer func() { <-directDialSem }()
+	default:
+		return nil, errors.New("direct dial concurrency limit reached")
+	}
 	d := &net.Dialer{Timeout: timeout}
 	c, err := d.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
