@@ -1,6 +1,8 @@
 // 隧道容量压测工具（不进 GitHub 的日常使用之外，供本机/CloudCone 压测服务端用）。
 // 用法：
-//   bench -config client.yaml -n 50 -target 127.0.0.1:18080 -path /big.bin
+//
+//	bench -config client.yaml -n 50 -target 127.0.0.1:18080 -path /big.bin
+//
 // 对目标（通常是服务端本机起的静态文件服务）并发开 N 条隧道连接，
 // 每条下载 path，统计：READY 成功数、建连耗时、总字节数、总耗时、聚合吞吐。
 // 注意：它直接连隧道服务端（TLS+认证），不经过 SOCKS5/HTTP 代理层。

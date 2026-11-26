@@ -530,7 +530,7 @@ func TestOpenStreamSlowLog(t *testing.T) {
 	buf, restore := captureLog(t)
 	defer restore()
 
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	cert := testSelfSignedCert(t)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
 	if err != nil {

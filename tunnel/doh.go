@@ -64,7 +64,7 @@ func newGeoIPResolver(endpoint string) *geoIPResolver {
 	return &geoIPResolver{
 		endpoint: strings.TrimRight(endpoint, "/"),
 		// 直连：不走环境代理、不走隧道，避免循环依赖。
-		client: &http.Client{Transport: &http.Transport{Proxy: nil}},
+		client:  &http.Client{Transport: &http.Transport{Proxy: nil}},
 		timeout: dohTimeout,
 		cache:   make(map[string]dohCacheEntry),
 	}

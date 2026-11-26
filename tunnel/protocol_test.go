@@ -256,7 +256,7 @@ func TestConfigKeyIDDefault(t *testing.T) {
 	// 注意：LoadConfig 会初始化 geoip resolver（DoH），只测字段即可，不拨号。
 	yamlData := "server_host: example.com\n" +
 		"server_port: 8443\n" +
-		"psk_hex: \"1111111111111111111111111111111111111111111111111111111111111111\"\n" +
+		"psk_hex: \"" + testPSKHex + "\"\n" +
 		"socks_listen: \"127.0.0.1:10808\"\n"
 	if err := writeFile(path, []byte(yamlData)); err != nil {
 		t.Fatal(err)
@@ -274,7 +274,7 @@ func TestConfigKeyIDDefault(t *testing.T) {
 	// 显式 key_id 应保留。
 	yamlData2 := "server_host: example.com\n" +
 		"server_port: 8443\n" +
-		"psk_hex: \"1111111111111111111111111111111111111111111111111111111111111111\"\n" +
+		"psk_hex: \"" + testPSKHex + "\"\n" +
 		"key_id: \"user2\"\n" +
 		"socks_listen: \"127.0.0.1:10808\"\n"
 	path2 := dir + "/client2.yaml"

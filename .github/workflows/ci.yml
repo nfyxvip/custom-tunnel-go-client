@@ -1,0 +1,40 @@
+# 自定义加密隧道 Go 客户端 — CI
+#
+# 说明：构建/测试只覆盖核心包，不含 cmd/browser——
+# 浏览器版依赖 CGO + WebView2：Linux 上要 GTK/WebKit（gtk+-3.0、webkit2gtk-4.0），
+# Windows 上要 mingw-w64 工具链；CI 跑道不保证这些，浏览器版仍由发布流程在
+# 构建机上用 build-browser.sh 编译（见 README-Browser.txt）。
+# -race 只在 Linux 跑：Windows 上 -race 慢且同样要 CGO 工具链。
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - name: go vet
+        run: go vet ./tunnel/... ./proxy/... ./console/... ./cmd/client/... ./cmd/bench/...
+      - name: go test -race
+        run: go test -race ./tunnel/... ./proxy/... ./console/... ./cmd/client/... ./cmd/bench/...
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: go vet
+        run: go vet ./tunnel/... ./proxy/... ./console/... ./cmd/client/... ./cmd/bench/...
+      - name: go test
+        run: go test ./tunnel/... ./proxy/... ./console/... ./cmd/client/... ./cmd/bench/...

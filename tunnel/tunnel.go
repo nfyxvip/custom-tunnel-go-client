@@ -21,13 +21,13 @@ import (
 
 // TunnelConn 一条已建立的隧道连接。
 type TunnelConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	keyMu  sync.RWMutex // 保护 keyC2S/keyS2C：Close 清零时与读写帧并发（M-24）
-	keyC2S []byte       // 客户端->服务端
-	keyS2C []byte       // 服务端->客户端
-	proto  int          // 协商出的协议版本：4（v4 AAD 帧）或 0（v2/v3 无 AAD 帧）
-	pending []byte // 上一帧解密后还没读完的载荷
+	conn    net.Conn
+	br      *bufio.Reader
+	keyMu   sync.RWMutex // 保护 keyC2S/keyS2C：Close 清零时与读写帧并发（M-24）
+	keyC2S  []byte       // 客户端->服务端
+	keyS2C  []byte       // 服务端->客户端
+	proto   int          // 协商出的协议版本：4（v4 AAD 帧）或 0（v2/v3 无 AAD 帧）
+	pending []byte       // 上一帧解密后还没读完的载荷
 	Host    string
 	Port    int
 }

@@ -1,13 +1,17 @@
 // 自定义加密隧道 - Go 客户端
 // 用法：
-//   tunnel-client -config client.yaml          启动 SOCKS5 + HTTP 代理
-//   tunnel-client -config client.yaml -unproxy  只清除 Windows 系统代理，不启动
+//
+//	tunnel-client -config client.yaml          启动 SOCKS5 + HTTP 代理
+//	tunnel-client -config client.yaml -unproxy  只清除 Windows 系统代理，不启动
+//
 // 配置全在 YAML 里（见 config.example.yaml），不用改代码。
-//   SOCKS5（默认 127.0.0.1:10808）+ HTTP/HTTPS 代理（默认 127.0.0.1:10809）
-//   分流：按域名/IP 段决定走隧道还是直连；直连用本机 DNS，走隧道由服务端解析。
-//   系统代理（Windows，可开关）、局域网监听（0.0.0.0，可开关）。
-//   本地控制台（Web 界面，默认 http://127.0.0.1:10810）：浏览器打开，
-//   点按钮切线路、开关系统代理、测连通性，不用重启客户端。
+//
+//	SOCKS5（默认 127.0.0.1:10808）+ HTTP/HTTPS 代理（默认 127.0.0.1:10809）
+//	分流：按域名/IP 段决定走隧道还是直连；直连用本机 DNS，走隧道由服务端解析。
+//	系统代理（Windows，可开关）、局域网监听（0.0.0.0，可开关）。
+//	本地控制台（Web 界面，默认 http://127.0.0.1:10810）：浏览器打开，
+//	点按钮切线路、开关系统代理、测连通性，不用重启客户端。
+//
 // 代理服务与系统代理的实现在 proxy 包里（与浏览器内置版共用）。
 package main
 

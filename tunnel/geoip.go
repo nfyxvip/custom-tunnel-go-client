@@ -7,13 +7,15 @@
 // 原始 CN CIDR：IPv4 8161 条、IPv6 7028 条；合并后：IPv4 5314 段、IPv6 4661 段。
 //
 // 文件格式 geoip_cn.bin（小端序）：
-//   magic "GCN1" | uint32 v4段数 | uint32 v6段数
-//   v4 段：每段 8 字节（start uint32, end uint32），按 start 升序
-//   v6 段：每段 32 字节（start 16B, end 16B），按 start 升序
+//
+//	magic "GCN1" | uint32 v4段数 | uint32 v6段数
+//	v4 段：每段 8 字节（start uint32, end uint32），按 start 升序
+//	v6 段：每段 32 字节（start 16B, end 16B），按 start 升序
+//
 // 文件共 191,676 字节，go:embed 进二进制，单文件发布。
 //
 // 查找用二分搜索 O(log n)，不做线性扫描。数据损坏时 lookup 返回 false
-//（geoip 规则视为不匹配），不影响其他功能。
+// （geoip 规则视为不匹配），不影响其他功能。
 package tunnel
 
 import (

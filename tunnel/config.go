@@ -295,6 +295,15 @@ func LoadConfig(path string) (*Config, error) {
 // active_server；serverName 为空时用配置里的 active_server，
 // 再为空时用 servers[0]。旧版单服务器配置（无 servers）不受影响。
 func LoadConfigWithServer(path, serverName string) (*Config, error) {
+	// I-2：校验配置文件权限。过松（组/其他用户可读可写）只警告、不报错——
+	// 警告写进启动日志提醒收紧权限（chmod 600）；报错会让已在跑的、
+	// 权限为 644 的既有配置在重启时直接起不来，代价比风险大。
+	// 与服务端 loadConfig 的行为一致。
+	if fi, err := os.Stat(path); err == nil {
+		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+			log.Printf("WARNING: config file %s permissions are %04o (group/other can access); run chmod 600 %s", path, perm, path)
+		}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -515,8 +524,27 @@ func (c *Config) normalizeServer(s Server) (*Server, error) {
 	if err != nil {
 		return nil, errors.New("psk_hex is not valid hex")
 	}
+	// I-2：拒绝弱 PSK——全零或全部字节相同（如 "11…11"）的 64 hex。
+	// 这类值通常是占位符或误填的测试值，真随机 32 字节撞上的概率可忽略。
+	// 与服务端 loadConfig 的行为一致。
+	if isWeakPSK(psk) {
+		return nil, fmt.Errorf("psk_hex for key_id %q is weak (all zero or repeated byte); generate one with: openssl rand -hex 32", s.KeyID)
+	}
 	s.psk = psk
 	return &s, nil
+}
+
+// isWeakPSK 判断 PSK 是否弱：全零，或全部 32 字节都相同。
+func isWeakPSK(psk []byte) bool {
+	if len(psk) == 0 {
+		return true
+	}
+	for _, b := range psk[1:] {
+		if b != psk[0] {
+			return false
+		}
+	}
+	return true
 }
 
 // TLSConfig 按当前节点生成 TLS 客户端配置（uTLS：外层握手模仿 Chrome 的 ClientHello，

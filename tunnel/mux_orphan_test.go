@@ -22,7 +22,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,7 +152,7 @@ func TestDialStreamDeadPoolNoOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	psk, _ := hex.DecodeString(pskHex)
 	var accepted atomic.Int32
 	go func() {
@@ -262,7 +261,7 @@ func TestDialStreamOverAgePoolNoOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	psk, _ := hex.DecodeString(pskHex)
 	var accepted atomic.Int32
 	go func() {

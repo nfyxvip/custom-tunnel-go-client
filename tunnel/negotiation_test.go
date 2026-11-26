@@ -231,28 +231,28 @@ func muxRoundTrip(t *testing.T, cfg *Config, clientProto, wantProto int) {
 }
 
 func TestNegotiation4x4(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startFakeServer(t, pskHex, 4, true) // v4 服务端，READY 用 AAD 加密
 	cfg := fakeConfig(t, pskHex, port)
 	muxRoundTrip(t, cfg, 4, 4)
 }
 
 func TestNegotiation4x3(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startFakeServer(t, pskHex, 3, false) // v3 服务端：READY proto 3，无 salt 回显
 	cfg := fakeConfig(t, pskHex, port)
 	muxRoundTrip(t, cfg, 4, 3)
 }
 
 func TestNegotiation3x4(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startFakeServer(t, pskHex, 4, false) // v4 服务端，客户端只发 proto 3
 	cfg := fakeConfig(t, pskHex, port)
 	muxRoundTrip(t, cfg, 3, 3)
 }
 
 func TestNegotiation3x3(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startFakeServer(t, pskHex, 3, false)
 	cfg := fakeConfig(t, pskHex, port)
 	muxRoundTrip(t, cfg, 3, 3)
@@ -260,7 +260,7 @@ func TestNegotiation3x3(t *testing.T) {
 
 func TestNegotiation4xV2(t *testing.T) {
 	// 4↔v2：复用握手被拒后 DialStream 回落到 v2 单连接，仍能通。
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startFakeServer(t, pskHex, 2, false)
 	cfg := fakeConfig(t, pskHex, port)
 	pool := cfg.Pool()
@@ -292,7 +292,7 @@ func TestNegotiation4xV2(t *testing.T) {
 
 func TestNegotiationV4ReadyBindingMismatch(t *testing.T) {
 	// v4 服务端回显了错误的 salt：客户端必须拒绝连接（M-17）。
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	cert := testSelfSignedCert(t)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
 	if err != nil {

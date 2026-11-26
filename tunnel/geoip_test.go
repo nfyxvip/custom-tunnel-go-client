@@ -27,11 +27,11 @@ func TestIsCNIP(t *testing.T) {
 		want bool
 	}{
 		// 中国 DNS / 云厂商
-		{"223.5.5.5", true},       // 阿里 DNS
-		{"114.114.114.114", true}, // 114 DNS
-		{"223.6.6.6", true},       // 阿里 DNS
-		{"180.76.76.76", true},    // 百度 DNS
-		{"2400:3200::1", true},    // 阿里云 IPv6
+		{"223.5.5.5", true},        // 阿里 DNS
+		{"114.114.114.114", true},  // 114 DNS
+		{"223.6.6.6", true},        // 阿里 DNS
+		{"180.76.76.76", true},     // 百度 DNS
+		{"2400:3200::1", true},     // 阿里云 IPv6
 		{"240e:960:8000::1", true}, // 天翼云 IPv6
 		// 国外
 		{"8.8.8.8", false},              // Google DNS
@@ -156,7 +156,7 @@ func TestLoadConfigGeoIPDoH(t *testing.T) {
 	yml := `
 server_host: "cca1.655343.xyz"
 server_port: 8443
-psk_hex: "0000000000000000000000000000000000000000000000000000000000000000"
+psk_hex: "715611a05de473bacbad8f5c1043a860718a01f05c238242dc2cb141b007db44"
 socks_listen: "127.0.0.1:10808"
 http_listen: "127.0.0.1:10809"
 verify_peer: true
@@ -167,7 +167,7 @@ default_action: "proxy"
 geoip_doh: "https://dns.google/dns-query"
 `
 	path := filepath.Join(dir, "client.yaml")
-	if err := os.WriteFile(path, []byte(yml), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(yml), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(path)
@@ -187,7 +187,7 @@ geoip_doh: "https://dns.google/dns-query"
 	// 缺省 geoip_doh 时用 Cloudflare 默认值
 	yml2 := strings.Replace(yml, "geoip_doh: \"https://dns.google/dns-query\"\n", "", 1)
 	path2 := filepath.Join(dir, "client2.yaml")
-	if err := os.WriteFile(path2, []byte(yml2), 0644); err != nil {
+	if err := os.WriteFile(path2, []byte(yml2), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg2, err := LoadConfig(path2)

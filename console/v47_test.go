@@ -24,7 +24,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -294,7 +293,7 @@ func v47SelfSignedCert(t *testing.T) tls.Certificate {
 }
 
 func TestConsoleTestReadsFullBody(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	psk, _ := hex.DecodeString(pskHex)
 	cert := v47SelfSignedCert(t)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})

@@ -13,13 +13,17 @@ import (
 	"tunnel-client/tunnel"
 )
 
+// 测试用 PSK（不是真实密钥）：固定的随机值，字节各不相同。
+// 注意：全部字节相同的 64 hex 是弱 PSK，I-2 落地后 LoadConfig 会直接拒绝。
+const testPSKHex = "715611a05de473bacbad8f5c1043a860718a01f05c238242dc2cb141b007db44"
+
 func testConfig(t *testing.T) *tunnel.Config {
 	t.Helper()
 	yaml := "servers:\n" +
 		"  - name: node1\n" +
 		"    host: 127.0.0.1\n" +
 		"    port: 1\n" +
-		"    psk_hex: " + strings.Repeat("ab", 32) + "\n" +
+		"    psk_hex: " + testPSKHex + "\n" +
 		"    key_id: main\n" +
 		"active_server: node1\n" +
 		"socks_listen: 127.0.0.1:10808\n" +

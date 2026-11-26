@@ -19,7 +19,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -187,7 +186,7 @@ func serveStubV3(t *testing.T, conn net.Conn, psk []byte, closeAfterEcho bool) {
 
 // MUX-5：v2only 标记在重试期内为 true，重试期（10 分钟）过后自动清除。
 func TestPoolV2OnlyGate(t *testing.T) {
-	cfg, err := LoadConfigWithServer(writeTestConfig(t, strings.Repeat("ab", 32)), "")
+	cfg, err := LoadConfigWithServer(writeTestConfig(t, testPSKHex), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +219,7 @@ func TestPoolV2OnlyGate(t *testing.T) {
 // 127.0.0.1:1 拒绝连接，DialTunnel 立即失败；若错误是复用特有的
 // ErrMuxNotSupported，说明走了复用路径。
 func TestDialStreamV2OnlyGoesStraightToV2(t *testing.T) {
-	cfg, err := LoadConfigWithServer(writeTestConfig(t, strings.Repeat("ab", 32)), "")
+	cfg, err := LoadConfigWithServer(writeTestConfig(t, testPSKHex), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +242,7 @@ func TestDialStreamV2OnlyGoesStraightToV2(t *testing.T) {
 // MUX-6：Close 等 refillLoop 退出、再关连接；重复 Close 不 panic；
 // Close 之后池为空，且 in-flight 的 refill 不会再往池里加连接。
 func TestPoolCloseWaitsRefill(t *testing.T) {
-	cfg, err := LoadConfigWithServer(writeTestConfig(t, strings.Repeat("ab", 32)), "")
+	cfg, err := LoadConfigWithServer(writeTestConfig(t, testPSKHex), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +320,7 @@ func TestDialStreamRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	psk, _ := hex.DecodeString(pskHex)
 	go func() {
 		for {
@@ -396,7 +395,7 @@ func TestDialStreamV2Fallback(t *testing.T) {
 		}
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
-	cfg, err := LoadConfigWithServer(writeTestConfigPort(t, strings.Repeat("cd", 32), port, false), "")
+	cfg, err := LoadConfigWithServer(writeTestConfigPort(t, testPSKHex, port, false), "")
 	if err != nil {
 		t.Fatal(err)
 	}

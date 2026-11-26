@@ -2,13 +2,17 @@
 package tunnel
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
-const testPSKHex = "1111111111111111111111111111111111111111111111111111111111111111"
-const testPSKHex2 = "2222222222222222222222222222222222222222222222222222222222222222"
+// 测试用 PSK（不是真实密钥）：固定的随机值，字节各不相同。
+// 注意：全 "11"/"22" 这类全部字节相同的 64 hex 是弱 PSK，I-2 落地后
+// LoadConfig 会直接拒绝，不要再把它们写进走 LoadConfig 的测试配置里。
+const testPSKHex = "715611a05de473bacbad8f5c1043a860718a01f05c238242dc2cb141b007db44"
+const testPSKHex2 = "c108e0b1dfed8da472ed42ee7df9782fd0cd5bec80acec3a0a1a82eafcf945f0"
 
 func TestConfigLegacySingleServer(t *testing.T) {
 	// 旧版单服务器配置：无 servers 字段，行为和原来一样。
@@ -249,5 +253,79 @@ func TestDialTunnelFailoverUnreachable(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "59901") {
 		t.Fatalf("error = %q, want it to mention the active server port 59901", err.Error())
+	}
+}
+
+// I-2：弱 PSK（全零或全部字节相同）加载时直接拒绝；正常随机 PSK 通过。
+func TestConfigWeakPSKRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		psk  string
+		weak bool
+	}{
+		{"all zero", strings.Repeat("00", 32), true},
+		{"repeated 0xAA", strings.Repeat("aa", 32), true},
+		{"repeated 0x11", strings.Repeat("11", 32), true},
+		{"normal random", testPSKHex, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := dir + "/client.yaml"
+			yamlData := "server_host: example.com\n" +
+				"server_port: 8443\n" +
+				"psk_hex: \"" + tc.psk + "\"\n" +
+				"socks_listen: \"127.0.0.1:10808\"\n"
+			if err := writeFile(path, []byte(yamlData)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadConfig(path)
+			if tc.weak {
+				if err == nil {
+					t.Fatal("expected weak psk to be rejected, got nil error")
+				}
+				if !strings.Contains(err.Error(), "weak") {
+					t.Fatalf("error = %q, want it to mention weak psk", err.Error())
+				}
+			} else if err != nil {
+				t.Fatalf("normal psk must load: %v", err)
+			}
+		})
+	}
+}
+
+// I-2：配置文件权限过松（0644）只警告、不拒绝加载；0600 不警告。
+func TestConfigPermissionWarning(t *testing.T) {
+	buf, restore := captureLog(t)
+	defer restore()
+	dir := t.TempDir()
+	path := dir + "/client.yaml"
+	yamlData := "server_host: example.com\n" +
+		"server_port: 8443\n" +
+		"psk_hex: \"" + testPSKHex + "\"\n" +
+		"socks_listen: \"127.0.0.1:10808\"\n"
+	if err := writeFile(path, []byte(yamlData)); err != nil {
+		t.Fatal(err)
+	}
+	// 0644：加载仍成功，但日志里要有 WARNING + 权限位 + chmod 600 提示。
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err != nil {
+		t.Fatalf("0644 config must still load (warn only): %v", err)
+	}
+	if !strings.Contains(buf.String(), "WARNING") || !strings.Contains(buf.String(), "0644") || !strings.Contains(buf.String(), "chmod 600") {
+		t.Fatalf("expected permission WARNING in log, got %q", buf.String())
+	}
+	// 0600：不再警告。
+	buf.Reset()
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "WARNING") {
+		t.Fatalf("0600 config must not warn, got %q", buf.String())
 	}
 }

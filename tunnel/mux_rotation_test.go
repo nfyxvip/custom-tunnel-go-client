@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -111,7 +110,7 @@ func waitDead(t *testing.T, mc *MuxConn, what string) {
 
 // (a) 超龄连接不再接新流；排水中的连接也不接新流。
 func TestPoolPickSkipsOverAgeConn(t *testing.T) {
-	cfg, err := LoadConfigWithServer(writeTestConfig(t, strings.Repeat("ab", 32)), "")
+	cfg, err := LoadConfigWithServer(writeTestConfig(t, testPSKHex), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +148,7 @@ func addFakeStream(mc *MuxConn, id uint32) {
 // (4) 整池超龄且每条都有流：sweep 必须主动拨新连接顶上；
 // 老连接不准被关、老流不准受影响；新开的流必须落在新连接上。
 func TestPoolRotationAllOverAgeWithStreams(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startStubV3(t, pskHex)
 	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, pskHex, port, 2, 2, 4, 60), "")
 	if err != nil {
@@ -218,7 +217,7 @@ func TestPoolRotationAllOverAgeWithStreams(t *testing.T) {
 // 挂着不关，再调 refill（第 2 轮就是自适应 tick），
 // 断言 size 从 4 长到 5 且真的多拨了一条连接。
 func TestPoolAdaptiveGrowWithLiveStreams(t *testing.T) {
-	pskHex := strings.Repeat("ef", 32)
+	pskHex := testPSKHex
 	port := startStubV3(t, pskHex)
 	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, pskHex, port, 4, 4, 16, 0), "")
 	if err != nil {
@@ -289,7 +288,7 @@ func TestPoolAdaptiveGrowWithLiveStreams(t *testing.T) {
 
 // (b) refill 把超龄连接关掉，并补一条新连接，池大小不变。
 func TestPoolRotationRetiresAndRefills(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startStubV3(t, pskHex)
 	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, pskHex, port, 1, 1, 4, 60), "")
 	if err != nil {
@@ -329,7 +328,7 @@ func TestPoolRotationRetiresAndRefills(t *testing.T) {
 
 // (c) pool_max_age_sec=0 时不轮换：老连接照样留在池里、照样接新流。
 func TestPoolRotationDisabled(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startStubV3(t, pskHex)
 	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, pskHex, port, 1, 1, 4, 0), "")
 	if err != nil {
@@ -365,7 +364,7 @@ func TestPoolRotationDisabled(t *testing.T) {
 
 // (d) v2only 时 refill 不补连接、不轮换，回落路径不受影响。
 func TestPoolRotationKeepsV2Fallback(t *testing.T) {
-	cfg, err := LoadConfigWithServer(writeTestConfig(t, strings.Repeat("ab", 32)), "")
+	cfg, err := LoadConfigWithServer(writeTestConfig(t, testPSKHex), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +384,7 @@ func TestPoolRotationKeepsV2Fallback(t *testing.T) {
 
 // PoolMaxAge 配置解析：不填默认 300 秒；0 关闭；超范围钳住。
 func TestPoolMaxAgeConfig(t *testing.T) {
-	cfg, err := LoadConfigWithServer(writeTestConfig(t, strings.Repeat("ab", 32)), "")
+	cfg, err := LoadConfigWithServer(writeTestConfig(t, testPSKHex), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +400,7 @@ func TestPoolMaxAgeConfig(t *testing.T) {
 		{120, 120 * time.Second},   // 正常值
 		{9999, 3600 * time.Second}, // 超过上限钳到 3600
 	} {
-		cfg, err := LoadConfigWithServer(writeTestConfigPool(t, strings.Repeat("ab", 32), 1, 8, 4, 16, tc.yamlVal), "")
+		cfg, err := LoadConfigWithServer(writeTestConfigPool(t, testPSKHex, 1, 8, 4, 16, tc.yamlVal), "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,14 +412,14 @@ func TestPoolMaxAgeConfig(t *testing.T) {
 
 // pool_min/max 校验：1 <= min <= size <= max <= 16。
 func TestPoolMinMaxConfig(t *testing.T) {
-	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, strings.Repeat("ab", 32), 1, 8, 10, 6, 300), "")
+	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, testPSKHex, 1, 8, 10, 6, 300), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.PoolMinSize != 8 || cfg.PoolMaxSize != 8 {
 		t.Fatalf("min/max = %d/%d, want 8/8 (clamped to size)", cfg.PoolMinSize, cfg.PoolMaxSize)
 	}
-	cfg, err = LoadConfigWithServer(writeTestConfigPool(t, strings.Repeat("ab", 32), 1, 8, 4, 16, 300), "")
+	cfg, err = LoadConfigWithServer(writeTestConfigPool(t, testPSKHex, 1, 8, 4, 16, 300), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +461,7 @@ func TestAdaptDecision(t *testing.T) {
 // 自适应扩池：有流等过空位时，两个 refill 轮次后（第 2 轮跑自适应）
 // size 从 2 长到 3，并真的多拨了一条连接。
 func TestPoolAdaptiveGrowOnWait(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startStubV3(t, pskHex)
 	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, pskHex, port, 2, 2, 4, 60), "")
 	if err != nil {
@@ -487,7 +486,7 @@ func TestPoolAdaptiveGrowOnWait(t *testing.T) {
 // 自适应缩池：持续空闲 3 个自适应 tick 后 size 减 1，
 // 被挑中的连接先排水（不直接掐流），下一轮流走完后关闭。
 func TestPoolAdaptiveShrinkWhenIdle(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startStubV3(t, pskHex)
 	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, pskHex, port, 3, 2, 4, 60), "")
 	if err != nil {
@@ -525,7 +524,7 @@ func TestPoolAdaptiveShrinkWhenIdle(t *testing.T) {
 
 // 服务端压力大（延迟 EMA 超 2 秒）时不扩池。
 func TestPoolAdaptiveNoGrowWhenServerSlow(t *testing.T) {
-	pskHex := strings.Repeat("cd", 32)
+	pskHex := testPSKHex
 	port := startStubV3(t, pskHex)
 	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, pskHex, port, 2, 2, 4, 60), "")
 	if err != nil {
