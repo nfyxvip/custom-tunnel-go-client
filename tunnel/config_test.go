@@ -3,6 +3,7 @@ package tunnel
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -306,6 +307,31 @@ func TestConfigPermissionWarning(t *testing.T) {
 		"socks_listen: \"127.0.0.1:10808\"\n"
 	if err := writeFile(path, []byte(yamlData)); err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// Windows：Go 的 FileMode 不反映真实 ACL，LoadConfig 跳过权限
+		// 警告；os.Chmod 在 Windows 上也改不了权限位，所以无论 Chmod
+		// 成什么值，加载都不应出现 WARNING。
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(path); err != nil {
+			t.Fatalf("config must still load on windows: %v", err)
+		}
+		if strings.Contains(buf.String(), "WARNING") {
+			t.Fatalf("windows must not emit permission WARNING, got %q", buf.String())
+		}
+		buf.Reset()
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(path); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(buf.String(), "WARNING") {
+			t.Fatalf("windows must not emit permission WARNING, got %q", buf.String())
+		}
+		return
 	}
 	// 0644：加载仍成功，但日志里要有 WARNING + 权限位 + chmod 600 提示。
 	if err := os.Chmod(path, 0644); err != nil {

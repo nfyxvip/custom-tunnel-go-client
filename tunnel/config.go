@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -299,9 +300,15 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	// 警告写进启动日志提醒收紧权限（chmod 600）；报错会让已在跑的、
 	// 权限为 644 的既有配置在重启时直接起不来，代价比风险大。
 	// 与服务端 loadConfig 的行为一致。
-	if fi, err := os.Stat(path); err == nil {
-		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-			log.Printf("WARNING: config file %s permissions are %04o (group/other can access); run chmod 600 %s", path, perm, path)
+	// Windows 下跳过：Go 的 FileMode 在 Windows 上不反映真实 ACL
+	// （文件恒为 0666，可写文件读到的 mode 永远是 0666），os.Chmod
+	// 也改不了它；校验只会误报。Windows 的文件保护靠 ACL 与用户
+	// 目录权限，不靠 Unix 权限位。
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(path); err == nil {
+			if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+				log.Printf("WARNING: config file %s permissions are %04o (group/other can access); run chmod 600 %s", path, perm, path)
+			}
 		}
 	}
 	data, err := os.ReadFile(path)
