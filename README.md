@@ -1,4 +1,4 @@
-# 自定义加密隧道 - Go 客户端（协议 v2）
+# 自定义加密隧道 - Go 客户端（协议 v2）-muse
 
 Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
 **协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
