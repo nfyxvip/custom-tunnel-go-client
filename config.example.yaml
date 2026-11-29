@@ -12,29 +12,29 @@
 # 换节点不用改文件里的 active_server 也可以：启动时加 -server <名字> 临时覆盖，
 # 例如：tunnel-client.exe -config client.yaml -server friend-vps
 servers:
-  - name: "cloudcone"               # 节点名（自己起，唯一）
-    host: "cca1.655343.xyz"         # 隧道域名
-    port: 443                       # 隧道端口（2026-11-20 起改走 443，s-ui 已删）
+  - name: "sanfo"                   # 节点名（自己起，唯一）
+    host: "sanfo.655343.xyz"        # 隧道域名（朋友 VPS，Docker 部署的 v3.0.1，2026-11-29）
+    port: 443                       # 隧道端口（Docker 的 Nginx 在 443 终止 TLS）
     # 预共享密钥：32 字节随机数，hex 编码（64 个 hex 字符）。
     # 生成方法：openssl rand -hex 32
     # 必须和该节点服务端 config.yaml 里同一 key_id 的 psk_hex 是同一个值。
-    psk_hex: "PASTE_CLOUDCONE_64_HEX_CHARS_HERE"
+    psk_hex: "PASTE_SANFO_64_HEX_CHARS_HERE"
     # PSK 标识（协议 v2）：告诉服务端用哪把 PSK。默认 "main"。
-    key_id: "main"
+    key_id: "main2"
     # ca_file: "cacert.pem"         # 本节点用的 CA 包；为空时用下面的全局 ca_file
-  - name: "friend-vps"
-    host: "sanfo.655343.xyz"  # 朋友 VPS 域名
-    port: 8443
-    psk_hex: "PASTE_FRIEND_VPS_64_HEX_CHARS_HERE"
-    key_id: "main"
+  - name: "cloudcone"
+    host: "cca2.655343.xyz"         # 隧道域名（cca1 现为 decoy，不要用）
+    port: 443                       # 隧道端口（v3.0.1：Nginx 在 443 终止 TLS）
+    psk_hex: "PASTE_CLOUDCONE_64_HEX_CHARS_HERE"
+    key_id: "main2"
   - name: "lsj33"
-    host: "lsj33.yqyw.us"  # 朋友给的第二台 VPS（2026-11-20），新节点
+    host: "lsj33.yqyw.us"  # 朋友给的第二台 VPS，新节点
     port: 8443
     psk_hex: "PASTE_LSJ33_64_HEX_CHARS_HERE"
     key_id: "main2"  # 2026-11-20 轮换：旧 main PSK 在压测时见光，已换 main2
 
 # 当前用的节点名；为空时用 servers[0]。
-active_server: "cloudcone"
+active_server: "sanfo"
 
 # 旧版单服务器配置（只有 server_host / server_port / psk_hex / key_id，
 # 没有 servers）仍然能用，行为和原来一样；新配置建议用上面的 servers 列表。

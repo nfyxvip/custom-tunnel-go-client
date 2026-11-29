@@ -564,6 +564,17 @@ func main() {
 		}
 	}()
 
+	// 关窗口（点 X）/注销/关机时也恢复系统代理（只在 -sysproxy 模式下
+	// 有系统代理要恢复）。这些事件不会变成 SIGINT/SIGTERM，
+	// signal.Notify 接不到；不注册处理器的话进程被强行结束，系统代理
+	// 就留在指向已死监听的状态（见文件头注释）。
+	if pm != nil {
+		proxy.OnConsoleClose(func() {
+			pm.Disable()
+			os.Exit(0)
+		})
+	}
+
 	// 建第一个浏览器窗口（必须在主线程；webview 包的 init 已锁定主线程）。
 	w := newBrowserWindow()
 	trackWindow(w)

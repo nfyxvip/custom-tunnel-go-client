@@ -2,6 +2,11 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.9 — 2026-11-29
+
+- 修复：关命令行窗口（点 X）退出后系统代理不恢复。原因：客户端只处理 SIGINT/SIGTERM（Ctrl+C），关窗口时 Windows 发的是 CTRL_CLOSE_EVENT，Go 不会把它转成 signal，保存的系统代理旧值没被恢复，代理留在指向已死监听（127.0.0.1:10809/10808）的状态，电脑上不了网。修复：`proxy.OnConsoleClose`（`proxy/console_close_windows.go`，用 `golang.org/x/sys/windows` 的 `SetConsoleCtrlHandler`，已有依赖）捕获 CTRL_CLOSE_EVENT / CTRL_LOGOFF_EVENT / CTRL_SHUTDOWN_EVENT，在事件里恢复系统代理再退出；CTRL_C_EVENT 仍返回 FALSE 交给 Go 自身的 SIGINT 处理，Ctrl+C 行为不变。控制台版与浏览器版（-sysproxy 模式）共用同一个 helper。
+- 配置模板更新：`config.example.yaml` 跟进当前部署——sanfo 改走 Docker v3.0.1 的 443（sanfo.655343.xyz:443）、cloudcone 改 cca2（cca1 现为 decoy）、三节点 key_id 均为 main2、默认节点 sanfo；PSK 仍为占位符。
+
 ## v4.8 — 2026-11-26
 
 - CI：新增 GitHub Actions（`.github/workflows/ci.yml`）——Linux 跑 `gofmt` 门禁 + `go vet` + `go test -race`，Windows 跑 `go vet` + `go test`；Go 1.24。`cmd/browser` 不在 CI 内（依赖 CGO + WebView2，Linux 要 GTK/WebKit、Windows 要 mingw-w64，仍由发布流程在构建机上编译）。

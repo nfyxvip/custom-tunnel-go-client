@@ -66,6 +66,11 @@ func main() {
 		os.Exit(0)
 	}
 
+	// 关窗口（点 X）/注销/关机时也恢复系统代理再退出。
+	// 这些事件不会变成 SIGINT/SIGTERM，signal.Notify 接不到；
+	// 不注册处理器的话进程被直接杀掉，系统代理就留在指向已死监听的状态。
+	proxy.OnConsoleClose(shutdown)
+
 	// 信号：Ctrl+C / 终止时恢复系统代理再退出。
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
