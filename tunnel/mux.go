@@ -57,6 +57,14 @@ var (
 	slowOpenLogThreshold = 5 * time.Second
 	// poolCloseWaitTimeout Pool.Close 等 refillLoop 退出的时限（L-23）。
 	poolCloseWaitTimeout = 35 * time.Second
+	// poolDialWaitTimeout DialStream 等池子空位的最长时限：池满时不再现拨
+	// 新 TLS 连接，而是等流位释放；超时后回落 v2 单连接（兜底）。
+	poolDialWaitTimeout = 10 * time.Second
+	// poolPickRetryInterval DialStream 等池子空位时两次 pick 的间隔。
+	poolPickRetryInterval = 10 * time.Millisecond
+	// poolGrowWaitTimeout 等在途的池扩容拨号完成的最长时限（拨号本身最长
+	// 约 DialTimeoutSec+SetupTimeoutSec，留出余量）。
+	poolGrowWaitTimeout = 15 * time.Second
 )
 
 // errStreamDeadline 流的 SetDeadline 到期（M-20）。
@@ -623,6 +631,12 @@ type Pool struct {
 	lastWait     time.Time     // 最近一次新流等过空位的时间
 	idleTicks    int           // 连续空闲的自适应 tick 数
 	tickCount    int           // refill 轮数（自适应每 2 轮跑一次，即 10 秒）
+	// v4.10 严格复用：池扩容拨号单飞（由 growMu 保护），突发不再各自现拨
+	// TLS 连接。growing 为 true 表示已有 goroutine 正在拨号扩容，
+	// growDone 在该次拨号完成时关闭，等它的调用方重拾 pick()。
+	growMu   sync.Mutex
+	growing  bool
+	growDone chan struct{}
 }
 
 // v2RetryInterval v2only 标记多久后重试图复用（服务端可能已升级）。
@@ -945,6 +959,98 @@ func (p *Pool) healthyCountLocked() int {
 	return n
 }
 
+// usableCountLocked 返回池里 pick() 能选中的连接数（未断、未排水、未超龄），
+// 调用方须持 p.mu。
+// healthyCountLocked 把“超龄但还没被轮换标成 draining”的连接也算健康，
+// 但 pick() 会跳过它们——用健康数判断“池满还是缺连接”会在超龄池上
+// 误判为满员、让 DialStream 空等下去。扩容/等空位的决策一律用可用数。
+func (p *Pool) usableCountLocked() int {
+	n := 0
+	now := time.Now()
+	for _, mc := range p.conns {
+		if mc == nil || mc.isDead() || !mc.drainingAt.IsZero() {
+			continue
+		}
+		if p.maxAge > 0 && now.Sub(mc.createdAt) >= p.maxAge {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// poolState 一次取回（可用连接数，目标池大小），调用方无需持锁。
+// DialStream 用它判断池子是“需要扩容”还是“已满员等空位”。
+// 可用数 = pick() 能选中的连接数（未断、未排水、未超龄），不是健康数。
+func (p *Pool) poolState() (usable, size int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.usableCountLocked(), p.size
+}
+
+// growOne 池扩容拨号（单飞）：只在池子低于目标大小时拨一条新连接。
+// 返回 (true, nil) 表示本次调用把一条新连接放进了池；
+// 返回 (false, nil) 表示已有其他 goroutine 在扩容、或池子已被填满，
+// 调用方应重拾 pick() 而不是自己再拨一条；
+// 返回 (false, err) 表示拨号失败（调用方回落 v2）。
+// 服务端是 v2（proto 不是 3/4）时返回 ErrMuxNotSupported，调用方据此标记
+// v2only 并回落 v2。
+// v4.10：修复突发超开——旧 DialStream 里每个并发调用在池为空时各自调
+// dialOne()，30 条并发流就开 30 条 TLS 连接；现在同一时刻最多一个
+// 扩容拨号在途，其余调用方等它完成、复用新连接。
+func (p *Pool) growOne() (bool, error) {
+	p.growMu.Lock()
+	if p.growing {
+		done := p.growDone
+		p.growMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(poolGrowWaitTimeout):
+		}
+		return false, nil
+	}
+	// 复核池子仍需扩容（refill 或其他扩容可能刚把它填满）。
+	// 锁顺序固定为 growMu -> mu，不存在反向加锁，不会死锁。
+	// 用可用数（不含超龄连接）判断：超龄连接 pick() 选不中，池子
+	// 实际已无可用连接，必须补新连接顶上。
+	p.mu.Lock()
+	needGrow := !p.closed && p.usableCountLocked() < p.size
+	p.mu.Unlock()
+	if !needGrow {
+		p.growMu.Unlock()
+		return false, nil
+	}
+	p.growing = true
+	p.growDone = make(chan struct{})
+	p.growMu.Unlock()
+
+	mc, proto, err := p.dialOne()
+
+	p.growMu.Lock()
+	p.growing = false
+	close(p.growDone)
+	p.growMu.Unlock()
+
+	if err != nil {
+		return false, err
+	}
+	if proto != 3 && proto != 4 {
+		// 服务端是 v2：不支持复用，关掉这条连接，调用方回落 v2。
+		_ = mc.Close()
+		return false, ErrMuxNotSupported
+	}
+	p.mu.Lock()
+	if !p.closed && p.usableCountLocked() < p.size {
+		p.conns = append(p.conns, mc)
+		p.mu.Unlock()
+		return true, nil
+	}
+	// 池在拨号期间已被 refill 填满：多余连接直接关掉，不留孤儿。
+	p.mu.Unlock()
+	_ = mc.Close()
+	return false, nil
+}
+
 // pick 选活动流最少的那条健康连接，没有则返回 nil。
 // v4.5：排水中的连接和超龄的连接不再接新流。
 func (p *Pool) pick() *MuxConn {
@@ -995,6 +1101,13 @@ func (p *Pool) Close() {
 
 // DialStream 开一条到目标的流（复用模式；服务端不支持 v3 时回落 v2 单连接）。
 // 返回 io.ReadWriteCloser，代理层直接当普通连接用。
+// v4.10 严格复用：流只走池子里的连接。
+//   - 池子低于目标大小时才扩容，且扩容拨号单飞（growOne），突发并发不再
+//     各自现拨 TLS 连接；
+//   - 池子已满员时等流位释放（短间隔重拾 pick），不再现拨超出池子上限的
+//     连接；等满 poolDialWaitTimeout 仍无空位才回落 v2（兜底）。
+//
+// 自适应扩/缩仍由后台 refillLoop 负责，本函数不改池大小。
 func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
 	pool := cfg.Pool()
 	// MUX-5：已知当前节点不支持 v3 且重试期未到，直接走 v2，
@@ -1002,75 +1115,50 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 	if pool.isV2Only() {
 		return DialTunnel(cfg, host, port)
 	}
-	// 先看池里有没有可用的复用连接
-	if mc := pool.pick(); mc != nil {
-		start := time.Now()
-		if s, err := mc.openStream(host, port); err == nil {
-			// v4.5：建流延迟进 EMA，超 2 秒不扩池。
-			pool.noteLatency(time.Since(start))
-			return s, nil
-		} else if errors.Is(err, ErrTargetConnectFailed) {
-			return nil, err
-		} else if errors.Is(err, errTooManyStreams) {
-			// v4.5：流已满是需求超过容量的信号，记一次等待。
-			pool.noteWait()
+	deadline := time.Now().Add(poolDialWaitTimeout)
+	for {
+		// 先看池里有没有可用的复用连接
+		if mc := pool.pick(); mc != nil {
+			start := time.Now()
+			if s, err := mc.openStream(host, port); err == nil {
+				// v4.5：建流延迟进 EMA，超 2 秒不扩池。
+				pool.noteLatency(time.Since(start))
+				return s, nil
+			} else if errors.Is(err, ErrTargetConnectFailed) {
+				return nil, err
+			} else if errors.Is(err, errTooManyStreams) {
+				// v4.5：流已满是需求超过容量的信号，记一次等待。
+				pool.noteWait()
+			}
+			// 其他错误（连接刚死等）：往下走，看是扩容还是等空位。
+		} else {
+			// 池里没有可用连接，但可用连接已满员，说明需求超过容量。
+			if usable, size := pool.poolState(); usable >= size {
+				pool.noteWait()
+			}
 		}
-		// 其他错误（连接刚死等）：继续往下走，现拨一条
-	} else {
-		// v4.5：池里没有可用连接，但健康连接已满员，说明需求超过容量。
-		pool.mu.Lock()
-		full := pool.healthyCountLocked() >= pool.size
-		pool.mu.Unlock()
-		if full {
-			pool.noteWait()
+		// 池子低于目标大小：单飞扩容拨号；已有扩容在途或池已被填满时
+		// growOne 返回 (false, nil)，直接重拾 pick()。
+		if usable, size := pool.poolState(); usable < size {
+			grew, err := pool.growOne()
+			if err != nil {
+				if errors.Is(err, ErrMuxNotSupported) {
+					// 当前节点不支持 v3：标记回落，下次直接走 v2
+					pool.markV2Only()
+				}
+				// 复用连接拨不通：回落 v2 单连接（DialTunnel 自带故障转移）
+				return DialTunnel(cfg, host, port)
+			}
+			_ = grew // 无论是否由本次调用扩容，都重拾 pick() 再试
+			continue
 		}
-	}
-	// 池里没有可用连接：现拨一条（失败则回落 v2）
-	mc, proto, err := pool.dialOne()
-	if err != nil {
-		if errors.Is(err, ErrTargetConnectFailed) {
-			return nil, err
+		// 池子已满员：等流位释放，不再现拨新 TLS 连接。
+		if time.Now().After(deadline) {
+			// 等太久仍无空位：回落 v2 单连接兜底，不让调用方无限等下去。
+			return DialTunnel(cfg, host, port)
 		}
-		if errors.Is(err, ErrMuxNotSupported) {
-			// 当前节点不支持 v3：标记回落，下次直接走 v2
-			pool.markV2Only()
-		}
-		// 复用连接拨不通：回落 v2 单连接（DialTunnel 自带故障转移）
-		return DialTunnel(cfg, host, port)
+		time.Sleep(poolPickRetryInterval)
 	}
-	if proto != 3 && proto != 4 {
-		// 服务端是 v2：标记回落，关闭这条连接，走 v2 单连接
-		_ = mc.Close()
-		pool.markV2Only()
-		return DialTunnel(cfg, host, port)
-	}
-	// 把新连接放进池里，再开流。先清掉已死的连接再算名额：池死后 conns 里
-	// 仍占着死连接，旧代码按健康数算满时新连接进不了池、用完一次就成
-	// 孤儿——孤儿的 pingLoop 永远跑下去，服务端永不回收，2026-11-22
-	// 安卓手机就是这样占满 CloudCone 85 个名额的。实在进不了池
-	// （池已关或全是活连接）时，用完即关，不留孤儿。
-	pool.mu.Lock()
-	pool.pruneDeadLocked()
-	pooled := false
-	// v4.5：按健康连接数算名额（排水中的不占名额）。
-	if !pool.closed && pool.healthyCountLocked() < pool.size {
-		pool.conns = append(pool.conns, mc)
-		pooled = true
-	}
-	pool.mu.Unlock()
-	// v4.5：建流延迟进 EMA，超 2 秒不扩池。
-	start := time.Now()
-	s, err := mc.openStream(host, port)
-	if err != nil {
-		// 开流失败：这条连接没进池也不会再被用，立即关掉。
-		_ = mc.Close()
-		return nil, err
-	}
-	pool.noteLatency(time.Since(start))
-	if pooled {
-		return s, nil
-	}
-	return &ownedStream{Stream: s, mc: mc}, nil
 }
 
 // pruneDeadLocked 从池里删掉已死的连接（调用方须持 p.mu）。
@@ -1087,18 +1175,4 @@ func (p *Pool) pruneDeadLocked() {
 		p.conns[i] = nil
 	}
 	p.conns = live
-}
-
-// ownedStream 没进池的连接只为本流服务：流关闭时连同连接一起关闭，
-// 不留孤儿连接（DialStream 孤儿泄漏修复，2026-11-23）。
-type ownedStream struct {
-	*Stream
-	mc   *MuxConn
-	once sync.Once
-}
-
-func (s *ownedStream) Close() error {
-	err := s.Stream.Close()
-	s.once.Do(func() { _ = s.mc.Close() })
-	return err
 }

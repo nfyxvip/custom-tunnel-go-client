@@ -2,6 +2,11 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.10 — 2026-11-30
+
+- 修复连接池突发超开：池为空/瞬间不可用时每个并发 DialStream 各自现拨一条 TLS 连接，30 条并发流开 30 条 TLS 连接，撞服务端单 IP 上限（2026-11-30 手机测速时服务端 0.5 秒内看到约 27 条短连接）。根因：DialStream 的现拨回落无协调，池大小检查在拨号之后，超出的连接已建好才被当成一次性连接丢弃。修复：DialStream 严格复用池子——扩容拨号单飞（`Pool.growOne`，同一时刻最多一个拨号在途，其余等它完成再复用新连接）；池满员时等流位释放（短间隔重拾 pick），不再现拨超出池子上限的连接；等满 10 秒仍无空位回落 v2 兜底。扩容/等空位的判断改用可用数（不含超龄连接），超龄池的新连接直接进池顶替，不再产生一次性 ownedStream（已删除该类型，超龄孤儿测试随之更新为入池断言）。自适应扩/缩与后台 refill 不变。
+- 测试：新增 `TestPoolBurstDoesNotOverDial`（30 并发流，修复前开 30 条 TLS 连接，修复后只开 1 条）；实测 sgun 节点：30 并发流服务端日志只出现 1 条新 TLS 连接（mux v4），无超限、无报错。
+
 ## v4.9 — 2026-11-29
 
 - 修复：关命令行窗口（点 X）退出后系统代理不恢复。原因：客户端只处理 SIGINT/SIGTERM（Ctrl+C），关窗口时 Windows 发的是 CTRL_CLOSE_EVENT，Go 不会把它转成 signal，保存的系统代理旧值没被恢复，代理留在指向已死监听（127.0.0.1:10809/10808）的状态，电脑上不了网。修复：`proxy.OnConsoleClose`（`proxy/console_close_windows.go`，用 `golang.org/x/sys/windows` 的 `SetConsoleCtrlHandler`，已有依赖）捕获 CTRL_CLOSE_EVENT / CTRL_LOGOFF_EVENT / CTRL_SHUTDOWN_EVENT，在事件里恢复系统代理再退出；CTRL_C_EVENT 仍返回 FALSE 交给 Go 自身的 SIGINT 处理，Ctrl+C 行为不变。控制台版与浏览器版（-sysproxy 模式）共用同一个 helper。

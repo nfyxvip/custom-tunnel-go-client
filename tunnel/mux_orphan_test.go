@@ -9,6 +9,9 @@
 //
 // 修复：DialStream 入池前先清死连接再算名额；实在进不了池的连接用
 // ownedStream 包起来，流关闭时连同连接一起关闭。
+// v4.10 严格复用：DialStream 用可用数（不含超龄连接）判断扩容，新连接
+// 直接进池，不再产生一次性的 ownedStream；流只走池子里的连接，
+// 超龄/多余连接由后台轮换排水回收，同样不留孤儿。
 package tunnel
 
 import (
@@ -253,7 +256,10 @@ func TestDialStreamDeadPoolNoOrphan(t *testing.T) {
 // 无人关闭，pingLoop 永远跑下去，服务端永不回收。池连接多在启动时一起
 // 建成、一起超龄，每 5 分钟的轮换窗口里活跃浏览会漏出多条；64 流打满时
 // 同理（openStream 报 errTooManyStreams 后现拨的连接也进不了池）。
-// 修复后：进不了池的连接包成 ownedStream，流关闭时连同连接一起关闭。
+// v4.5 修复：进不了池的连接包成 ownedStream，流关闭时连同连接一起关闭。
+// v4.10 严格复用：DialStream 用可用数（不含超龄连接）判断扩容，新连接
+// 直接进池顶替超龄连接，不再产生一次性的 ownedStream；流只走池子里的
+// 连接，超龄连接由后台轮换排水回收，同样不留孤儿。
 func TestDialStreamOverAgePoolNoOrphan(t *testing.T) {
 	cert := testSelfSignedCert(t)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
@@ -325,7 +331,8 @@ func TestDialStreamOverAgePoolNoOrphan(t *testing.T) {
 	}
 	_ = s0.Close()
 
-	// 下一条流只能现拨新连接：旧代码里它进不了池，成孤儿。
+	// 下一条流：池里没有可用连接（两条都超龄），新拨的连接必须进池
+	// 顶替超龄连接，而不是用完即弃的一次性连接。
 	s, err := DialStream(cfg, "example.com", 443)
 	if err != nil {
 		t.Fatalf("DialStream over-age: %v", err)
@@ -333,46 +340,41 @@ func TestDialStreamOverAgePoolNoOrphan(t *testing.T) {
 	if accepted.Load() != 3 {
 		t.Fatalf("accepted conns = %d, want 3 (2 pooled + 1 fresh)", accepted.Load())
 	}
-	owned, ok := s.(*ownedStream)
+	st, ok := s.(*Stream)
 	if !ok {
-		// 旧代码的症状：返回的是裸 *Stream，流关后连接还活着，成孤儿。
-		st := s.(*Stream)
-		_ = s.Close()
-		if !st.mc.isDead() {
-			t.Fatal("orphan leak: fresh conn not pooled and still alive after stream close (must be ownedStream)")
+		t.Fatalf("over-age stream must be pooled *Stream, got %T (fresh conn must join the pool)", s)
+	}
+	pool.mu.Lock()
+	inPool := false
+	for _, mc := range pool.conns {
+		if mc == st.mc {
+			inPool = true
 		}
-		t.Fatalf("stream must be *ownedStream, got %T", s)
 	}
-	// 修复后：流关闭时连接一起关闭，不留孤儿。
-	mc := owned.mc
+	pool.mu.Unlock()
+	if !inPool {
+		t.Fatal("over-age stream conn is not in the pool (orphan leak)")
+	}
+	// 流关闭后连接必须还留在池里（不是用完即弃的孤儿）。
 	_ = s.Close()
-	if !mc.isDead() {
-		t.Fatal("ownedStream.Close must close the underlying conn")
+	if n := healthyConns(pool); n < 1 {
+		t.Fatalf("after stream close, healthy conns = %d, want >= 1 (fresh conn must stay pooled)", n)
 	}
-}
-
-// TestOwnedStreamClosesConn：没进池的流关闭时，必须连同连接一起关闭。
-func TestOwnedStreamClosesConn(t *testing.T) {
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	// 读掉对端发来的帧，避免 Stream.Close() 的写阻塞。
-	go func() { _, _ = io.Copy(io.Discard, c2) }()
-	tc := &TunnelConn{conn: c1, br: bufio.NewReader(c1), keyC2S: make([]byte, 32), keyS2C: make([]byte, 32)}
-	mc := &MuxConn{tc: tc, streams: make(map[uint32]*Stream), done: make(chan struct{})}
-	s := &Stream{mc: mc, id: 3, recv: make(chan []byte, 4), openDone: make(chan error, 1), done: make(chan struct{})}
-	mc.streams[3] = s
-	owned := &ownedStream{Stream: s, mc: mc}
-	if err := owned.Close(); err != nil {
-		t.Fatalf("ownedStream.Close: %v", err)
+	// 再下一条流必须复用池里的新连接，不再拨新连接。
+	before := accepted.Load()
+	s2, err := DialStream(cfg, "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialStream over-age #2: %v", err)
 	}
-	if !mc.isDead() {
-		t.Fatal("ownedStream.Close must close the underlying conn")
+	st2, ok := s2.(*Stream)
+	if !ok {
+		t.Fatalf("stream #2 must be *Stream, got %T", s2)
 	}
-	if mc.streamCount() != 0 {
-		t.Fatalf("streamCount after ownedStream.Close = %d, want 0", mc.streamCount())
+	if st2.mc != st.mc {
+		t.Fatal("stream #2 must reuse the fresh pooled conn, not dial a new one")
 	}
-	// 幂等：再关一次不 panic。
-	_ = owned.Close()
-	_ = s.Close()
+	if accepted.Load() != before {
+		t.Fatalf("stream #2 dialled a new conn (accepted %d -> %d): orphan leak", before, accepted.Load())
+	}
+	_ = s2.Close()
 }
