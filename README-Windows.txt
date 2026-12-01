@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.15
+自定义加密隧道 - Go 客户端（Windows 版）v4.16
 
 client.yaml 已填好你的真实配置（sgun / sanfo / sanfo-native /
 cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
@@ -13,6 +13,19 @@ cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.16 改了什么：
+- 优化了点 X 关命令行窗口后系统代理恢复的速度（v4.15 能恢复，但要等
+  好几秒）。以前恢复是三步通知串行：写注册表 → SETTINGS_CHANGED(39)
+  → REFRESH(37) → WM_SETTINGCHANGE 广播，任何一步拖住都会拖住恢复
+  和退出。现在拆成关键路径 + best-effort：写注册表 + 39 先同步完成
+  （浏览器下一次连接就直连），37 + 广播改成后台跑、最多等 300ms，
+  超时也不拖住退出。恢复耗时打进日志（system proxy restored in …ms、
+  shutdown complete in …ms），复测时可以计时。看门狗路径同样受益。
+  注意：浏览器已打开的标签页里正在进行的连接，失败后要按浏览器自己
+  的节奏重试，这部分客户端改不了；计时日志能分清是哪一段慢。
+  注意：控制台 token 每次启动都会变，旧标签页会报
+  forbidden: bad console token，要用当次启动日志里那行完整链接打开。
 
 v4.15 改了什么：
 - 修了点 X 关命令行窗口后系统代理仍不恢复（v4.14 修完用户实测仍复现）。

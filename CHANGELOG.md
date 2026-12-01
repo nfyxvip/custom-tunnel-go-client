@@ -2,6 +2,32 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.16 — 2026-12-01
+
+- 优化：点 X 关命令行窗口后系统代理恢复得慢（v4.15 用户实测“现在好像
+  可以了”，但恢复要等好几秒）。定位：恢复路径是注册表写回 →
+  InternetSetOption(SETTINGS_CHANGED=39) → InternetSetOption(REFRESH=37)
+  → SendNotifyMessage(HWND_BROADCAST, WM_SETTINGCHANGE) 三步通知串行，
+  任何一步拖住都会拖住恢复和退出；5 秒是关窗口时 CTRL_CLOSE 留给
+  清理的上限。REFRESH 的作用是“重读注册表并通知其他正在运行的进程”，
+  SETTINGS_CHANGED 是“让 WinINET 下次连接时重读注册表”——浏览器下一次
+  连接直连只需要注册表 + 39；SendNotifyMessage 对其他线程的窗口本应
+  立即返回，但全系统广播仍要枚举所有顶层窗口，仍可能被拖慢。
+  修法：通知拆成关键路径 + best-effort。写注册表 + 39 先同步完成并
+  打耗时日志；37 + 广播改成后台跑、最多等 300ms（proxy/best_effort.go
+  的 runBestEffort，附跨平台测试 TestRunBestEffortCompletes/
+  TestRunBestEffortTimesOut），超时或失败只打 warn，不拖住退出；
+  39 失败仍返回错误、不打成功日志（v4.14 的诚实化保留）。
+  恢复耗时打进日志（`system proxy restored in …ms`、
+  `shutdown complete in …ms`），供复测计时；看门狗路径同样受益
+  （它也调 RestoreSystemProxy；看门狗本身是 WaitForSingleObject
+  事件驱动，没有轮询间隔可缩）。SET（启动设代理）和 -unproxy 也
+  共用同一套通知，同样提速。
+- 注意：浏览器已打开的标签页里、经已死代理正在进行的连接（例如在看
+  的视频分片）失败后要按浏览器自己的节奏重试，这部分是浏览器行为，
+  客户端改不了；计时日志能分清“恢复花了多少毫秒”和“浏览器重试花了
+  几秒”。未在真实 Windows 上验证，须用户在 PC 上按复测步骤计时验证。
+
 ## v4.15 — 2026-12-01
 
 - 修复：点 X 关命令行窗口后系统代理仍不恢复（v4.14 修完用户实测仍复现，

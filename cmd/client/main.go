@@ -31,6 +31,11 @@
 // 也会先按文件里的旧值恢复。-unproxy 仍可手动清理。
 // 目标：关掉客户端，系统就自动回到启动前不用代理的上网模式，
 // 浏览器直接上网，不用手动清代理。
+// v4.16：恢复提速——写注册表 + SETTINGS_CHANGED（39）先同步完成
+// （浏览器下一次连接就直连），REFRESH（37）+ WM_SETTINGCHANGE 广播
+// 改成最多等 300ms 的 best-effort，不再串行拖住退出；恢复耗时打进
+// 日志（system proxy restored in …ms、shutdown complete in …ms），
+// 供复测计时。看门狗路径同样受益（它也调 RestoreSystemProxy）。
 package main
 
 import (
@@ -40,6 +45,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"tunnel-client/console"
 	"tunnel-client/proxy"
@@ -99,8 +105,10 @@ func main() {
 	var shutdownOnce sync.Once
 	shutdown := func() {
 		shutdownOnce.Do(func() {
+			start := time.Now()
 			log.Printf("shutting down...")
 			pm.Disable()
+			log.Printf("shutdown complete in %v", time.Since(start).Round(time.Millisecond))
 			os.Exit(0)
 		})
 	}

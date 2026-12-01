@@ -9,11 +9,11 @@ package proxy
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -48,27 +48,63 @@ func internetSetOption(option uintptr) error {
 	return nil
 }
 
-// notifyProxyChanged 通知系统代理设置已变：先调 WinINET 的
-// SETTINGS_CHANGED（让 WinINET 下次连接时重读注册表）+ REFRESH，
-// 再广播 WM_SETTINGCHANGE（让其他应用刷新）。返回两步的合并错误，
-// 调用方必须按失败处理、不得再打“set/restored”成功日志——
-// v4.13 之前这里失败只打 warn、随后照样打成功日志，是假阳性，
-// 用户看到“system proxy restored”却上不了网。广播失败只打 warn，
-// 不计入返回值（WinINET 通知是主路）。
-func notifyProxyChanged() error {
-	var errs []error
+// bestEffortNotifyTimeout：REFRESH + WM_SETTINGCHANGE 广播最多等多久。
+// 正常情况它们几十毫秒内完成；超过这个时间说明有窗口挂住或 WinINET
+// 内部通知被拖住，退出不等它——关键路径（注册表 + SETTINGS_CHANGED）
+// 已经完成，浏览器下一次连接就会直接走新代理。5 秒是关窗口时
+// CTRL_CLOSE 留给清理的上限，300ms 只占其中一小部分。
+const bestEffortNotifyTimeout = 300 * time.Millisecond
+
+// notifyProxyChangedFast 只调关键通知：SETTINGS_CHANGED（39），让 WinINET
+// 下次连接时重读注册表。这是关窗口恢复时浏览器能立刻直连的关键一步，
+// 必须同步完成、失败必须返回错误。
+func notifyProxyChangedFast() error {
 	if err := internetSetOption(internetOptionSettingsChanged); err != nil {
-		errs = append(errs, fmt.Errorf("InternetSetOption(SETTINGS_CHANGED): %w", err))
+		return fmt.Errorf("InternetSetOption(SETTINGS_CHANGED): %w", err)
 	}
-	if err := internetSetOption(internetOptionRefresh); err != nil {
-		errs = append(errs, fmt.Errorf("InternetSetOption(REFRESH): %w", err))
+	return nil
+}
+
+// notifyProxyChangedBestEffort 调次要通知：REFRESH（37，让 WinINET 重读
+// 代理并通知其他正在运行的进程）+ WM_SETTINGCHANGE 广播（让“设置”
+// 应用等非 WinINET 客户端也刷新）。放在后台跑，最多等
+// bestEffortNotifyTimeout；超时或失败只打 warn，不影响返回值——
+// 它们只是让已经在跑的应用更快注意到变化，绝不能拖住退出。
+// 注意：SendNotifyMessage 对其他线程的窗口本应立即返回（微软文档），
+// 但全系统广播仍要枚举所有顶层窗口，某个挂住的窗口或 WinINET 内部
+// 通知仍可能拖慢调用方，所以这里必须有界。
+func notifyProxyChangedBestEffort() {
+	ok := runBestEffort(func() {
+		if err := internetSetOption(internetOptionRefresh); err != nil {
+			log.Printf("warn: InternetSetOption(REFRESH): %v", err)
+		}
+		// HWND_BROADCAST=0xFFFF，WM_SETTINGCHANGE=0x001A。
+		r, _, err := procSendNotifyMessage.Call(0xFFFF, 0x001A, 0, 0)
+		if r == 0 {
+			log.Printf("warn: SendNotifyMessage(WM_SETTINGCHANGE): %v", err)
+		}
+	}, bestEffortNotifyTimeout)
+	if !ok {
+		log.Printf("warn: proxy refresh notification (REFRESH + WM_SETTINGCHANGE) timed out after %v, continuing shutdown", bestEffortNotifyTimeout)
 	}
-	// HWND_BROADCAST=0xFFFF，WM_SETTINGCHANGE=0x001A。
-	r, _, err := procSendNotifyMessage.Call(0xFFFF, 0x001A, 0, 0)
-	if r == 0 {
-		log.Printf("warn: SendNotifyMessage(WM_SETTINGCHANGE): %v", err)
+}
+
+// notifyProxyChanged 通知系统代理设置已变：先同步调关键通知
+// SETTINGS_CHANGED（39），再用有界等待跑次要通知（REFRESH + 广播）。
+// 只在关键通知失败时返回错误——v4.14 之前这里失败只打 warn、随后照样
+// 打成功日志，是假阳性；次要通知失败/超时只打 warn，不影响返回值。
+// v4.16 之前三步通知是串行的，任何一步拖住都会拖住恢复和退出，
+// 关窗口后浏览器要等好几秒才能直连；现在关键路径先完成，
+// 次要通知最多拖 300ms。
+func notifyProxyChanged() error {
+	if err := notifyProxyChangedFast(); err != nil {
+		// 关键通知失败也要尽量补一次次要通知（有些客户端只听 REFRESH/
+		// 广播），但返回值仍是关键通知的错误，调用方不得打成功日志。
+		notifyProxyChangedBestEffort()
+		return err
 	}
-	return errors.Join(errs...)
+	notifyProxyChangedBestEffort()
+	return nil
 }
 
 // SysProxyState 启动前保存的系统代理旧值，用于退出时恢复。
@@ -207,8 +243,9 @@ func SetSystemProxy(socksAddr, httpAddr string) (*SysProxyState, error) {
 		// 注册表已经写好了，代理本身是生效的（新进程读注册表即生效），
 		// 只是运行中的 WinINET 客户端可能收不到刷新通知。
 		// 返回 old、nil 让 Enable() 继续（保存旧值、写状态文件），
-		// 但绝不打“system proxy set”成功日志——通知失败时打成功
-		// 日志是 v4.13 的假阳性根源。
+		// 但绝不打“system proxy set”成功日志——关键通知失败时打成功
+		// 日志是 v4.13 的假阳性根源。次要通知（REFRESH + 广播）
+		// 失败/超时只打 warn，不会走到这里。
 		log.Printf("ERROR: system proxy registry written but refresh notification failed: %v", err)
 		return old, nil
 	}
@@ -216,13 +253,15 @@ func SetSystemProxy(socksAddr, httpAddr string) (*SysProxyState, error) {
 	return old, nil
 }
 
-// RestoreSystemProxy 恢复启动前保存的旧值。返回通知失败的错误
+// RestoreSystemProxy 恢复启动前保存的旧值。返回关键通知失败的错误
 // （注册表恢复本身若失败，见函数内日志）；调用方不得在返回
-// 错误时打“restored/disabled”成功日志。
+// 错误时打“restored/disabled”成功日志。成功时日志里带耗时
+// （注册表写回 + 关键通知 + 最多 300ms 的次要通知），供复测计时用。
 func RestoreSystemProxy(old *SysProxyState) error {
 	if old == nil || !old.saved {
 		return nil
 	}
+	start := time.Now()
 	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
 	if err != nil {
 		log.Printf("ERROR: restore proxy: cannot open registry: %v", err)
@@ -249,7 +288,7 @@ func RestoreSystemProxy(old *SysProxyState) error {
 		log.Printf("ERROR: system proxy registry restored but refresh notification failed: %v", err)
 		return err
 	}
-	log.Printf("system proxy restored")
+	log.Printf("system proxy restored in %v", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
