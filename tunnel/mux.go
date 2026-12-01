@@ -62,9 +62,19 @@ var (
 	poolDialWaitTimeout = 10 * time.Second
 	// poolPickRetryInterval DialStream 等池子空位时两次 pick 的间隔。
 	poolPickRetryInterval = 10 * time.Millisecond
-	// poolGrowWaitTimeout 等在途的池扩容拨号完成的最长时限（拨号本身最长
-	// 约 DialTimeoutSec+SetupTimeoutSec，留出余量）。
-	poolGrowWaitTimeout = 15 * time.Second
+	// poolGrowWaitTimeout 等在途的池扩容拨号完成的最长时限。
+	// M-1（v4.11）：旧值 15 秒短于单次拨号最长耗时（DialTimeoutSec 默认
+	// 10 秒 + SetupTimeoutSec 默认 30 秒 ≈ 40 秒），等待者会在领头拨号
+	// 完成前超时、各自再拨；现对齐到 45 秒（40 秒 + 余量）。
+	poolGrowWaitTimeout = 45 * time.Second
+	// dialStreamTotalTimeout DialStream 从开始到回落完成的最长总时限
+	// （H-2，v4.11）：池等待（poolDialWaitTimeout）+ 回落 DialTunnel
+	// 都计入，超时即报错，不再让代理 handler 被拖住数十秒至两分钟。
+	dialStreamTotalTimeout = 120 * time.Second
+	// fallbackDialMaxConcurrency 回落 DialTunnel 的并发上限（H-2，v4.11）：
+	// 池满/拨号失败时每条等待的流各开一条 v2 TLS 连接，无上限会撞上
+	// 服务端单 IP 上限；超限的回落直接快速失败。
+	fallbackDialMaxConcurrency = 16
 )
 
 // errStreamDeadline 流的 SetDeadline 到期（M-20）。
@@ -405,6 +415,53 @@ func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, dea
 	return nil
 }
 
+// fallbackDialSem 回落 DialTunnel 的并发信号量（H-2，var 供测试调小）。
+var fallbackDialSem = make(chan struct{}, fallbackDialMaxConcurrency)
+
+// dialTunnelFallback 池满/复用失败时回落到 v2 单连接（H-2，v4.11）：
+//   - 并发上限：信号量满时直接快速失败，不再无界新开 TLS 连接；
+//   - 总时限：超过 deadline 未建好即报错；DialTunnel 本身无 context，
+//     超时后返回，迟到的连接在 goroutine 里直接关掉，不留孤儿。
+func dialTunnelFallback(cfg *Config, host string, port int, deadline time.Time) (*TunnelConn, error) {
+	select {
+	case fallbackDialSem <- struct{}{}:
+		defer func() { <-fallbackDialSem }()
+	default:
+		return nil, errors.New("tunnel: too many fallback dials in flight")
+	}
+	type result struct {
+		tun *TunnelConn
+		err error
+	}
+	// H-2 回归教训：res 必须带 1 个缓冲。无缓冲 + 发送端 select/default
+	// 是竞态：DialTunnel 瞬间失败（如连接被拒）时，发送 goroutine 可能
+	// 在主 goroutine 进入接收 select 之前就走到发送——无接收者即走
+	// default 丢弃结果、goroutine 退出，主 goroutine 随后等满整个总时限
+	// 才返回（实测 120 秒），还顺带拖垮调用方的限流窗口。
+	// 缓冲保证发送永不丢；超时后迟到的连接由 cleanup goroutine 关掉。
+	res := make(chan result, 1)
+	go func() {
+		tun, err := DialTunnel(cfg, host, port)
+		res <- result{tun, err}
+	}()
+	timeout := time.Until(deadline)
+	if timeout <= 0 {
+		return nil, errors.New("tunnel: fallback dial timed out")
+	}
+	select {
+	case r := <-res:
+		return r.tun, r.err
+	case <-time.After(timeout):
+		go func() {
+			// 调用方已超时返回：迟到的连接直接关掉，不留孤儿。
+			if r := <-res; r.tun != nil {
+				_ = r.tun.Close()
+			}
+		}()
+		return nil, errors.New("tunnel: fallback dial timed out")
+	}
+}
+
 // readLoop 单 goroutine 读帧，按流 ID 分发到各 Stream 的 recv 通道。
 // 隧道断开/解密失败时关闭全部流并标记死亡。
 // proto 4 时读 v4 复用帧（流头在密文外做 AAD），proto 3 时读 v3 帧。
@@ -476,7 +533,13 @@ func (m *MuxConn) readLoop() {
 		case FramePing:
 			// 服务端不应发 PING，忽略
 		default:
-			return
+			// M-5（v4.11）：未知帧只 RESET 出问题的流，不再断整条连接。
+			// 解密失败仍在上面 err 分支断连接；这里帧已解密成功、只是
+			// 类型未知，错只在本流，整连接上其他流继续走。
+			log.Printf("mux: unknown frame type %d for stream %d (server %s), resetting stream only", typ, id, m.serverName)
+			if id != 0 {
+				m.failStream(id)
+			}
 		}
 	}
 }
@@ -637,6 +700,10 @@ type Pool struct {
 	growMu   sync.Mutex
 	growing  bool
 	growDone chan struct{}
+	// closedCh：Pool.Close() 时关闭（M-12，v4.11），唤醒正在等 growDone
+	// 的 growOne 调用方与 DialStream 循环；在途 DialStream 不再对着
+	// 已关闭的池紧循环（C-1）。
+	closedCh chan struct{}
 }
 
 // v2RetryInterval v2only 标记多久后重试图复用（服务端可能已升级）。
@@ -663,9 +730,20 @@ func newPool(cfg *Config, size int) *Pool {
 	if maxSize < size {
 		maxSize = size
 	}
-	p := &Pool{cfg: cfg, size: size, minSize: minSize, maxSize: maxSize, maxAge: cfg.PoolMaxAge(), stop: make(chan struct{}), refillDone: make(chan struct{})}
+	p := &Pool{cfg: cfg, size: size, minSize: minSize, maxSize: maxSize, maxAge: cfg.PoolMaxAge(), stop: make(chan struct{}), refillDone: make(chan struct{}), closedCh: make(chan struct{})}
 	go p.refillLoop()
 	return p
+}
+
+// isClosed 池是否已关闭（Close() 后为 true）。无锁读 closedCh，
+// 手工构造的 Pool（closedCh 为 nil）恒为 false。
+func (p *Pool) isClosed() bool {
+	select {
+	case <-p.closedCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // adaptTickInterval 自适应每隔几轮 refill 跑一次（refill 每 5 秒一轮，
@@ -853,29 +931,21 @@ func (p *Pool) refill() {
 	}
 	p.conns = append(healthy, draining...)
 	p.mu.Unlock()
+	// H-1（v4.11）：补连接也走单飞 growOne，不再直接调 dialOne()——
+	// 旧 refill 每 5 秒自行拨号，与 DialStream 的 growOne 并发、口径还
+	// 不一致（健康数 vs 可用数），可同时建好两条连接都入池。
+	// growOne 失败（拨不通/v2）即等下一轮；返回 (false, nil) 表示已有
+	// 扩容在途、池已满或已关闭，本轮不再补。
 	for i := 0; i < need; i++ {
-		if mc, proto, err := p.dialOne(); err == nil {
-			if proto != 3 && proto != 4 {
-				// 服务端是 v2：不支持复用，标记回落并关闭这条连接
-				_ = mc.Close()
-				p.markV2Only()
-				return
-			}
-			p.mu.Lock()
-			// v4.5：按健康连接数算名额（排水中的不占名额），否则新连接会被误关。
-			if !p.closed && p.healthyCountLocked() < p.size {
-				p.conns = append(p.conns, mc)
-				p.mu.Unlock()
-			} else {
-				// 池已关闭或并发补连接已把池填满：多余的关掉，不超上限。
-				p.mu.Unlock()
-				_ = mc.Close()
-			}
-		} else {
+		grew, err := p.growOneWait(false)
+		if err != nil {
 			if errors.Is(err, ErrMuxNotSupported) {
 				p.markV2Only()
 			}
 			// 拨不通：等下一轮再试，不阻塞调用方
+			return
+		}
+		if !grew {
 			return
 		}
 	}
@@ -998,13 +1068,28 @@ func (p *Pool) poolState() (usable, size int) {
 // v4.10：修复突发超开——旧 DialStream 里每个并发调用在池为空时各自调
 // dialOne()，30 条并发流就开 30 条 TLS 连接；现在同一时刻最多一个
 // 扩容拨号在途，其余调用方等它完成、复用新连接。
+// v4.11：refill 也走本函数（H-1），见 growOneWait。
 func (p *Pool) growOne() (bool, error) {
+	return p.growOneWait(true)
+}
+
+// growOneWait 同 growOne，但 wait=false 时已有扩容在途即立即返回
+// (false, nil)，不等它完成——供后台 refill 用：refill 不应被一次
+// 漫长的扩容拨号（最长约 40 秒）拖住整轮，也不必等，下一轮再看。
+func (p *Pool) growOneWait(wait bool) (bool, error) {
 	p.growMu.Lock()
 	if p.growing {
 		done := p.growDone
 		p.growMu.Unlock()
+		if !wait {
+			return false, nil
+		}
 		select {
 		case <-done:
+		case <-p.closedCh:
+			// M-12（v4.11）：池关闭即唤醒等待者，不再等满
+			// poolGrowWaitTimeout；调用方重拾 pick() 后由 DialStream
+			// 的关闭检查返回错误，不紧循环（C-1）。
 		case <-time.After(poolGrowWaitTimeout):
 		}
 		return false, nil
@@ -1080,15 +1165,25 @@ func (p *Pool) pick() *MuxConn {
 // 再取连接列表关闭，避免 refill 在 Close 之后又往旧池里加新连接。
 // L-23：等 refill 设 35 秒时限——在途拨号最长约 DialTimeoutSec+SetupTimeoutSec，
 // 超时后不再等，直接关池，避免 Close 无限期卡住。
+// v4.11（C-1/M-12）：先置 closed 并关闭 closedCh、唤醒 growOne 等待者，
+// 再等 refill——在途 DialStream/growOne 立即看到关闭并返回，不再对着
+// 已关闭的池紧循环；refill 看到 closed 也不再往池里加连接。
 func (p *Pool) Close() {
-	p.once.Do(func() { close(p.stop) })
+	p.once.Do(func() {
+		close(p.stop)
+		if p.closedCh != nil {
+			close(p.closedCh)
+		}
+	})
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 	select {
 	case <-p.refillDone:
 	case <-time.After(poolCloseWaitTimeout):
 		log.Printf("pool: close timed out waiting for refill after %v, closing anyway", poolCloseWaitTimeout)
 	}
 	p.mu.Lock()
-	p.closed = true
 	conns := p.conns
 	p.conns = nil
 	p.mu.Unlock()
@@ -1108,15 +1203,29 @@ func (p *Pool) Close() {
 //     连接；等满 poolDialWaitTimeout 仍无空位才回落 v2（兜底）。
 //
 // 自适应扩/缩仍由后台 refillLoop 负责，本函数不改池大小。
+// v4.11（C-1）：循环每次都查池关闭与总时限，growOne 未扩容且仍无可用
+// 连接时睡一小会再重拾——池关闭后 pick() 恒为 nil、growOne 恒返回
+// (false, nil)，旧循环无睡眠无时限地空转、占满一个 CPU 核；
+// 回落 DialTunnel 走 dialTunnelFallback（H-2：并发上限 + 总时限）。
 func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
 	pool := cfg.Pool()
 	// MUX-5：已知当前节点不支持 v3 且重试期未到，直接走 v2，
 	// 不再每次先拨一次复用连接（TCP+uTLS+认证）再回落。
+	start := time.Now()
+	overallDeadline := start.Add(dialStreamTotalTimeout)
 	if pool.isV2Only() {
-		return DialTunnel(cfg, host, port)
+		return dialTunnelFallback(cfg, host, port, overallDeadline)
 	}
-	deadline := time.Now().Add(poolDialWaitTimeout)
+	deadline := start.Add(poolDialWaitTimeout)
 	for {
+		// C-1：池已关闭（切节点/断开丢弃旧池）时立即返回，不再紧循环。
+		if pool.isClosed() {
+			return nil, io.ErrClosedPipe
+		}
+		// C-1：总时限兜底——无论在哪一分支，超时都不再循环。
+		if time.Now().After(overallDeadline) {
+			return nil, errors.New("mux: dial stream timed out")
+		}
 		// 先看池里有没有可用的复用连接
 		if mc := pool.pick(); mc != nil {
 			start := time.Now()
@@ -1147,15 +1256,20 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 					pool.markV2Only()
 				}
 				// 复用连接拨不通：回落 v2 单连接（DialTunnel 自带故障转移）
-				return DialTunnel(cfg, host, port)
+				return dialTunnelFallback(cfg, host, port, overallDeadline)
 			}
 			_ = grew // 无论是否由本次调用扩容，都重拾 pick() 再试
+			// C-1：growOne 未扩容且池里仍无可用连接时睡一小会再重拾，
+			// 避免无进展时高频空转。
+			if pool.pick() == nil {
+				time.Sleep(poolPickRetryInterval)
+			}
 			continue
 		}
 		// 池子已满员：等流位释放，不再现拨新 TLS 连接。
 		if time.Now().After(deadline) {
 			// 等太久仍无空位：回落 v2 单连接兜底，不让调用方无限等下去。
-			return DialTunnel(cfg, host, port)
+			return dialTunnelFallback(cfg, host, port, overallDeadline)
 		}
 		time.Sleep(poolPickRetryInterval)
 	}

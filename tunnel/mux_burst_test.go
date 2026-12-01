@@ -86,4 +86,18 @@ func TestPoolBurstDoesNotOverDial(t *testing.T) {
 	if live > 8 {
 		t.Fatalf("pool conns after burst = %d, want <= 8", live)
 	}
+	// v4.11（H-1）：跑过一次 refill tick（5 秒）再查——后台补连接也走
+	// 单飞 growOne，突发后池已满时不得再新开 TLS 连接。
+	time.Sleep(6 * time.Second)
+	got = accepted.Load()
+	t.Logf("after one refill tick: %d TLS connections total", got)
+	if got > 8 {
+		t.Fatalf("after refill tick, burst opened %d TLS connections, want <= 8 (pool size 4)", got)
+	}
+	pool.mu.Lock()
+	live = len(pool.conns)
+	pool.mu.Unlock()
+	if live > 8 {
+		t.Fatalf("pool conns after refill tick = %d, want <= 8", live)
+	}
 }

@@ -87,9 +87,10 @@ func main() {
 				log.Printf("console: %v", err)
 			}
 		}()
-		// CON-1：控制台 token 只在启动时打印这一次（改状态的 POST 要带它，
-		// 控制台页面里已内嵌，浏览器打开页面直接可用；curl 等外部调用可从这里取）。
-		log.Printf("console token: %s", cs.Token())
+		// H-4（v4.11）：控制台 token 不再内嵌进页面，打开页面须带它——
+		// 启动日志里只打印这一次含 token 的完整链接（浏览器打开直接可用；
+		// curl 等外部调用也可从这里取）。不带 token 的 GET / 直接 403。
+		log.Printf("console: open http://%s/?token=%s in your browser to switch servers and toggle the system proxy", cfg.ConsoleListen, cs.Token())
 	}
 
 	var wg sync.WaitGroup
@@ -112,8 +113,5 @@ func main() {
 		}()
 	}
 	log.Printf("tunnel client (go) started: server %s (%s:%d), failover to %v", cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, cfg.ServerNames())
-	if cfg.ConsoleListen != "" && cfg.ConsoleListen != "off" {
-		log.Printf("console: open http://%s in your browser to switch servers and toggle the system proxy", cfg.ConsoleListen)
-	}
 	wg.Wait()
 }

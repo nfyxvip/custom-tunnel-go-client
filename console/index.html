@@ -77,9 +77,16 @@
 
 <script>
 let state = { active: "", servers: [], proxyEnabled: false, proxySupported: true };
-const CONSOLE_TOKEN = "__CONSOLE_TOKEN__"; // 启动时替换成本进程的随机 token，POST 都要带它
+// H-4（v4.11）：token 不再由服务端内嵌进页面，改从打开页面时带的 ?token= 参数里读。
+// 未带 token 时页面打不开（服务端 GET / 直接 403），须用启动日志里打印的控制台链接打开。
+const CONSOLE_TOKEN = new URLSearchParams(location.search).get('token') || '';
 
 async function refresh() {
+  if (!CONSOLE_TOKEN) {
+    document.getElementById('nodeMsg').textContent = '未带控制台 token：请用启动日志里打印的控制台链接（带 ?token= 参数）打开本页。';
+    document.getElementById('nodeMsg').className = 'msg err';
+    return;
+  }
   try {
     const r = await fetch('/api/status', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     state = await r.json();

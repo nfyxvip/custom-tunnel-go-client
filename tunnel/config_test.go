@@ -70,6 +70,9 @@ func TestConfigMultiServer(t *testing.T) {
 		"    key_id: \"main\"\n" +
 		"active_server: \"friend-vps\"\n" +
 		"socks_listen: \"127.0.0.1:10808\"\n" +
+		// H-3（v4.11）：verify_peer 未写默认 true；本测试只测节点选择，
+		// 显式写 false 保持旧行为（不读 ca_file），默认 true 另有专测。
+		"verify_peer: false\n" +
 		"ca_file: \"cacert.pem\"\n"
 	if err := writeFile(path, []byte(yamlData)); err != nil {
 		t.Fatal(err)

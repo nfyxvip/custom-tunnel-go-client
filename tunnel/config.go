@@ -3,6 +3,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
@@ -66,8 +67,8 @@ type Config struct {
 
 	SOCKSListen string `yaml:"socks_listen"` // 如 "127.0.0.1:10808"，空表示不启用
 	HTTPListen  string `yaml:"http_listen"`  // 如 "127.0.0.1:10809"，空表示不启用
-	VerifyPeer  bool   `yaml:"verify_peer"`
-	CAFile      string `yaml:"ca_file"` // 可选：指定 CA 包（如 cacert.pem）；为空且 verify_peer=true 时用系统根证书
+	VerifyPeer  bool   `yaml:"verify_peer"`  // 未写默认 true（H-3，v4.11）；false 只用于本地自签测试
+	CAFile      string `yaml:"ca_file"`      // 可选：指定 CA 包（如 cacert.pem）；为空且 verify_peer=true 时用系统根证书
 
 	Rules         []Rule `yaml:"rules"`
 	DefaultAction string `yaml:"default_action"` // "proxy" 或 "direct"，默认 proxy
@@ -315,9 +316,30 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// H-3（v4.11）：严格 YAML 解析——未知字段（拼写错误，如 verify-peer）
+	// 直接报错，不再静默忽略。
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err := dec.Decode(&cfg); err != nil {
 		return nil, err
+	}
+	// H-3（v4.11）：verify_peer 未写时默认 true——以前 bool 零值 false，
+	// 漏写或拼错即静默跳过证书校验。显式写 false 仍可关闭（本地自签测试用）。
+	// 注意：不能用 Config.UnmarshalYAML 做默认——yaml.v3 的 Node.Decode
+	// 不继承 Decoder 的 KnownFields，严格校验会失效；这里用 probe 结构
+	// 单独探测该键是否存在。
+	var probe struct {
+		VerifyPeer *bool `yaml:"verify_peer"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return nil, err
+	}
+	if probe.VerifyPeer == nil {
+		cfg.VerifyPeer = true
+	}
+	if !cfg.VerifyPeer {
+		log.Printf("WARNING: verify_peer is false, TLS certificate verification is disabled; only use this for local self-signed testing")
 	}
 	cfg.mu = &sync.RWMutex{}
 	cfg.poolMu = &sync.Mutex{}

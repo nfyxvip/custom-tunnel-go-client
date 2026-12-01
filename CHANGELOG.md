@@ -2,6 +2,19 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.11 — 2026-12-01
+
+审计修复 Phase 1（客户端核心；审计报告 `~/workspace/tunnel-audit-2026-12-01.md`）：
+- **C-1**：池关闭后 `DialStream` 紧循环（v4.10 新引入）。切节点/断开时在途请求对着已关闭的池空转、占满一个 CPU 核、永久挂起。修复：`Pool.Close()` 先置 `closed` 并关闭 `closedCh` 唤醒等待者、再等 refill；`DialStream` 循环每次都查池关闭与总时限，`growOne` 未扩容且仍无可用连接时睡一小会再重拾。
+- **M-12**：`Pool.Close` 不唤醒 `growOne` 等待者——等待者改在 `closedCh` 上同时等，关池即醒，不再等满等待时限。
+- **M-1**：`growOne` 等待时限 15 秒短于单次拨号最长耗时（约 40 秒），对齐到 45 秒。
+- **H-1**：后台 `refill` 绕过单飞 `growOne` 直接拨号，与 `DialStream` 的扩容并发、口径不一致。修复：`refill` 也走 `growOneWait(false)`（已有扩容在途即跳过，不拖住整轮）。
+- **H-2**：池满 10 秒回落 `DialTunnel` 无并发上限、无总时限、无取消。修复：回落走 `dialTunnelFallback`——并发上限 16、总时限 120 秒（自 `DialStream` 开始计）、超时后迟到的连接直接关掉。另修一个实现中引入的竞态：结果通道无缓冲 + 发送端 `select/default` 会在 `DialTunnel` 瞬间失败时丢结果、让调用方等满 120 秒（`TestConsoleTestRateLimit` 在 `-race` 并行下因此失败）；现用带缓冲通道 + 超时 cleanup。
+- **H-3**：`verify_peer` 默认 `false` + YAML 非严格解析，拼写错误静默跳过证书校验。修复：未写默认 `true`（显式 `false` 仍可关闭，启动打 WARNING）；`LoadConfig` 改用严格 YAML 解析（`KnownFields`），未知/拼写错误字段启动即报错。
+- **H-4**：控制台 token 可经未鉴权的 `GET /` 直接取得。修复：`GET /` 也要鉴权（`?token=` 参数或 `X-Console-Token` 头），token 不再注入页面（JS 从 URL 里读）；启动日志改为打印含 token 的完整控制台链接。
+- **M-5**：`readLoop` 收到未知帧即断整条连接。修复：只 RESET 出问题的流，其他流继续走。
+- 测试：新增 `TestDialStreamClosedPoolReturnsPromptly`、`TestGrowOneWaiterWokenByPoolClose`、`TestRefillUsesSingleFlight`、`TestDialStreamFallbackTimeout`、`TestDialStreamFallbackConcurrencyLimit`、`TestDialTunnelFallbackFastFailRace`、`TestGrowWaitTimeoutAligned`、`TestReadLoopUnknownFrameResetsStreamOnly`、`TestVerifyPeerDefaultsTrue`、`TestStrictYAMLRejectsUnknownFields`、`TestConsoleIndexRequiresToken`；突发测试跑过一次 refill tick 再断言。`TestConfigMultiServer` 显式写 `verify_peer: false`（默认已改 true）。
+
 ## v4.10 — 2026-11-30
 
 - 修复连接池突发超开：池为空/瞬间不可用时每个并发 DialStream 各自现拨一条 TLS 连接，30 条并发流开 30 条 TLS 连接，撞服务端单 IP 上限（2026-11-30 手机测速时服务端 0.5 秒内看到约 27 条短连接）。根因：DialStream 的现拨回落无协调，池大小检查在拨号之后，超出的连接已建好才被当成一次性连接丢弃。修复：DialStream 严格复用池子——扩容拨号单飞（`Pool.growOne`，同一时刻最多一个拨号在途，其余等它完成再复用新连接）；池满员时等流位释放（短间隔重拾 pick），不再现拨超出池子上限的连接；等满 10 秒仍无空位回落 v2 兜底。扩容/等空位的判断改用可用数（不含超龄连接），超龄池的新连接直接进池顶替，不再产生一次性 ownedStream（已删除该类型，超龄孤儿测试随之更新为入池断言）。自适应扩/缩与后台 refill 不变。

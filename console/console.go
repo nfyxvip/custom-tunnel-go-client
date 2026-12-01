@@ -5,7 +5,6 @@
 package console
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
@@ -36,8 +35,9 @@ type Server struct {
 	start    time.Time
 	shutdown func() // main 传入的优雅退出函数（恢复系统代理后退出进程）
 	// token 本进程随机生成的控制台 token（CON-1）：所有改状态的 POST
-	// 都要带 X-Console-Token 头；页面里内嵌了它，浏览器打开页面就能用，
-	// 不用手动复制。启动时 main 会把它打印一次到日志。
+	// 都要带 X-Console-Token 头；打开页面要带启动日志里打印的
+	// ?token= 参数（H-4，v4.11：token 不再内嵌进页面，未鉴权的
+	// GET / 拿不到它）。启动时 main 会把含 token 的链接打印一次到日志。
 	// H-14：GET /api/status、/api/test 也要带 token（见 requireAuth）。
 	token string
 	// testMu/testHits：/api/test 的速率限制状态（L-24），按客户端 IP 计。
@@ -146,10 +146,32 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// H-4（v4.11）：GET / 也要鉴权——旧页面未鉴权且把 token 内嵌在 HTML 里，
+	// 本机任意进程（console_listen 配成 0.0.0.0 时局域网任意主机）取一次
+	// 页面就拿到 token，/api/* 的鉴权形同虚设。现在 token 不再注入页面：
+	// 打开页面须带启动日志里打印的 ?token= 参数（或 X-Console-Token 头），
+	// 页面 JS 从 URL 里读 token 再调接口；未带/带错一律 403，且响应里
+	// 不含 token。
+	if !s.checkIndexToken(r) {
+		http.Error(w, "forbidden: bad console token", http.StatusForbidden)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	// CON-1：把本进程 token 内嵌进页面，JS 的 POST 会带上它。
-	// 页面只在本机浏览器打开，token 不会离开本机。
-	_, _ = w.Write(bytes.Replace(indexHTML, []byte("__CONSOLE_TOKEN__"), []byte(s.token), 1))
+	_, _ = w.Write(indexHTML)
+}
+
+// checkIndexToken 校验 GET / 的 token：?token= 查询参数或
+// X-Console-Token 头，任一与本进程 token 常量时间比对通过即可。
+// 不校验 Origin：浏览器首次导航不带 Origin/Referer，token 本身就是鉴权。
+func (s *Server) checkIndexToken(r *http.Request) bool {
+	got := r.URL.Query().Get("token")
+	if got == "" {
+		got = r.Header.Get("X-Console-Token")
+	}
+	if len(got) != len(s.token) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
 }
 
 type statusResp struct {
