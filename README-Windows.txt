@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.14
+自定义加密隧道 - Go 客户端（Windows 版）v4.15
 
 client.yaml 已填好你的真实配置（sgun / sanfo / sanfo-native /
 cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
@@ -13,6 +13,24 @@ cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.15 改了什么：
+- 修了点 X 关命令行窗口后系统代理仍不恢复（v4.14 修完用户实测仍复现）。
+  根因：v4.13 注册的关窗口处理器是错的——回调返回 TRUE 的那一刻
+  Windows 就直接终止进程，主线程根本没机会清理（微软文档：返回 TRUE
+  时 no other handler called and the system terminates the process；
+  5 秒是处理器自身的运行上限，不是返回后留给主线程的宽限）。
+  现在删掉了自己的处理器，靠 Go 运行时把关窗口转成 SIGTERM，
+  主线程收到后恢复系统代理再退出；Ctrl+C、控制台退出按钮也走同一条路。
+  目标：关掉客户端，系统就自动回到启动前不用代理的上网模式，
+  浏览器直接上网，不用手动清代理。
+- 加了看门狗：启动时再起一个不挂控制台的子进程（任务管理器里会看到
+  两个 tunnel-client.exe，是正常的），等父进程死后按状态文件恢复
+  系统代理。点 X、任务管理器结束任务、崩溃都能覆盖；但
+  taskkill /F /IM tunnel-client.exe 会按名字把父子一起杀掉，
+  那时看门狗也救不了，退回下次启动恢复。
+  注意：控制台 token 每次启动都会变，旧标签页会报
+  forbidden: bad console token，要用当次启动日志里那行完整链接打开。
 
 v4.14 改了什么：
 - 修了点 X 关命令行窗口后系统代理仍不恢复（v4.13 修完用户实测仍复现）。

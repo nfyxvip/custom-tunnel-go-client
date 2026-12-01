@@ -14,14 +14,23 @@
 //
 // 代理服务与系统代理的实现在 proxy 包里（与浏览器内置版共用）。
 //
-// 退出时恢复系统代理（v4.13 修法，见 proxy/console_close_windows.go）：
-// 关窗口（CTRL_CLOSE_EVENT）时，Windows 回调线程只关一个 channel 就返回，
-// 真正的恢复代理 + 退出由下面 main goroutine 的 select 执行；
+// 退出时恢复系统代理（v4.15 修法，见 proxy/console_close_windows.go）：
+// 不再注册自己的控制台控制处理器——v4.13 那套处理器是错的：回调返回
+// TRUE 的那一刻 Windows 就直接终止进程，主线程根本没机会清理
+// （微软 HandlerRoutine 文档：返回 TRUE 时 no other handler called
+// and the system terminates the process；5 秒是处理器自身的运行上限，
+// 不是返回后留给主线程的宽限）。现在靠 Go 运行时自己的处理器：
+// 它把关窗口（CTRL_CLOSE_EVENT）/注销/关机转成 SIGTERM 发给
+// signal.Notify 的接收方，再 block() 挂起给主线程留出清理时间；
 // Ctrl+C（SIGINT）、控制台“退出客户端”按钮、代理服务报错退出
-// 都走同一个 shutdown（sync.Once，只执行一次）。另外 Enable() 成功后
-// 会把旧代理值落盘到配置文件同目录的 .tunnel-sysproxy-state.json，
-// 进程被强杀（taskkill /F、断电、崩溃）导致没机会恢复时，下次启动
-// 先按文件里的旧值恢复。-unproxy 仍可手动清理。
+// 都走同一个 shutdown（sync.Once，只执行一次）。
+// 另外 Enable() 成功后会把旧代理值落盘到配置文件同目录的
+// .tunnel-sysproxy-state.json，进程被强杀（taskkill /F、断电、崩溃）
+// 导致没机会恢复时，由看门狗子进程（-watchdog 模式，见
+// watchdog_windows.go）在父进程死后按文件里的旧值恢复；下次启动
+// 也会先按文件里的旧值恢复。-unproxy 仍可手动清理。
+// 目标：关掉客户端，系统就自动回到启动前不用代理的上网模式，
+// 浏览器直接上网，不用手动清代理。
 package main
 
 import (
@@ -43,11 +52,22 @@ func main() {
 	cfgPath := flag.String("config", "client.yaml", "path to client config file (YAML)")
 	server := flag.String("server", "", "use this server from the servers list (overrides active_server in config)")
 	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy and exit")
+	// 看门狗模式（隐藏参数，父进程自动 spawn，用户不要手动调）：
+	// 等 parentPID 的进程死后，按状态文件把系统代理恢复到旧值再退出。
+	watchdogPID := flag.Int("watchdog", 0, "watchdog mode: watch this parent PID and restore the system proxy when it dies (internal use only)")
+	watchdogState := flag.String("watchdog-state", "", "watchdog mode: path to the .tunnel-sysproxy-state.json file (internal use only)")
 	flag.Parse()
 
 	// 系统代理状态文件（兜底恢复用）：配置文件同目录的
 	// .tunnel-sysproxy-state.json，只含 PID 与旧代理值，不含 PSK。
 	statePath := proxy.SysproxyStateFilePath(*cfgPath)
+
+	// 看门狗模式：不启动代理服务、不 spawn 看门狗、不开控制台，
+	// 只等父进程死后恢复系统代理。
+	if *watchdogPID != 0 {
+		runWatchdog(*watchdogPID, *watchdogState)
+		return
+	}
 
 	if *unproxy {
 		if err := proxy.ClearSystemProxy(); err != nil {
@@ -72,17 +92,10 @@ func main() {
 	// 由下面的 shutdown 显式调 Disable，Disable 本身幂等，多调无害）。
 	defer pm.Disable()
 
-	// 关窗口信号：必须在 Enable() 之前注册，否则启动瞬间关窗口
-	// 会漏掉事件（Enable 之前代理还没设，漏了也没损失，但注册本身
-	// 必须早于任何可能触发退出的操作）。
-	closeCh := proxy.ConsoleCloseChan()
-
-	// 优雅退出：恢复系统代理再退出。信号、关窗口、控制台的
+	// 优雅退出：恢复系统代理再退出。信号、控制台的
 	// “退出客户端”按钮共用同一个 shutdown，只执行一次。
 	// 注意：shutdown 只在正常 Go 线程里执行（main goroutine、
-	// 信号 goroutine、控制台处理 goroutine），绝不在 Windows 的
-	// 控制台回调线程里执行——回调线程上拿锁/调 WinINET/调 os.Exit
-	// 是 v4.9 修复失效的根因（见 proxy/console_close_windows.go）。
+	// 信号 goroutine、控制台处理 goroutine）。
 	var shutdownOnce sync.Once
 	shutdown := func() {
 		shutdownOnce.Do(func() {
@@ -90,6 +103,27 @@ func main() {
 			pm.Disable()
 			os.Exit(0)
 		})
+	}
+
+	// 信号：必须在 Enable() 之前注册，否则启动瞬间关窗口会漏掉事件
+	// （Enable 之前代理还没设，漏了也没损失，但注册本身必须早于
+	// 任何可能触发退出的操作）。Go 运行时会把关窗口
+	// （CTRL_CLOSE_EVENT）/注销/关机转成 SIGTERM 发到这里，
+	// 再 block() 挂起给主线程留出清理时间——这是 v4.15 起唯一
+	// 的关窗口路径（见 proxy/console_close_windows.go）。
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	// 看门狗：只在要开系统代理时 spawn，放在 Enable() 之前——
+	// 它等的是父进程句柄，Enable() 之后才写状态文件也不影响它；
+	// 父进程被强杀时它按状态文件恢复。启动失败只打警告，
+	// 不影响父进程（看门狗是安全网，不是必需品）。
+	if cfg.SystemProxy && proxy.SystemProxySupported {
+		if wpid, err := spawnWatchdog(*cfgPath, statePath); err != nil {
+			log.Printf("warn: start system proxy watchdog: %v", err)
+		} else {
+			log.Printf("system proxy watchdog started (pid %d)", wpid)
+		}
 	}
 
 	// 启动时先恢复上次被强杀留下的系统代理（状态文件残留且 PID 已死），
@@ -100,13 +134,6 @@ func main() {
 			log.Fatalf("set system proxy: %v", err)
 		}
 	}
-
-	// 信号：Ctrl+C / 终止时恢复系统代理再退出。Go 运行时会把
-	// CTRL_CLOSE_EVENT 也转成 SIGTERM（runtime 的 ctrlHandler），
-	// 但我们的 ConsoleCloseChan 处理器先执行、返回 TRUE 后运行时
-	// 的处理器不再被调用，所以 SIGTERM 在这里只是第二层兜底。
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	// 本地控制台（Web 界面）：默认 127.0.0.1:10810，配置 console_listen: "off" 可关闭。
 	if cfg.ConsoleListen != "" && cfg.ConsoleListen != "off" {
@@ -158,12 +185,10 @@ func main() {
 	}()
 	log.Printf("tunnel client (go) started: server %s (%s:%d), failover to %v", cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, cfg.ServerNames())
 
-	// 主循环：等关窗口、信号、代理服务退出三者之一。以前是 wg.Wait()
-	// 死等，关窗口信号到了也没人处理——现在 select 能被唤醒。
+	// 主循环：等信号、代理服务退出二者之一。关窗口（点 X）会经 Go
+	// 运行时变成 SIGTERM 走 sigCh；以前是 wg.Wait() 死等，
+	// 关窗口信号到了也没人处理——现在 select 能被唤醒。
 	select {
-	case <-closeCh:
-		log.Printf("console closing, restoring system proxy...")
-		shutdown()
 	case <-sigCh:
 		shutdown()
 	case err := <-errCh:

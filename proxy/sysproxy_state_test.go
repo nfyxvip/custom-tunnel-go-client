@@ -100,20 +100,40 @@ func TestRecoverStaleSysProxyStateNoFile(t *testing.T) {
 	}
 }
 
-// TestConsoleCloseChanNonWindows：非 Windows 上返回 nil channel，
-// select 它永远阻塞（等同于“未收到关闭事件”）。
-func TestConsoleCloseChanNonWindows(t *testing.T) {
-	if SystemProxySupported {
-		t.Skip("windows-only behaviour differs; tested on Windows")
+// （ConsoleCloseChan 在 v4.15 已删除：关窗口不再靠注册自己的控制台
+// 处理器，见 proxy/console_close_windows.go——回调返回 TRUE 的那一刻
+// Windows 就直接终止进程，清理根本没机会跑；现在由 Go 运行时把
+// CTRL_CLOSE_EVENT 转成 SIGTERM，走 signal.Notify 那条路。）
+
+// TestRecoverStaleStateForPIDWrongPID：文件里记录的 PID 不是看门狗
+// 看守的父进程 PID → 不动文件，返回 false（双实例时不帮倒忙）。
+func TestRecoverStaleStateForPIDWrongPID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".tunnel-sysproxy-state.json")
+	if err := writeSysProxyState(path, 999999, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
 	}
-	ch := ConsoleCloseChan()
-	if ch != nil {
-		t.Fatal("non-Windows ConsoleCloseChan must return nil")
+	if RecoverStaleStateForPID(path, 111111) {
+		t.Fatal("wrong pid must not be recovered")
 	}
-	select {
-	case <-ch:
-		t.Fatal("nil channel must never fire")
-	case <-time.After(10 * time.Millisecond):
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		t.Fatal("another instance's state file must be kept")
+	}
+}
+
+// TestRecoverStaleStateForPIDDeadPID：文件里记录的 PID 就是看门狗
+// 看守的父进程 PID 且已死 → 恢复并删文件，返回 true。
+func TestRecoverStaleStateForPIDDeadPID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".tunnel-sysproxy-state.json")
+	if err := writeSysProxyState(path, 999999, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !RecoverStaleStateForPID(path, 999999) {
+		t.Fatal("dead watched pid must be recovered")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("stale state file must be removed after recovery")
 	}
 }
 

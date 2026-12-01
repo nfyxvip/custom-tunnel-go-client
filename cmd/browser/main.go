@@ -20,8 +20,11 @@
 // 看到“多出口 US+CN”）。只保留 CIDR 规则（内网地址直连：隧道服务端够不着
 // 用户的局域网，而且内网 IP 不参与指纹检测）。
 // 关闭最后一个浏览器窗口即退出。不用先关后面的控制台窗口，
-// 否则进程被强行结束（默认模式下系统代理本来就没动过，所以没什么要恢复的；
-// -sysproxy 模式下被强行结束会留下系统代理，跑一次 -unproxy 就能清掉）。
+// 关控制台窗口（点 X）时 Go 运行时会把 CTRL_CLOSE_EVENT 转成
+// SIGTERM，走信号处理那条路恢复系统代理（只在 -sysproxy 模式下
+// 真正做过什么；默认模式下系统代理本来就没动过）。
+// 进程被强杀（taskkill /F）时任何处理器都救不了，
+// -sysproxy 模式下会留下系统代理，跑一次 -unproxy 就能清掉。
 //
 // 浏览器窗口自带工具栏（地址栏 + 后退/前进/刷新/主页/新窗口），
 // 并做了指纹伪装：时区 America/Los_Angeles、语言 en-US、UA 与引擎版本一致。
@@ -552,6 +555,11 @@ func main() {
 	// 信号：Ctrl+C 时让浏览器主循环退出，走正常清理流程。
 	// 窗口已建好时只调 Terminate()，w.Run() 返回后走正常清理（含 defer 恢复系统代理）；
 	// 窗口还没建起来时直接退出，这里先恢复系统代理（defer 不会在 os.Exit 时跑）。
+	// 关命令行窗口（点 X）/注销/关机时也走这条路：Go 运行时会把
+	// CTRL_CLOSE_EVENT 转成 SIGTERM 发到这里（v4.15 之前这里注册过
+	// 自己的控制台处理器，那是错的：回调返回 TRUE 的那一刻 Windows
+	// 就直接终止进程，清理根本没机会跑；见 proxy/console_close_windows.go）。
+	// 浏览器版不接看门狗（-sysproxy 模式只靠这条信号路 + 下次启动恢复）。
 	var wv atomic.Value // 存放第一个 webview.WebView
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -567,17 +575,6 @@ func main() {
 			os.Exit(0)
 		}
 	}()
-
-	// 关窗口（点 X）/注销/关机时也恢复系统代理（只在 -sysproxy 模式下
-	// 有系统代理要恢复）。这些事件不会变成 SIGINT/SIGTERM，
-	// signal.Notify 接不到；不注册处理器的话进程被强行结束，系统代理
-	// 就留在指向已死监听的状态（见文件头注释）。
-	if pm != nil {
-		proxy.OnConsoleClose(func() {
-			pm.Disable()
-			os.Exit(0)
-		})
-	}
 
 	// 建第一个浏览器窗口（必须在主线程；webview 包的 init 已锁定主线程）。
 	w := newBrowserWindow()

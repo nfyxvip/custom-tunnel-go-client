@@ -1,9 +1,12 @@
 // 自定义加密隧道 - Go 客户端：系统代理状态落盘（兜底恢复）。
 //
-// 场景：关命令行窗口的正常路径由 ConsoleCloseChan + main goroutine 的
-// shutdown 恢复代理；但有些关闭方式任何处理器都救不了——任务管理器
-// “结束任务”、taskkill /F、断电、进程崩溃。进程被直接杀掉时，
-// 系统代理会留在指向已死监听的状态，下次上网就断。
+// 场景：关命令行窗口的正常路径由 Go 运行时把 CTRL_CLOSE_EVENT 转成
+// SIGTERM、main goroutine 的 shutdown 恢复代理（v4.15 起不再注册自己的
+// 控制台处理器，见 proxy/console_close_windows.go）；但有些关闭方式
+// 任何处理器都救不了——任务管理器“结束任务”、taskkill /F、断电、
+// 进程崩溃。进程被直接杀掉时，系统代理会留在指向已死监听的状态，
+// 下次上网就断。看门狗（cmd/client 的 -watchdog 模式）在父进程死后
+// 按状态文件恢复；下次启动时这里也会再恢复一次。
 //
 // 兜底：Enable() 成功后，把“本进程 PID + Enable 前保存的系统代理旧值”
 // 原子写入配置文件同目录的 .tunnel-sysproxy-state.json；Disable() 成功
@@ -104,13 +107,32 @@ func RemoveSysProxyStateFile(path string) {
 // recoverStaleSysProxyState 检查状态文件并在需要时恢复：
 // 返回 true 表示文件已处理（恢复并删除，或无需处理）；
 // 返回 false 表示文件残留但记录的 PID 还活着，调用方不应动它。
+// 恢复逻辑见 recoverStaleSysProxyStateForPID（ownedPID=0 表示不限定
+// PID，只要求记录的 PID 已死；看门狗用 RecoverStaleStateForPID 限定
+// 成它看守的父进程 PID，避免动别的实例的文件）。
 func recoverStaleSysProxyState(path string) bool {
+	return recoverStaleSysProxyStateForPID(path, 0)
+}
+
+// RecoverStaleStateForPID 供看门狗（cmd/client 的 -watchdog 模式）用：
+// 仅当状态文件里记录的 PID == pid 且该 PID 已死时，才按文件里的旧值
+// 恢复系统代理并删文件；PID 不符或还活着时不动文件，返回 false。
+// pid<=0 时与 recoverStaleSysProxyState 等价（不限定 PID）。
+func RecoverStaleStateForPID(path string, pid int) bool {
+	return recoverStaleSysProxyStateForPID(path, pid)
+}
+
+func recoverStaleSysProxyStateForPID(path string, ownedPID int) bool {
 	st, err := readSysProxyState(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Printf("warn: read system proxy state file: %v", err)
 		}
 		return true // 没有文件，或读不出：没什么可恢复的
+	}
+	if ownedPID != 0 && st.PID != ownedPID {
+		// 不是看门狗看守的那个进程的文件：不动它（双实例时不帮倒忙）。
+		return false
 	}
 	if st.PID == os.Getpid() {
 		// 就是本进程自己的 PID（启动后 PID 重用撞上，极小概率）：

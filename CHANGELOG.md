@@ -2,6 +2,52 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.15 — 2026-12-01
+
+- 修复：点 X 关命令行窗口后系统代理仍不恢复（v4.14 修完用户实测仍复现，
+  状态文件 20:21 还在、Disable() 没跑到，浏览器 ERR_PROXY_CONNECTION_FAILED）。
+  根因：v4.13 注册的关窗口处理器本身就是错的——回调里关 channel 后
+  立即返回 TRUE，Windows 会在处理器返回的那一刻直接终止进程，主线程
+  根本没机会清理。微软 HandlerRoutine 文档：返回 TRUE 时 no other
+  handler functions are called and the system terminates the process；
+  5 秒是处理器自身的运行上限，不是返回后留给主线程的宽限；v4.13 的
+  注释把这个语义理解反了。Go 1.24 运行时自己的处理器
+  （runtime/os_windows.go 的 ctrlHandler）才是正确的那条路：它把
+  CTRL_CLOSE_EVENT 转成 SIGTERM 发给 signal.Notify 的接收方，再
+  block() 挂起给主线程留出清理时间（Go issue #41884 同样结论）。
+  我们的处理器后注册、先调用，返回 TRUE 后运行时的处理器永远轮不到。
+  修法（方案 A）：删掉这套 ConsoleCloseChan 注册
+  （proxy/console_close_windows.go 只剩说明文档，不再注册处理器；
+  proxy/console_close_other.go 删除；cmd/browser/main.go 里同样有
+  bug 的 OnConsoleClose 也删掉），关窗口/注销/关机都由 Go 运行时转成
+  SIGTERM，走 cmd/client/main.go 里已有的 signal.Notify(sigCh,
+  SIGINT, SIGTERM) + shutdown()；signal.Notify 移到 Enable() 之前
+  注册，缩小启动瞬间漏事件的窗口。浏览器版靠它已有的 sigCh
+  goroutine 走正常清理。v4.14 的 SETTINGS_CHANGED=39、WM_SETTINGCHANGE
+  广播、日志诚实化、常量测试全部保留。
+- 新增：系统代理看门狗（安全网，与方案 A 一起发）。启动时（Enable()
+  之前，system_proxy=true 时）在同一 exe 上加隐藏参数
+  `-watchdog <父进程 PID> -watchdog-state <状态文件>` 再起一个子进程
+  （cmd/client/watchdog_windows.go，Windows-only；非 Windows 为存根），
+  以 DETACHED_PROCESS + HideWindow 启动，不挂控制台、不再 spawn
+  看门狗、不启动代理服务。看门狗用 OpenProcess(SYNCHRONIZE) +
+  WaitForSingleObject 等父进程句柄退出，死后调
+  proxy.RecoverStaleStateForPID——仅当状态文件里记录的 PID == 看守
+  的父进程 PID 且已死时才按旧值恢复并删文件；PID 不符或文件不在时
+  直接退出。父进程在 Disable() 中途被杀时再恢复一次是幂等的。
+  恢复逻辑从 recoverStaleSysProxyState 抽成共用函数，不再复制 PID
+  校验。局限：看门狗自己也能被杀——taskkill /F /IM tunnel-client.exe
+  会按镜像名把父子一起杀掉，那时退回“下次启动恢复”；双实例仍是
+  未定义行为，PID 不符时不动文件；任务管理器里会看到两个
+  tunnel-client.exe，是正常的（README-Windows.txt 已说明）。
+  浏览器版 -sysproxy 模式不接看门狗，只做处理器修法。
+- 测试：新增 TestRecoverStaleStateForPIDWrongPID /
+  TestRecoverStaleStateForPIDDeadPID；删除已不存在的
+  TestConsoleCloseChanNonWindows；`go vet`（Linux 与 GOOS=windows）
+  与 `go test ./proxy/ ./tunnel/ ./console/ ./cmd/client/` 通过；
+  浏览器版用 mingw CGO 交叉编译验证通过（GOOS=windows
+  CGO_ENABLED=1）。未在真实 Windows 上验证，须用户在 PC 上实测。
+
 ## v4.14 — 2026-12-01
 
 - 修复：点 X 关命令行窗口后系统代理仍不恢复（v4.13 修完用户实测仍复现）。
