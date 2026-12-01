@@ -8,6 +8,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -51,6 +52,68 @@ type SysProxyState struct {
 	hadOverride bool
 	override    string
 	saved       bool
+}
+
+// sysProxyStateJSON 是 SysProxyState 的落盘形态（见 sysproxy_state.go）。
+// 字段与 SysProxyState 一一对应，只差在可导出、可 JSON 序列化。
+type sysProxyStateJSON struct {
+	HadEnable   bool   `json:"had_enable"`
+	Enable      uint32 `json:"enable"`
+	HadServer   bool   `json:"had_server"`
+	Server      string `json:"server"`
+	HadOverride bool   `json:"had_override"`
+	Override    string `json:"override"`
+}
+
+// marshalSysProxyState 把内存里的旧值转成可落盘的 JSON。
+func marshalSysProxyState(old *SysProxyState) (json.RawMessage, error) {
+	if old == nil || !old.saved {
+		return nil, fmt.Errorf("no saved proxy state to persist")
+	}
+	return json.Marshal(sysProxyStateJSON{
+		HadEnable:   old.hadEnable,
+		Enable:      old.enable,
+		HadServer:   old.hadServer,
+		Server:      old.server,
+		HadOverride: old.hadOverride,
+		Override:    old.override,
+	})
+}
+
+// unmarshalSysProxyState 把状态文件里的旧值转回内存形态。
+func unmarshalSysProxyState(raw json.RawMessage) (*SysProxyState, error) {
+	var j sysProxyStateJSON
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return nil, err
+	}
+	return &SysProxyState{
+		hadEnable:   j.HadEnable,
+		enable:      j.Enable,
+		hadServer:   j.HadServer,
+		server:      j.Server,
+		hadOverride: j.HadOverride,
+		override:    j.Override,
+		saved:       true,
+	}, nil
+}
+
+// isPIDAlive 查指定 PID 的进程是否还活着（OpenProcess + GetExitCodeProcess）。
+// PID 不存在、权限不足、或已退出都返回 false；PID 被重用后若活着，
+// 返回 true（调用方按活着处理，宁可不恢复也不改别人的代理设置）。
+func isPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return false
+	}
+	return code == 259 // STILL_ACTIVE
 }
 
 func readProxySettings() (*SysProxyState, error) {

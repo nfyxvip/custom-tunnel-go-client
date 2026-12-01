@@ -451,6 +451,7 @@ func main() {
 		if err := proxy.ClearSystemProxy(); err != nil {
 			log.Fatalf("clear system proxy: %v", err)
 		}
+		proxy.RemoveSysProxyStateFile(proxy.SysproxyStateFilePath(*cfgPath))
 		log.Printf("system proxy cleared")
 		return
 	}
@@ -526,9 +527,12 @@ func main() {
 	var pm *proxy.Manager
 	if *sysproxy {
 		pm = proxy.NewManager(socksAddr, httpAddr)
+		pm.SetStateFile(proxy.SysproxyStateFilePath(*cfgPath))
 		if !pm.IsSupported() {
 			log.Fatalf("sysproxy is Windows-only")
 		}
+		// 先恢复上次被强杀留下的系统代理（状态文件残留且 PID 已死），再开启。
+		pm.RecoverStaleState()
 		if err := pm.Enable(); err != nil {
 			log.Fatalf("set system proxy: %v", err)
 		}

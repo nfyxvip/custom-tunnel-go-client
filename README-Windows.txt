@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.12
+自定义加密隧道 - Go 客户端（Windows 版）v4.13
 
 client.yaml 已填好你的真实配置（sgun / sanfo / sanfo-native /
 cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
@@ -14,17 +14,19 @@ cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
 - README-Windows.txt 本说明
 
 
-v4.12 改了什么：
-- 客户端日志不再记完整请求目标：HTTP 代理日志只记方法 +
-  host:port，不再记带查询串的完整目标地址。
-- 弱 PSK 判定加宽：字节种类少于 4 种、或字节序列周期 ≤8
-  的密钥现在会被拒绝（以前只拦全同字节、"password" 之类）。
-- 会话密钥材料及时清零：每帧加解密用的会话密钥副本用完即清零，
-  减少密钥材料在内存里的残留时间。
-- 服务端配合：sgun / sanfo-native / lsj33 / cloudcone 已升
-  v2.8.4（原生 :8443），sanfo Docker 已升 v3.0.6（:443），
-  新增 per-IP 流配额、IPv6 /64 聚合限流、坏帧只断单流、
-  写队列背压、accept 退避；冷池 21 并发突发 0 失败。
+v4.13 改了什么：
+- 修了点 X 关命令行窗口后系统代理不恢复（v4.9 修过一次仍复现）。
+  根因：v4.9 在 Windows 控制台回调线程里直接做清理（打日志、拿锁、
+  写注册表、调 WinINET、再 os.Exit），回调线程不是 Go 调度器的普通
+  线程，这样写不可靠，卡住就被系统 5 秒后强杀，代理没恢复。现在回调
+  线程只发一个关闭信号就返回，真正的恢复由主线程做；Ctrl+C、关窗口、
+  控制台退出按钮都走同一个只执行一次的退出流程。
+- 加了兜底：启动系统代理后，旧代理值会存在 client.yaml 同目录的
+  .tunnel-sysproxy-state.json（只含旧代理值，不含密钥）；如果进程是
+  被任务管理器结束任务、taskkill /F、断电这类方式杀掉的，下次启动
+  会先按文件里的旧值恢复系统代理。万一代理还是没恢复，跑一次
+  tunnel-client.exe -config client.yaml -unproxy 就能手动清掉。
+  注意：taskkill /F 当次仍救不了，只能靠下次启动恢复。
 
 
 1. 解压到一个文件夹（比如桌面上的 tunnel-client）。

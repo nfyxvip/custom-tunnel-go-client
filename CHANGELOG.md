@@ -2,6 +2,42 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.13 — 2026-12-01
+
+- 修复：点 X 关命令行窗口后系统代理不恢复（v4.9 修过一次仍复现）。
+  根因（Go 1.24 运行时源码 `runtime/os_windows.go` 的 `ctrlHandler` 核实）：
+  v4.9 在 Windows 控制台回调线程里直接做了全部清理——`log.Printf` +
+  `pm.Disable()`（拿锁、写注册表、调 WinINET `InternetSetOption` 广播）
+  + `os.Exit(0)`。回调跑在 Windows 创建的线程上，不是 Go 调度器的普通
+  线程，在上面拿锁、分配内存、调会阻塞的 WinINET 广播、再调 `os.Exit`
+  是不可靠的写法；一旦卡住，Windows 只给约 5 秒清理时间，到时强行杀
+  掉进程，代理就没恢复。更糟的是处理器按注册倒序调用、返回 TRUE 即不
+  再调下一个处理器：我们的处理器先于 Go 运行时的处理器执行，一旦卡住，
+  运行时那个把 `CTRL_CLOSE_EVENT` 转成 SIGTERM、再等 SIGTERM 处理
+  goroutine 退出进程的兜底路径也永远轮不到。
+  修法：回调线程只做最轻的一件事——用 atomic 标志关一个 channel，立刻
+  返回 TRUE；真正的恢复代理 + 退出由 main goroutine 在
+  `ConsoleCloseChan()` 上 select 后执行（`proxy/console_close_windows.go`，
+  新增 `ConsoleCloseChan`；`OnConsoleClose` 改为在普通 Go goroutine 里
+  执行回调，浏览器版 `-sysproxy` 模式同样受益）。`cmd/client/main.go`
+  的 `wg.Wait()` 死等改成 select（关窗口 / 信号 / 代理服务退出），
+  `shutdown` 改为 `sync.Once`（信号、关窗口、控制台退出按钮共用），
+  关闭信号在 `Enable()` 之前注册；代理服务报错不再直接 `log.Fatalf`
+  绕过 `Disable`，而是发给 main goroutine 恢复代理后再退出。
+- 兜底：`Enable()` 成功后把 PID 与旧代理值原子写入配置文件同目录的
+  `.tunnel-sysproxy-state.json`（0600，只含 PID 与旧代理值，不含 PSK），
+  `Disable()` 成功后删掉；下次启动（或 `Enable`）时若文件残留且记录的
+  PID 已死，先按文件里的旧值恢复再正常开启；PID 还活着（另一实例在跑）
+  则不动、只打警告。`taskkill /F`、断电、崩溃这类任何处理器都救不了的
+  关闭方式，靠这个兜底在下次启动时恢复；`-unproxy` 仍可手动清理。
+  并发假设：同一配置目录同一时间只跑一个实例，双实例同时开系统代理
+  是未定义行为，状态文件只能做到“不帮倒忙”。
+- 局限：`taskkill /F` 等直接杀进程的方式当次仍救不了（靠下次启动恢复）；
+  本次修复未在真实 Windows 上验证（交叉编译 + Linux 测试），须用户在
+  PC 上实测关窗口验证。
+- 测试：新增 `proxy/sysproxy_state_test.go`（状态文件读写往返、PID 归属
+  判断、残留恢复、非 Windows 上不落盘等）。
+
 ## v4.12 — 2026-12-01
 
 审计修复 Phase 5（Medium/Low 收尾；审计报告 `~/workspace/tunnel-audit-2026-12-01.md`）：
