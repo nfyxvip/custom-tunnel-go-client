@@ -2,6 +2,40 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.14 — 2026-12-01
+
+- 修复：点 X 关命令行窗口后系统代理仍不恢复（v4.13 修完用户实测仍复现）。
+  根因：`proxy/sysproxy_windows.go` 里 `INTERNET_OPTION_SETTINGS_CHANGED`
+  的常量从第一版（提交 e308e33）起就写错了——写的是 82，而 82 是
+  `INTERNET_OPTION_AUTODIAL_MODE`，真正的 SETTINGS_CHANGED 是 39
+  （`INTERNET_OPTION_REFRESH` = 37 是对的）。向 AUTODIAL_MODE 传 NULL, 0
+  必然报 ERROR 87（`The parameter is incorrect.`），正好是用户截图里
+  启动时两次出现的 `warn: InternetSetOption(SETTINGS_CHANGED)`。
+  后果：注册表写回去了，但系统/浏览器收不到刷新通知，缓存仍是旧代理，
+  用户看到的就是代理没清除；`SetSystemProxy` / `RestoreSystemProxy` 里
+  通知失败只打 warn、随后照样打 `system proxy set/restored`，是假阳性
+  日志；`ClearSystemProxy` 里两次调用的返回值还用 `_ =` 丢掉了，
+  `-unproxy` 同样受影响。
+  修法：常量 82 改为 39（移到跨平台文件 `proxy/sysproxy_options.go`，
+  附常量断言测试 `TestInternetOptionConstants`，SETTINGS_CHANGED==39、
+  REFRESH==37，防止以后再写错）；通知抽成 `notifyProxyChanged()`，
+  失败时打 ERROR 日志、不再打 set/restored/disabled 成功日志，
+  `RestoreSystemProxy` 改为返回错误（调用方 `Manager.Disable`、
+  `recoverStaleSysProxyState` 按失败处理），`ClearSystemProxy` 的
+  通知失败也返回错误；再按微软 KB 建议用 user32
+  `SendNotifyMessage(HWND_BROADCAST, WM_SETTINGCHANGE)` 广播一次，
+  让“设置”应用等非 WinINET 客户端也刷新（SendNotifyMessage 不等
+  窗口处理完就返回，不会像 v4.9 那样卡住；广播失败只打 warn）。
+- 注意：用户 20:06 启动时又恢复了一个死进程（pid 424）的残留，说明
+  上一次关窗口后状态文件还在、Disable() 没跑完或没跑到。v4.13 的关
+  窗口链路逐行复查没发现明显死锁，但没有真实 Windows 验证，不能
+  排除 handler 没跑到——本次只修 39，关窗口路径是否跑到，须用户
+  在 PC 上按复测步骤（状态文件 + 注册表 + 日志）定论。
+- 局限：本次修复未在真实 Windows 上验证（交叉编译 + Linux 测试），
+  须用户在 PC 上实测关窗口验证。
+- 测试：新增 `proxy/sysproxy_options_test.go`（`TestInternetOptionConstants`）；
+  `go vet`（Linux 与 GOOS=windows）与 `go test ./proxy/ ./tunnel/ ./console/ ./cmd/client/` 通过。
+
 ## v4.13 — 2026-12-01
 
 - 修复：点 X 关命令行窗口后系统代理不恢复（v4.9 修过一次仍复现）。

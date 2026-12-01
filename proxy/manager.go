@@ -130,18 +130,25 @@ func (m *Manager) writeStateLocked(old *SysProxyState) {
 }
 
 // Disable 关闭系统代理并恢复 Enable() 前保存的旧值（未开启时什么都不做）。
+// 恢复的注册表已写回、但刷新通知失败时，不打“disabled”成功日志，
+// 只打 ERROR（注册表是对的，运行中的客户端可能仍缓存旧代理）。
+// 状态文件仍要删（旧值已写回注册表，留着文件下次启动会重复恢复）。
 func (m *Manager) Disable() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.enabled {
 		return
 	}
-	RestoreSystemProxy(m.old)
+	notifyErr := RestoreSystemProxy(m.old)
 	m.old = nil
 	m.enabled = false
 	if m.statePath != "" && m.stateOwned {
 		removeSysProxyStateIfOwned(m.statePath, os.Getpid())
 		m.stateOwned = false
+	}
+	if notifyErr != nil {
+		log.Printf("ERROR: system proxy registry restored but refresh notification failed: %v", notifyErr)
+		return
 	}
 	log.Printf("system proxy disabled by console")
 }

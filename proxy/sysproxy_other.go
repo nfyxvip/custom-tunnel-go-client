@@ -34,7 +34,7 @@ func SetSystemProxy(socksAddr, httpAddr string) (*SysProxyState, error) {
 	return &SysProxyState{}, nil
 }
 
-func RestoreSystemProxy(old *SysProxyState) {}
+func RestoreSystemProxy(old *SysProxyState) error { return nil }
 
 func ClearSystemProxy() error {
 	log.Printf("system proxy is Windows-only; nothing to clear on this OS")

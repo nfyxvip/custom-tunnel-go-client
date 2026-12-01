@@ -128,7 +128,11 @@ func recoverStaleSysProxyState(path string) bool {
 		return true
 	}
 	log.Printf("recovering system proxy left by dead process (pid %d)...", st.PID)
-	RestoreSystemProxy(old)
+	if err := RestoreSystemProxy(old); err != nil {
+		// 注册表已按文件里的旧值写回，通知失败只影响运行中客户端
+		// 的刷新；文件仍删掉（旧值已写回，留着会重复恢复）。
+		log.Printf("ERROR: stale proxy registry restored but refresh notification failed: %v", err)
+	}
 	_ = os.Remove(path)
 	return true
 }

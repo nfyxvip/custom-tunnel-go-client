@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.13
+自定义加密隧道 - Go 客户端（Windows 版）v4.14
 
 client.yaml 已填好你的真实配置（sgun / sanfo / sanfo-native /
 cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
@@ -13,6 +13,18 @@ cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.14 改了什么：
+- 修了点 X 关命令行窗口后系统代理仍不恢复（v4.13 修完用户实测仍复现）。
+  根因：通知系统刷新代理的常量从第一版起就写错了——82 是
+  INTERNET_OPTION_AUTODIAL_MODE，真正的 SETTINGS_CHANGED 是 39。
+  注册表写回去了，系统没收到刷新通知，浏览器缓存里仍是旧代理。
+  现在 82 改成 39，通知失败不再打“恢复成功”这种假日志，
+  还多广播一次 WM_SETTINGCHANGE 让“设置”应用也刷新。
+  注意：控制台 token 每次启动都会变，旧标签页会报
+  forbidden: bad console token，要用当次启动日志里那行完整链接打开。
+- 关窗口后状态文件还在、Disable() 没跑完的可能仍未定论，
+  本次只修 39，须按复测步骤（状态文件 + 注册表 + 日志）验证。
 
 v4.13 改了什么：
 - 修了点 X 关命令行窗口后系统代理不恢复（v4.9 修过一次仍复现）。
