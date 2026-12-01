@@ -553,27 +553,46 @@ func (c *Config) normalizeServer(s Server) (*Server, error) {
 	if err != nil {
 		return nil, errors.New("psk_hex is not valid hex")
 	}
-	// I-2：拒绝弱 PSK——全零或全部字节相同（如 "11…11"）的 64 hex。
-	// 这类值通常是占位符或误填的测试值，真随机 32 字节撞上的概率可忽略。
-	// 与服务端 loadConfig 的行为一致。
+	// I-2：拒绝弱 PSK——全零、全部字节相同、不同字节少于 4 个、或 ≤8 字节
+	// 短周期重复的 64 hex。这类值通常是占位符或误填的测试值，真随机 32
+	// 字节撞上的概率可忽略。与服务端 loadConfig 的行为一致（v4.12 加宽）。
 	if isWeakPSK(psk) {
-		return nil, fmt.Errorf("psk_hex for key_id %q is weak (all zero or repeated byte); generate one with: openssl rand -hex 32", s.KeyID)
+		return nil, fmt.Errorf("psk_hex for key_id %q is weak (all zero, repeated byte, low entropy or periodic pattern); generate one with: openssl rand -hex 32", s.KeyID)
 	}
 	s.psk = psk
 	return &s, nil
 }
 
-// isWeakPSK 判断 PSK 是否弱：全零，或全部 32 字节都相同。
+// isWeakPSK 判断 PSK 是否弱（v4.12 加宽，原来只拒全零/全部字节相同）：
+//   - 全零，或全部 32 字节都相同；
+//   - 不同字节值少于 4 个；
+//   - 字节序列是短周期（≤8 字节）重复。
+//
+// 与服务端 isWeakPSK 同口径。
 func isWeakPSK(psk []byte) bool {
 	if len(psk) == 0 {
 		return true
 	}
-	for _, b := range psk[1:] {
-		if b != psk[0] {
-			return false
+	distinct := make(map[byte]struct{}, len(psk))
+	for _, b := range psk {
+		distinct[b] = struct{}{}
+	}
+	if len(distinct) < 4 {
+		return true
+	}
+	for period := 1; period <= 8 && period < len(psk); period++ {
+		repeats := true
+		for i := period; i < len(psk); i++ {
+			if psk[i] != psk[i%period] {
+				repeats = false
+				break
+			}
+		}
+		if repeats {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // TLSConfig 按当前节点生成 TLS 客户端配置（uTLS：外层握手模仿 Chrome 的 ClientHello，

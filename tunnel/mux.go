@@ -382,12 +382,15 @@ func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, dea
 	}
 	var fr []byte
 	var err error
+	// L-3（v4.12）：每帧用的会话密钥副本写完即清，不留在内存里。
+	key := m.tc.keyC2SCopy()
 	if m.proto == 4 {
-		fr, err = BuildMuxFrameV4(m.tc.keyC2SCopy(), typ, streamID, body)
+		fr, err = BuildMuxFrameV4(key, typ, streamID, body)
 	} else {
 		payload := BuildMuxPayload(typ, streamID, body)
-		fr, err = BuildDataFrame(m.tc.keyC2SCopy(), payload)
+		fr, err = BuildDataFrame(key, payload)
 	}
+	zeroBytes(key)
 	if err != nil {
 		return err
 	}
@@ -472,15 +475,18 @@ func (m *MuxConn) readLoop() {
 		var id uint32
 		var body []byte
 		var err error
+		// L-3（v4.12）：每帧用的会话密钥副本读完即清，不留在内存里。
+		key := m.tc.keyS2CCopy()
 		if m.proto == 4 {
-			typ, id, body, err = ReadMuxFrameV4(m.tc.br, m.tc.keyS2CCopy())
+			typ, id, body, err = ReadMuxFrameV4(m.tc.br, key)
 		} else {
 			var payload []byte
-			payload, err = ReadDataFrame(m.tc.br, m.tc.keyS2CCopy())
+			payload, err = ReadDataFrame(m.tc.br, key)
 			if err == nil {
 				typ, id, body, err = ParseMuxPayload(payload)
 			}
 		}
+		zeroBytes(key)
 		if err != nil {
 			return
 		}

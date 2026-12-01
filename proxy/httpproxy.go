@@ -145,12 +145,13 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	}
 	up, route, err := dialByRoute(cfg, host, port, timeout)
 	if err != nil {
-		log.Printf("[http] %s %s via %s failed: %v", method, target, route, err)
+		log.Printf("[http] %s %s:%d via %s failed: %v", method, host, port, route, err)
 		_, _ = fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return
 	}
 	defer up.Close()
-	log.Printf("[http] %s %s via %s", method, target, route)
+	// M-7（v4.12）：日志只记方法与 host:port，不记完整请求目标（含查询串）。
+	log.Printf("[http] %s %s:%d via %s", method, host, port, route)
 
 	// 读完请求头（数量与总大小都设上限，见 HTTP-1）。
 	var headers []string

@@ -261,6 +261,7 @@ func TestDialTunnelFailoverUnreachable(t *testing.T) {
 }
 
 // I-2：弱 PSK（全零或全部字节相同）加载时直接拒绝；正常随机 PSK 通过。
+// v4.12 加宽：不同字节少于 4 个、短周期重复也拒绝。
 func TestConfigWeakPSKRejected(t *testing.T) {
 	cases := []struct {
 		name string
@@ -270,6 +271,10 @@ func TestConfigWeakPSKRejected(t *testing.T) {
 		{"all zero", strings.Repeat("00", 32), true},
 		{"repeated 0xAA", strings.Repeat("aa", 32), true},
 		{"repeated 0x11", strings.Repeat("11", 32), true},
+		{"period 2 ab", strings.Repeat("ab", 32), true},
+		{"period 4 0123", strings.Repeat("0123", 16), true},
+		{"period 8 abcdef12", strings.Repeat("abcdef12", 8), true},
+		{"two bytes only", strings.Repeat("00ff", 16), true},
 		{"normal random", testPSKHex, false},
 	}
 	for _, tc := range cases {

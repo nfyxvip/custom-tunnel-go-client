@@ -219,11 +219,11 @@ bench -config client.yaml -n 50 -target 127.0.0.1:18080 -path /big.bin
 
 ## 从源码编译
 
-需要 Go 1.22+：
+需要 Go 1.24+：
 
 ```sh
-go build -o tunnel-client ./cmd/client        # Linux
-GOOS=windows GOARCH=amd64 go build -o tunnel-client.exe ./cmd/client  # Windows
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tunnel-client ./cmd/client        # Linux
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tunnel-client.exe ./cmd/client  # Windows
 go build -o bench ./cmd/bench                # 压测工具
 go vet ./... && go test ./...                # 检查 + 测试
 ```

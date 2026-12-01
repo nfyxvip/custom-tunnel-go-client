@@ -175,11 +175,14 @@ func (t *TunnelConn) Read(p []byte) (int, error) {
 	for len(t.pending) == 0 {
 		var payload []byte
 		var err error
+		// L-3（v4.12）：每帧用的会话密钥副本读完即清，不留在内存里。
+		key := t.keyS2CCopy()
 		if t.proto == 4 {
-			payload, err = ReadDataFrameV4(t.br, t.keyS2CCopy())
+			payload, err = ReadDataFrameV4(t.br, key)
 		} else {
-			payload, err = ReadDataFrame(t.br, t.keyS2CCopy())
+			payload, err = ReadDataFrame(t.br, key)
 		}
+		zeroBytes(key)
 		if err != nil {
 			return 0, err
 		}
@@ -204,11 +207,14 @@ func (t *TunnelConn) Write(p []byte) (int, error) {
 		}
 		var fr []byte
 		var err error
+		// L-3（v4.12）：每帧用的会话密钥副本写完即清，不留在内存里。
+		key := t.keyC2SCopy()
 		if t.proto == 4 {
-			fr, err = BuildDataFrameV4(t.keyC2SCopy(), p[:n])
+			fr, err = BuildDataFrameV4(key, p[:n])
 		} else {
-			fr, err = BuildDataFrame(t.keyC2SCopy(), p[:n])
+			fr, err = BuildDataFrame(key, p[:n])
 		}
+		zeroBytes(key)
 		if err != nil {
 			return total, err
 		}

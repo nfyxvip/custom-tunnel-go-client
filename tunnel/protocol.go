@@ -391,7 +391,15 @@ func ReadDataFrame(r io.Reader, key []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return unpadPlaintext(pt)
+	// L-3（v4.12）：解密明文用完即清。payload 是 pt 的子切片，先拷贝再清零。
+	payload, err := unpadPlaintext(pt)
+	if err != nil {
+		zeroBytes(pt)
+		return nil, err
+	}
+	out := append([]byte(nil), payload...)
+	zeroBytes(pt)
+	return out, nil
 }
 
 // ReadDataFrameV4 从流中读一个 v4 单连接数据帧并解密（AAD = 2 字节 totalLen），
@@ -405,7 +413,15 @@ func ReadDataFrameV4(r io.Reader, key []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return unpadPlaintext(pt)
+	// L-3（v4.12）：解密明文用完即清（payload 是 pt 的子切片，先拷贝再清零）。
+	payload, err := unpadPlaintext(pt)
+	if err != nil {
+		zeroBytes(pt)
+		return nil, err
+	}
+	out := append([]byte(nil), payload...)
+	zeroBytes(pt)
+	return out, nil
 }
 
 // ReadMuxFrameV4 从流中读一个 v4 复用帧并解密（AAD = 5 字节明文流头），
@@ -426,9 +442,13 @@ func ReadMuxFrameV4(r io.Reader, key []byte) (typ byte, streamID uint32, body []
 	}
 	payload, err := unpadPlaintext(pt)
 	if err != nil {
+		zeroBytes(pt)
 		return 0, 0, nil, err
 	}
-	return header[0], binary.BigEndian.Uint32(header[1:5]), payload, nil
+	// L-3（v4.12）：解密明文用完即清（payload 是 pt 的子切片，先拷贝再清零）。
+	out := append([]byte(nil), payload...)
+	zeroBytes(pt)
+	return header[0], binary.BigEndian.Uint32(header[1:5]), out, nil
 }
 
 // readFirstFrame 读握手后的第一帧（READY 或 ERROR）：
@@ -441,13 +461,28 @@ func readFirstFrame(r io.Reader, key []byte) ([]byte, error) {
 		return nil, err
 	}
 	if pt, err := aeadDecryptAAD(key, body[:24], body[24:], lenb[:]); err == nil {
-		return unpadPlaintext(pt)
+		// L-3（v4.12）：解密明文用完即清（payload 是 pt 的子切片，先拷贝再清零）。
+		if payload, err := unpadPlaintext(pt); err == nil {
+			out := append([]byte(nil), payload...)
+			zeroBytes(pt)
+			return out, nil
+		} else {
+			zeroBytes(pt)
+			return nil, err
+		}
 	}
 	pt, err := aeadDecrypt(key, body[:24], body[24:])
 	if err != nil {
 		return nil, err
 	}
-	return unpadPlaintext(pt)
+	payload, err := unpadPlaintext(pt)
+	if err != nil {
+		zeroBytes(pt)
+		return nil, err
+	}
+	out := append([]byte(nil), payload...)
+	zeroBytes(pt)
+	return out, nil
 }
 
 // ---- 协议 v3：多路复用 ----

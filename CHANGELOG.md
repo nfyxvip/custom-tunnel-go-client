@@ -2,6 +2,23 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.12 — 2026-12-01
+
+审计修复 Phase 5（Medium/Low 收尾；审计报告 `~/workspace/tunnel-audit-2026-12-01.md`）：
+
+- **M-7**：HTTP 代理日志不再记完整请求目标（含查询串）。明文 HTTP 分支的
+  成功/失败日志只记方法与 `host:port`（CONNECT 分支本来就只记 host:port），
+  敏感查询参数不再落入 stderr 日志。
+- **L-4**：弱 PSK 判定加宽（与服务端 v2.8.3/v3.0.5 同口径）——不同字节少于
+  4 个、或 ≤8 字节短周期重复的 PSK 也拒绝；原来只拒全零/全部字节相同。
+- **L-3**：密钥材料清零——每帧用的会话密钥副本（`keyC2SCopy`/`keyS2CCopy`）
+  在 `TunnelConn.Read/Write`、`MuxConn.writeFrameDeadline/readLoop` 里用完
+  即清；数据帧解密明文先拷贝载荷再清零（`ReadDataFrame`、`ReadDataFrameV4`、
+  `ReadMuxFrameV4`、`readFirstFrame`），不留在内存里。
+- 可复现构建：README 构建命令加 `-trimpath -ldflags="-s -w"`，Go 版本要求
+  1.24（与 `go.mod`、CI 一致）。
+- 测试：`TestConfigWeakPSKRejected` 增加周期 2/4/8 与双字节 PSK 用例。
+
 ## v4.11 — 2026-12-01
 
 审计修复 Phase 1（客户端核心；审计报告 `~/workspace/tunnel-audit-2026-12-01.md`）：
