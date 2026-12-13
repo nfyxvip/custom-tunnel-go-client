@@ -150,6 +150,12 @@ type authData struct {
 	Port  int    `json:"port"`
 	ECDH  string `json:"ecdh"`            // base64 编码的客户端 X25519 临时公钥（32 字节）
 	Proto int    `json:"proto,omitempty"` // 协议版本：v4 发 4，v3 发 3（复用模式）；v2 不发
+	// Batch C 条带化协商（服务端 docs/striping-design.md §3）：仅
+	// proto 4 复用连接发 caps=["stripe1"] + sg（池组 ID，base64
+	// 16 字节）。旧服务端忽略未知字段、READY 不回 caps，客户端据此
+	// 降级单连接，永不发条带帧。
+	Caps []string `json:"caps,omitempty"`
+	SG   string   `json:"sg,omitempty"`
 }
 
 type readyData struct {
@@ -159,6 +165,18 @@ type readyData struct {
 	// M-17：v4 服务端回显认证时的 salt（base64）与 key_id，供客户端校验绑定。
 	Salt  string `json:"salt,omitempty"` // base64 编码的 16 字节 salt
 	KeyID string `json:"key_id,omitempty"`
+	// Batch C：新服务端回授的条带能力（旧服务端不带）。
+	Caps   []string `json:"caps,omitempty"`
+	SW     int      `json:"sw,omitempty"`
+	SWin   int      `json:"swin,omitempty"`
+	SWinUp int      `json:"swin_up,omitempty"`
+}
+
+// stripeGrant READY 回授的条带参数（已校验范围）。
+type stripeGrant struct {
+	maxWidth int
+	downWin  int
+	upWin    int
 }
 
 // ParseReady 解析 READY 帧的明文（认证密钥解密后的 JSON），
@@ -166,30 +184,45 @@ type readyData struct {
 // 服务端回显的 salt（无回显时为 nil）与 key_id。
 // L-2：proto 只接受 absent/0、3、4，其余直接失败。
 func ParseReady(payload []byte) (sPub []byte, proto int, salt []byte, keyID string, err error) {
+	sPub, proto, salt, keyID, _, err = parseReadyFull(payload)
+	return
+}
+
+// parseReadyFull 同 ParseReady，另返回条带回授（无 caps 或参数畸形时
+// grant=nil，按未授予降级，不报错——旧服务端 READY 本就不带）。
+func parseReadyFull(payload []byte) (sPub []byte, proto int, salt []byte, keyID string, grant *stripeGrant, err error) {
 	var r readyData
 	if err := json.Unmarshal(payload, &r); err != nil {
-		return nil, 0, nil, "", errors.New("ready bad json")
+		return nil, 0, nil, "", nil, errors.New("ready bad json")
 	}
 	if r.T != "ready" {
-		return nil, 0, nil, "", errors.New("ready bad type")
+		return nil, 0, nil, "", nil, errors.New("ready bad type")
 	}
 	sPub, err = base64.StdEncoding.DecodeString(r.ECDH)
 	if err != nil || len(sPub) != 32 {
-		return nil, 0, nil, "", errors.New("ready bad ecdh")
+		return nil, 0, nil, "", nil, errors.New("ready bad ecdh")
 	}
 	switch r.Proto {
 	case 0, 3, 4:
 		// 合法取值
 	default:
-		return nil, 0, nil, "", errors.New("ready bad proto")
+		return nil, 0, nil, "", nil, errors.New("ready bad proto")
 	}
 	if r.Salt != "" {
 		salt, err = base64.StdEncoding.DecodeString(r.Salt)
 		if err != nil || len(salt) != 16 {
-			return nil, 0, nil, "", errors.New("ready bad salt")
+			return nil, 0, nil, "", nil, errors.New("ready bad salt")
 		}
 	}
-	return sPub, r.Proto, salt, r.KeyID, nil
+	for _, c := range r.Caps {
+		if c == "stripe1" && r.Proto == 4 &&
+			r.SW >= 2 && r.SW <= 8 &&
+			r.SWin >= 512<<10 && r.SWin <= 16<<20 &&
+			r.SWinUp >= 512<<10 && r.SWinUp <= 16<<20 {
+			grant = &stripeGrant{maxWidth: r.SW, downWin: r.SWin, upWin: r.SWinUp}
+		}
+	}
+	return sPub, r.Proto, salt, r.KeyID, grant, nil
 }
 
 // validateReadyBinding 校验 READY 回显的 salt 与 key_id 是否与发送的认证一致（M-17）：
@@ -223,6 +256,12 @@ func validateReadyBinding(proto int, readySalt []byte, readyKeyID, sentKeyID str
 // 返回：完整包体（[u16 总长][u8 key_id 长度][key_id][salt][nonce][密文]）、
 // 认证密钥、客户端临时私钥（DialTunnel 收到 READY 后用它派生会话密钥，然后丢弃）、salt。
 func BuildAuthPacket(psk []byte, keyID, host string, port, proto int) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
+	return buildAuthPacketCaps(psk, keyID, host, port, proto, "")
+}
+
+// buildAuthPacketCaps 同 BuildAuthPacket，stripeGroup 非空（base64 16
+// 字节池组 ID）且 proto=4 时在认证 JSON 里声明 caps=["stripe1"]+sg。
+func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripeGroup string) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
 	if len(keyID) < 1 || len(keyID) > 64 {
 		return nil, nil, nil, nil, errors.New("key_id length must be 1-64")
 	}
@@ -236,6 +275,10 @@ func BuildAuthPacket(psk []byte, keyID, host string, port, proto int) (packet, a
 	}
 	authKey = deriveAuthKey(psk, salt)
 	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub), Proto: proto}
+	if stripeGroup != "" && proto == 4 {
+		a.Caps = []string{"stripe1"}
+		a.SG = stripeGroup
+	}
 	pt, err := json.Marshal(a)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -559,7 +602,49 @@ const (
 	FramePing    = 0x05 // 保活，帧体为空
 	FramePong    = 0x06 // 回复 PING，帧体为空
 	FrameOpenAck = 0x07 // OPEN 确认：目标已拨通，帧体为空
+	// Batch C 条带化帧（仅协商授予的 proto 4 连接上使用，与服务端一致）。
+	FrameStripeJoin   = 0x10 // c2s 辅助连接加入会话，帧体 JSON {"tok":...}
+	FrameStripeBegin  = 0x11 // c2s 主连接请求升级，帧体 JSON {"tok":...,"width":n}
+	FrameStripeData   = 0x12 // 双向分片，帧体 [u32 BE seq][载荷<=16000B]
+	FrameStripeWindow = 0x13 // 双向信用，帧体 [u32 ackNext][u64 deliveredBytes][u32 nackSeq]
+	FrameStripeAck    = 0x14 // s2c JOIN/BEGIN 确认，帧体 JSON
+	FrameStripeEnd    = 0x15 // 双向优雅结束，帧体 [u32 totalSeq]
 )
+
+// stripeNackNone STRIPE_WINDOW 的 nackSeq 无缺口标记（与服务端一致）。
+const stripeNackNone = 0xFFFFFFFF
+
+// stripeMaxShardPayload 单分片载荷上限（与服务端一致）。
+const stripeMaxShardPayload = 16000
+
+type stripeJoinData struct {
+	Tok string `json:"tok"`
+}
+type stripeBeginData struct {
+	Tok   string `json:"tok"`
+	Width int    `json:"width"`
+}
+type stripeAckData struct {
+	Tok   string `json:"tok"`
+	Width int    `json:"width"`
+	DWin  int    `json:"dwin"`
+	UWin  int    `json:"uwin"`
+}
+
+func encodeStripeWindow(ackNext uint32, delivered uint64, nack uint32) []byte {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint32(b[0:4], ackNext)
+	binary.BigEndian.PutUint64(b[4:12], delivered)
+	binary.BigEndian.PutUint32(b[12:16], nack)
+	return b
+}
+func decodeStripeWindow(body []byte) (ackNext uint32, delivered uint64, nack uint32, ok bool) {
+	if len(body) < 16 {
+		return 0, 0, stripeNackNone, false
+	}
+	return binary.BigEndian.Uint32(body[0:4]), binary.BigEndian.Uint64(body[4:12]),
+		binary.BigEndian.Uint32(body[12:16]), true
+}
 
 // RESET 帧体原因字节（Batch 2 严-1）：新服务端在 RESET 帧体首字节
 // 给出原因，旧服务端发无帧体 RESET，按 ResetReasonTargetFailed 处理。

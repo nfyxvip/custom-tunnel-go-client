@@ -202,6 +202,24 @@ type Config struct {
 	NodeQualityManualPauseSec int  `yaml:"node_quality_manual_pause_sec"` // 手动切后暂停自动秒，默认 1800，范围 0-86400
 	NodeQualityMargin         int  `yaml:"node_quality_margin"`           // 候选须高出当前分数，默认 15，范围 5-50
 
+	// Batch C 单流多连接条带化 + 流控窗口（服务端 docs/striping-
+	// design.md）：大流量流分片摊到多条池连接并行传输，治丢包+
+	// 高 RTT 路径单连接窗口封顶（lax1 YouTube 卡顿）。旧配置不写
+	// 即默认开；服务端不支持时协商自动降级单连接。stripe_enabled:
+	// false 整体关闭（回到 v4.22 行为）。
+	StripeEnabled *bool `yaml:"stripe_enabled"`
+	// StripeWidth 条带宽度（成员连接数含主连接），默认 4，范围 2-8；
+	// 实际宽度取与池可用连接数、服务端上限的最小值。
+	StripeWidth int `yaml:"stripe_width"`
+	// StripeThresholdKB 累计上下行达到此 KiB 数触发升级，默认 1024，
+	// 范围 64-65536。预判大流（googlevideo 等）不等阈值、立即升级。
+	StripeThresholdKB int `yaml:"stripe_threshold_kb"`
+	// StripeWindowKB 下行流控窗口 KiB，默认 4096，范围 512-16384；
+	// 与服务端上限取小。窗口同时封顶重组缓冲与在途字节。
+	StripeWindowKB int `yaml:"stripe_window_kb"`
+	// StripeUplinkWindowKB 上行流控窗口 KiB，默认 2048，范围同上。
+	StripeUplinkWindowKB int `yaml:"stripe_uplink_window_kb"`
+
 	// pools：每节点一个 v3 复用连接池（懒创建，Batch A）。
 	// 当前节点与被规则指定的节点各有自己的池并行维护；切当前节点
 	// 时只关掉既非当前、又不被任何规则引用的池。poolMu 保护 pools。
@@ -700,6 +718,18 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	if cfg.NodeQualityMargin < 0 || cfg.NodeQualityMargin > 50 || (cfg.NodeQualityMargin > 0 && cfg.NodeQualityMargin < 5) {
 		return nil, errors.New("node_quality_margin must be 0 (default 15) or 5-50")
+	}
+	if cfg.StripeWidth < 0 || cfg.StripeWidth > 8 || cfg.StripeWidth == 1 {
+		return nil, fmt.Errorf("stripe_width %d out of range 2-8 (0 = default 4)", cfg.StripeWidth)
+	}
+	if cfg.StripeThresholdKB < 0 || cfg.StripeThresholdKB > 65536 || (cfg.StripeThresholdKB > 0 && cfg.StripeThresholdKB < 64) {
+		return nil, fmt.Errorf("stripe_threshold_kb %d out of range 64-65536 (0 = default 1024)", cfg.StripeThresholdKB)
+	}
+	if cfg.StripeWindowKB < 0 || cfg.StripeWindowKB > 16384 || (cfg.StripeWindowKB > 0 && cfg.StripeWindowKB < 512) {
+		return nil, fmt.Errorf("stripe_window_kb %d out of range 512-16384 (0 = default 4096)", cfg.StripeWindowKB)
+	}
+	if cfg.StripeUplinkWindowKB < 0 || cfg.StripeUplinkWindowKB > 16384 || (cfg.StripeUplinkWindowKB > 0 && cfg.StripeUplinkWindowKB < 512) {
+		return nil, fmt.Errorf("stripe_uplink_window_kb %d out of range 512-16384 (0 = default 2048)", cfg.StripeUplinkWindowKB)
 	}
 	cfg.flow = &flowState{bulkHosts: make(map[string]time.Time)}
 	cfg.quality = &qualityState{nodes: make(map[string]*nodeQuality)}

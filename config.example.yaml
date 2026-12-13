@@ -293,3 +293,16 @@ pool_max_age_sec: 300
 # node_quality_cooldown_sec: 600      # 自动切换冷却秒（60-86400）
 # node_quality_manual_pause_sec: 1800 # 手动切后暂停自动秒（0-86400）
 # node_quality_margin: 15             # 候选须高出的分数（5-50）
+
+# ---- 单流条带化 + 流控窗口（Batch C，v4.23，默认开）----
+# 大/长流（预判大流或累计达 stripe_threshold_kb）原地升级为
+# 多连接条带：分片带序号分发到同节点池内多条连接，接收端重组
+# 去重，单条连接丢包/卡顿不再拖死整条流；双向流控窗口给发送
+# 背压，缓冲有界。需服务端 v2.10.0+ 协商成功才启用，旧服务端
+# 自动降级单连接；小流不升级、零开销。辅助连接不吃交互预留的
+# 干净连接（候选不足时扩池）。stripe_enabled: false 整体关闭。
+# stripe_enabled: true
+# stripe_width: 4               # 条带宽度（连接数，2-8，服务端封顶）
+# stripe_threshold_kb: 1024     # 升级阈值 KiB（64-65536）
+# stripe_window_kb: 4096        # 下行窗口 KiB（512-16384）
+# stripe_uplink_window_kb: 2048 # 上行窗口 KiB（512-16384）

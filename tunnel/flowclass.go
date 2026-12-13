@@ -80,6 +80,13 @@ type flowState struct {
 	writeWaitBulkMax    atomic.Int64
 	bytesBulk           atomic.Int64 // 大流（含分类后）字节
 	bytesInteractive    atomic.Int64
+	// Batch C 条带化计数
+	stripeSessions      atomic.Int64
+	stripeUpgradeFailed atomic.Int64
+	stripeShardsDown    atomic.Int64
+	stripeShardsUp      atomic.Int64
+	stripeRetransmit    atomic.Int64
+	stripeMemberLoss    atomic.Int64
 }
 
 // ensureFlow 懒建流分配状态（手工构造 Config 的兜底）。
@@ -246,6 +253,12 @@ type FlowStats struct {
 	WriteWaitInterMaxMs float64 `json:"writeWaitInteractiveMaxMs"`
 	WriteWaitBulkAvgMs  float64 `json:"writeWaitBulkAvgMs"`
 	WriteWaitBulkMaxMs  float64 `json:"writeWaitBulkMaxMs"`
+	StripeSessions      int64   `json:"stripeSessions"`
+	StripeUpgradeFailed int64   `json:"stripeUpgradeFailed"`
+	StripeShardsDown    int64   `json:"stripeShardsDown"`
+	StripeShardsUp      int64   `json:"stripeShardsUp"`
+	StripeRetransmit    int64   `json:"stripeRetransmit"`
+	StripeMemberLoss    int64   `json:"stripeMemberLoss"`
 }
 
 // FlowStats 返回流分配计数器快照。
@@ -276,5 +289,11 @@ func (c *Config) FlowStats() FlowStats {
 		WriteWaitInterMaxMs: float64(f.writeWaitInterMax.Load()) / 1e6,
 		WriteWaitBulkAvgMs:  avg(f.writeWaitBulkCount.Load(), f.writeWaitBulkNanos.Load()),
 		WriteWaitBulkMaxMs:  float64(f.writeWaitBulkMax.Load()) / 1e6,
+		StripeSessions:      f.stripeSessions.Load(),
+		StripeUpgradeFailed: f.stripeUpgradeFailed.Load(),
+		StripeShardsDown:    f.stripeShardsDown.Load(),
+		StripeShardsUp:      f.stripeShardsUp.Load(),
+		StripeRetransmit:    f.stripeRetransmit.Load(),
+		StripeMemberLoss:    f.stripeMemberLoss.Load(),
 	}
 }

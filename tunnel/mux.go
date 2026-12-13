@@ -255,6 +255,15 @@ type Stream struct {
 	bytesDown  atomic.Int64
 	bulkNoted  atomic.Bool // 已计入 mc.bulkStreams（防重复增减）
 	rateNoted  atomic.Bool // 已上报大流吞吐样本
+	// Batch C 条带化：stripePtr 非 nil 表示已升级/升级中（主条目）
+	// 或本条目是辅助成员占位（stripeAux=true）。writeMu 串行化
+	// 普通 Write 与 BEGIN 切换点（设计 §5.2）。stripeTried/
+	// stripeLastTry 控制升级尝试并发与失败冷却。
+	stripePtr     atomic.Pointer[stripeSession]
+	stripeAux     bool
+	stripeTried   atomic.Bool
+	stripeLastTry atomic.Int64
+	writeMu       sync.Mutex
 }
 
 // noteBytes 记录流字节并做动态分类（Batch B）：累计上下行达到
@@ -278,18 +287,15 @@ func (s *Stream) noteBytes(up bool, n int) {
 			f.bytesInteractive.Add(int64(n))
 		}
 	}
-	if s.bulk.Load() || cfg == nil || !cfg.FlowAllocationEnabled() {
-		return
+	if cfg != nil && cfg.FlowAllocationEnabled() && !s.bulk.Load() &&
+		s.bytesUp.Load()+s.bytesDown.Load() >= cfg.bulkThresholdBytes() &&
+		s.bulk.CompareAndSwap(false, true) {
+		s.markBulkOnConn()
+		cfg.ensureFlow().classifiedBulk.Add(1)
+		cfg.noteBulkHost(s.host)
 	}
-	if s.bytesUp.Load()+s.bytesDown.Load() < cfg.bulkThresholdBytes() {
-		return
-	}
-	if !s.bulk.CompareAndSwap(false, true) {
-		return
-	}
-	s.markBulkOnConn()
-	cfg.ensureFlow().classifiedBulk.Add(1)
-	cfg.noteBulkHost(s.host)
+	// Batch C：条带激活判定（预判大流/达阈值），与流分配开关无关。
+	s.maybeTriggerStripe()
 }
 
 // markBulkOnConn 把本流计入所在连接的 bulk 流数（幂等）。
@@ -424,11 +430,13 @@ func (s *Stream) Read(p []byte) (int, error) {
 			if time.Now().Before(s.idleDeadline()) {
 				continue // 等待期间写方向有活动，顺延再等
 			}
-			s.fail(errStreamIdleTimeout)
-			if s.mc != nil {
+			if sess := s.stripePtr.Load(); sess != nil && !s.stripeAux {
+				sess.sendResetAll()
+			} else if s.mc != nil {
 				s.mc.removeStream(s.id)
 				go func() { _ = s.mc.writeFrame(FrameReset, s.id, nil) }()
 			}
+			s.fail(errStreamIdleTimeout)
 			return 0, errStreamIdleTimeout
 		}
 	}
@@ -454,7 +462,17 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if n > RelayChunk {
 			n = RelayChunk
 		}
-		if err := s.mc.writeFrameClass(FrameData, s.id, p[:n], s.deadlineValue(), s.isBulkForWrite()); err != nil {
+		// Batch C：writeMu 与 BEGIN 切换互斥——BEGIN 发出后只发
+		// 分片，之前只发普通 DATA，切换点无交错（设计 §5.2）。
+		s.writeMu.Lock()
+		var err error
+		if sess := s.stripePtr.Load(); sess != nil && sess.isBeginSent() {
+			err = sess.writeChunk(p[:n], s.deadlineValue())
+		} else {
+			err = s.mc.writeFrameClass(FrameData, s.id, p[:n], s.deadlineValue(), s.isBulkForWrite())
+		}
+		s.writeMu.Unlock()
+		if err != nil {
 			if errors.Is(err, errStreamDeadline) {
 				s.fail(err)
 			}
@@ -509,7 +527,14 @@ func (s *Stream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		s.stopDeadlineTimer()
-		if s.mc != nil {
+		if sess := s.stripePtr.Load(); sess != nil && !s.stripeAux {
+			// Batch C：发 END 保证上行尾部完整送达，后台排空清理；
+			// 主条目从表移除，辅助占位由会话收尾时移除。
+			sess.clientClose()
+			if s.mc != nil {
+				s.mc.removeStream(s.id)
+			}
+		} else if s.mc != nil {
 			_ = s.mc.writeFrame(FrameClose, s.id, nil)
 			s.mc.removeStream(s.id)
 		}
@@ -561,6 +586,11 @@ func (s *Stream) stopDeadlineTimer() {
 // 并从池 map 里删掉本流（MUX-7：否则过期条目一直撑大 streamCount()）。
 func (s *Stream) fail(err error) {
 	s.unmarkBulkOnConn() // Batch B：释放 bulk 名额+上报吞吐（幂等）
+	// Batch C：主条目失败时清理条带会话占位（辅助占位自身 fail
+	// 不触发整会话清理，由 detachMember 负责）。
+	if sess := s.stripePtr.Load(); sess != nil && !s.stripeAux {
+		sess.abortLocal()
+	}
 	s.stopDeadlineTimer()
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
@@ -597,6 +627,14 @@ type MuxConn struct {
 	proto      int     // 协商出的协议版本：4（v4 AAD 帧）或 3（v3 无 AAD 帧）
 	serverName string  // 节点名（日志用）
 	cfg        *Config // Batch B：流分类/节点质量钩子（手工构造可为 nil）
+	// Batch C 条带化：pool 是所属连接池（选辅助成员用，手工构造
+	// 连接为 nil 即不条带化）；stripeCap 表示服务端已回授条带能力，
+	// stripeMaxWidth/DownWin/UpWin 是回授上限。
+	pool           *Pool
+	stripeCap      bool
+	stripeMaxWidth int
+	stripeDownWin  int
+	stripeUpWin    int
 	// bulkStreams 本连接上已确认/预判大流数（Batch B）：>0 即
 	// bulk 连接，新交互流避开它；流结束时递减，归零恢复干净。
 	bulkStreams atomic.Int32
@@ -737,6 +775,12 @@ func dialMuxServer(cfg *Config, srv *Server) (*MuxConn, int, error) {
 
 // dialMuxServerProto 同 dialMuxServer，但认证 proto 可指定（测试 3↔4 协商用）。
 func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, error) {
+	return dialMuxServerGroup(cfg, srv, proto, "")
+}
+
+// dialMuxServerGroup 同 dialMuxServerProto，stripeGroup 非空时在认证里
+// 声明条带能力（Batch C）；READY 回授 caps 才置 mc.stripeCap。
+func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string) (*MuxConn, int, error) {
 	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer)
 	if err != nil {
 		return nil, 0, err
@@ -759,7 +803,7 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 		return nil, 0, fmt.Errorf("tls handshake: %w", err)
 	}
 	// v4 认证：proto=4，host/port 为空（目标由 OPEN 帧携带）。
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, "", 0, proto)
+	packet, authKey, cPriv, salt, err := buildAuthPacketCaps(srv.psk, srv.KeyID, "", 0, proto, stripeGroup)
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, err
@@ -785,7 +829,7 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 		_ = conn.Close()
 		return nil, 0, ErrTargetConnectFailed
 	}
-	sPub, readyProto, readySalt, readyKeyID, err := ParseReady(payload)
+	sPub, readyProto, readySalt, readyKeyID, stripeGrant, err := parseReadyFull(payload)
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("server: unexpected reply %q", payload)
@@ -815,6 +859,12 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 		done: make(chan struct{}), createdAt: time.Now(), maxAgeFactor: newMaxAgeFactor(),
 		readDone: make(chan struct{}), pingDone: make(chan struct{}),
 	}
+	if stripeGrant != nil && stripeGroup != "" {
+		mc.stripeCap = true
+		mc.stripeMaxWidth = stripeGrant.maxWidth
+		mc.stripeDownWin = stripeGrant.downWin
+		mc.stripeUpWin = stripeGrant.upWin
+	}
 	mc.noteInbound() // READY 刚收到，入站存活计时从建成起算
 	mc.ensureWriter()
 	go mc.readLoop()
@@ -836,7 +886,14 @@ type writeRequest struct {
 // isControlFrame 控制帧（OPEN/CLOSE/RESET/PING）优先于排队的 DATA
 // 写出（中-13）：批量 DATA 不再把 Close/保活堵满 muxWriteTimeout。
 func isControlFrame(typ byte) bool {
-	return typ != FrameData
+	// STRIPE_DATA 与普通 DATA 同为 bulk 数据帧（写队列分级/排队上限
+	// 同口径）；其余条带控制帧（JOIN/BEGIN/WINDOW/END）优先。
+	return typ != FrameData && typ != FrameStripeData
+}
+
+// isDataFrame 写队列分级认定的数据帧（普通 DATA 与条带分片）。
+func isDataFrame(typ byte) bool {
+	return typ == FrameData || typ == FrameStripeData
 }
 
 // ensureWriter 懒启动 writer goroutine 并初始化写队列通道。
@@ -918,7 +975,7 @@ func (m *MuxConn) popWriteRequest() *writeRequest {
 			m.writeQMu.Unlock()
 			// Batch B：写等待计量（入队→开始写），按流类别分开；
 			// 节点质量 EWMA 每 32 帧采样一次，避免热路径锁竞争。
-			if req.typ == FrameData && !req.enqueued.IsZero() && m.cfg != nil {
+			if isDataFrame(req.typ) && !req.enqueued.IsZero() && m.cfg != nil {
 				wait := time.Since(req.enqueued)
 				m.cfg.noteWriteWait(req.bulk, wait)
 				if req.enqueued.UnixNano()%32 == 0 {
@@ -957,7 +1014,7 @@ func pickWriteIndex(q []*writeRequest) int {
 func pickWriteIndexClass(q []*writeRequest, sinceBulk int) (int, int) {
 	blockedByEarlier := func(i int) bool {
 		for _, earlier := range q[:i] {
-			if earlier.streamID == q[i].streamID && earlier.typ == FrameData {
+			if earlier.streamID == q[i].streamID && isDataFrame(earlier.typ) {
 				return true
 			}
 		}
@@ -972,7 +1029,7 @@ func pickWriteIndexClass(q []*writeRequest, sinceBulk int) (int, int) {
 	// 2. DATA 分级：找第一个可放行的交互帧与大流帧。
 	firstInter, firstBulk := -1, -1
 	for i, req := range q {
-		if req.typ != FrameData || blockedByEarlier(i) {
+		if !isDataFrame(req.typ) || blockedByEarlier(i) {
 			continue
 		}
 		if req.bulk {
@@ -1094,7 +1151,7 @@ func (m *MuxConn) writeFrameClass(typ byte, streamID uint32, body []byte, deadli
 			return io.ErrClosedPipe
 		}
 	}
-	req := &writeRequest{fr: fr, typ: typ, streamID: streamID, done: make(chan error, 1), bulk: bulk && typ == FrameData, enqueued: time.Now()}
+	req := &writeRequest{fr: fr, typ: typ, streamID: streamID, done: make(chan error, 1), bulk: bulk && isDataFrame(typ), enqueued: time.Now()}
 	m.writeQMu.Lock()
 	if m.writeQClosed || m.dead.Load() {
 		m.writeQMu.Unlock()
@@ -1286,7 +1343,12 @@ func (m *MuxConn) readLoop() {
 			m.mu.Lock()
 			s, ok := m.streams[id]
 			m.mu.Unlock()
-			if !ok || s == nil {
+			if !ok || s == nil || s.stripeAux {
+				continue // 辅助占位不收普通 DATA
+			}
+			// Batch C：BEGIN-ACK 已到后普通 DATA 不应再出现（服务端
+			// 已切换分片），丢弃保字节序；ACK 前普通 DATA 照常交付。
+			if sess := s.stripePtr.Load(); sess != nil && sess.isAckReceived() {
 				continue
 			}
 			// M-29：recv 投递加超时——某条存活慢流的 recv 一满，readLoop
@@ -1314,23 +1376,105 @@ func (m *MuxConn) readLoop() {
 				default:
 				}
 			}
-		case FrameReset:
-			// 严-1：按帧体原因字节分类（无帧体=目标连不上，兼容
-			// 旧服务端）；建流期 openStream 据此决定重试/快速失败。
+		case FrameStripeAck:
 			m.mu.Lock()
 			s, ok := m.streams[id]
 			m.mu.Unlock()
 			if ok && s != nil {
-				s.fail(resetError(body))
-				m.removeStream(id)
+				if s.stripeAux {
+					select {
+					case s.openDone <- nil: // JOIN 确认
+					default:
+					}
+				} else if sess := s.stripePtr.Load(); sess != nil {
+					sess.onBeginAck()
+				}
+			}
+		case FrameStripeData, FrameStripeWindow, FrameStripeEnd:
+			m.mu.Lock()
+			s, ok := m.streams[id]
+			m.mu.Unlock()
+			if !ok || s == nil {
+				continue
+			}
+			sess := s.stripePtr.Load()
+			if sess == nil {
+				continue
+			}
+			switch typ {
+			case FrameStripeData:
+				if len(body) >= 5 {
+					seq := uint32(body[0])<<24 | uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
+					if m.cfg != nil && m.bytesDownPending.Add(int64(len(body)-4)) >= 1<<20 {
+						m.cfg.noteNodeBytesDown(m.serverName, int(m.bytesDownPending.Swap(0)))
+					}
+					sess.downReceive(seq, body[4:])
+				}
+			case FrameStripeWindow:
+				if ackNext, delivered, nack, ok := decodeStripeWindow(body); ok {
+					sess.upWindow(ackNext, delivered, nack)
+				}
+			case FrameStripeEnd:
+				if len(body) >= 4 {
+					total := uint32(body[0])<<24 | uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
+					sess.downEnd(total)
+				}
+			}
+		case FrameReset:
+			// 严-1：按帧体原因字节分类（无帧体=目标连不上，兼容
+			// 旧服务端）；建流期 openStream 据此决定重试/快速失败。
+			// Batch C：任意条带成员 RESET = 整会话中止；辅助占位
+			// 在 JOIN 期收到 RESET 则只失败占位（openDone 报错）。
+			m.mu.Lock()
+			s, ok := m.streams[id]
+			m.mu.Unlock()
+			if ok && s != nil {
+				if sess := s.stripePtr.Load(); sess != nil && !s.stripeAux {
+					s.fail(resetError(body))
+					m.removeStream(id)
+				} else if s.stripeAux {
+					if sess := s.stripePtr.Load(); sess != nil && sess.isBeginSent() {
+						sess.stream.fail(resetError(body))
+					} else {
+						s.fail(resetError(body))
+						m.removeStream(id)
+					}
+				} else {
+					s.fail(resetError(body))
+					m.removeStream(id)
+				}
 			}
 		case FrameClose:
 			m.mu.Lock()
 			s, ok := m.streams[id]
 			m.mu.Unlock()
 			if ok && s != nil {
-				s.failClean() // 中-4：Read 先排空尾部 DATA 再 EOF
-				m.removeStream(id)
+				if s.stripeAux {
+					// 服务端摘除辅助成员：会话以剩余宽度继续。
+					if sess := s.stripePtr.Load(); sess != nil {
+						sess.detachMember(m, false)
+					} else {
+						s.failClean()
+						m.removeStream(id)
+					}
+				} else if sess := s.stripePtr.Load(); sess != nil && sess.isBeginSent() {
+					// 服务端结束条带会话（上行 END 收齐等）：下行
+					// 已收齐按干净 EOF，否则按断开处理。
+					// 例外：ACK 未到说明服务端未激活条带（目标 EOF
+					// 的普通 CLOSE 与 BEGIN 在途相撞，ACK 与 CLOSE
+					// 同走 bulk 队列保序，CLOSE 先到即未激活）——
+					// 这是普通干净 EOF，排空尾部 DATA，不丢数据。
+					if sess.downDrained() || !sess.isAckReceived() {
+						s.failClean()
+						sess.abortLocal()
+					} else {
+						s.fail(io.EOF)
+					}
+					m.removeStream(id)
+				} else {
+					s.failClean() // 中-4：Read 先排空尾部 DATA 再 EOF
+					m.removeStream(id)
+				}
 			}
 		case FramePong:
 			// 保活回复：lastInbound 已在上面刷新（严-3 判活依据）
@@ -1370,6 +1514,12 @@ func (m *MuxConn) failStream(id uint32) {
 	s, ok := m.streams[id]
 	m.mu.Unlock()
 	if !ok || s == nil {
+		return
+	}
+	if sess := s.stripePtr.Load(); sess != nil && !s.stripeAux {
+		sess.sendResetAll()
+		s.fail(ErrTargetConnectFailed)
+		m.removeStream(id)
 		return
 	}
 	s.fail(ErrTargetConnectFailed)
@@ -1445,9 +1595,17 @@ func (m *MuxConn) closeAll() {
 	m.streams = make(map[uint32]*Stream)
 	m.mu.Unlock()
 	for _, s := range streams {
-		if s != nil {
-			s.fail(io.EOF)
+		if s == nil {
+			continue
 		}
+		// Batch C：条带成员随连接死亡摘除（分片回队重传）；主条目
+		// 有存活成员且已 ACK 时流继续，不 fail。辅助占位由
+		// detachMember 清理。detachMember 内部判定整流失败情形。
+		if sess := s.stripePtr.Load(); sess != nil {
+			sess.detachMember(m, true)
+			continue
+		}
+		s.fail(io.EOF)
 	}
 }
 
@@ -1584,7 +1742,8 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 				log.Printf("mux: open stream to %s slow: %v (target dial slow, stream slot held)", TargetTag(host, port), d.Round(time.Millisecond))
 			}
 			if s.likelyBulk {
-				s.markBulkOnConn() // Batch B：预判大流立即占 bulk 名额
+				s.markBulkOnConn()     // Batch B：预判大流立即占 bulk 名额
+				s.maybeTriggerStripe() // Batch C：预判大流立即条带化
 			}
 			return s, nil
 		case <-timer.C:
@@ -1614,6 +1773,10 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 // v2only 10 分钟后自动清除，再试一次复用（以便服务端升级后能切回 v3）。
 type Pool struct {
 	cfg *Config
+	// stripeGroup 本池的条带池组 ID（Batch C，base64 16 字节随机）：
+	// 池内全部连接认证时共用，服务端靠它认同一客户端的池。池重建
+	// 即换新组，旧会话自然隔离。
+	stripeGroup string
 	// server 本池绑定的节点（Batch A：每节点独立池）。为 nil 时
 	// 拨号取候选列表第一位（手工构造 Pool 的测试兜底）。
 	server  *Server
@@ -1697,7 +1860,7 @@ func newPoolForServer(cfg *Config, size int, srv *Server) *Pool {
 	if maxSize < size {
 		maxSize = size
 	}
-	p := &Pool{cfg: cfg, server: srv, size: size, minSize: minSize, maxSize: maxSize, maxAge: cfg.PoolMaxAge(), stop: make(chan struct{}), refillDone: make(chan struct{}), closedCh: make(chan struct{})}
+	p := &Pool{cfg: cfg, server: srv, size: size, minSize: minSize, maxSize: maxSize, maxAge: cfg.PoolMaxAge(), stop: make(chan struct{}), refillDone: make(chan struct{}), closedCh: make(chan struct{}), stripeGroup: randomTokenB64()}
 	go p.refillLoop()
 	return p
 }
@@ -2126,7 +2289,14 @@ func (p *Pool) dialOne() (*MuxConn, int, error) {
 		srv = servers[0]
 	}
 	start := time.Now()
-	mc, proto, err := dialMuxServer(p.cfg, srv)
+	group := ""
+	if p.cfg.stripeEnabled() {
+		group = p.stripeGroup
+	}
+	mc, proto, err := dialMuxServerGroup(p.cfg, srv, 4, group)
+	if err == nil && mc != nil {
+		mc.pool = p
+	}
 	// Batch B 节点质量：拨号成败与握手耗时。不支持复用
 	// （ErrMuxNotSupported）是协议问题不是节点质量，不记失败。
 	if err == nil {
@@ -2494,6 +2664,23 @@ func (p *Pool) bumpSizeForClean() bool {
 	return true
 }
 
+// bumpSizeForStripe 条带辅助候选不足时把目标池大小 +1（Batch C，
+// 至 pool_max_size）：辅助不吃交互预留的干净连接，靠扩池补宽度。
+// 只在池已满员时扩（未满员先补满）。返回是否扩了。
+func (p *Pool) bumpSizeForStripe() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.size >= p.maxSize || p.serverSlowLocked() {
+		return false
+	}
+	if p.usableCountLocked() < p.size {
+		return false
+	}
+	p.size++
+	log.Printf("pool: size -> %d (stripe aux candidates, server %s)", p.size, p.serverName())
+	return true
+}
+
 // Close 关闭池及全部连接（只执行一次）。
 // MUX-6：先等 refillLoop 退出（在途的 refill 拨号完成后才退出），
 // 再取连接列表关闭，避免 refill 在 Close 之后又往旧池里加新连接。
@@ -2749,6 +2936,7 @@ func dialStreamOnce(cfg *Config, server, host string, port int) (io.ReadWriteClo
 	// pick 按类别选连接；交互流无干净连接可用时先扩池一次。
 	flowClass := cfg.classifyFlowAtOpen(host)
 	grewForClean := false
+	cleanGrowAttempts := 0
 	for {
 		// C-1：池已关闭（切节点/断开丢弃旧池）时立即返回，不再紧循环。
 		if pool.isClosed() {
@@ -2765,16 +2953,28 @@ func dialStreamOnce(cfg *Config, server, host string, port int) (io.ReadWriteClo
 		// 出来（已达上限）照常落 bulk 连接，不卡死。
 		if flowClass == flowClassInteractive && !grewForClean && len(triedBusy) == 0 {
 			if clean, bulk := pool.connClassCounts(); clean == 0 && bulk > 0 {
-				grewForClean = true
 				// 池未填满目标大小时直接补一条（refill 本来也会
 				// 补）；已满员则先 bump 目标大小再补。
 				usable, size := pool.poolState()
 				if usable < size || pool.bumpSizeForClean() {
-					if _, err := pool.growOneWaitDeadline(true, overallDeadline); err == nil {
+					grew, err := pool.growOneWaitDeadline(true, overallDeadline)
+					if err == nil && grew {
+						grewForClean = true
 						continue // 新干净连接已入池，重拾 pick
 					}
+					if err == nil && cleanGrowAttempts < 20 {
+						// 没扩成多半是别人（条带升级/refill）的扩池
+						// 在途占了名额：等它入池后重试，而不是直接
+						// 落 bulk 连接（Batch C 交互回归）。
+						cleanGrowAttempts++
+						time.Sleep(50 * time.Millisecond)
+						continue
+					}
+					grewForClean = true
 					// 扩容拨号失败：落回原有路径（pick bulk 连接
 					// 或回落 v2），不因扩池失败丢掉这条流。
+				} else {
+					grewForClean = true
 				}
 			}
 		}
