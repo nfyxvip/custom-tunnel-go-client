@@ -323,7 +323,8 @@ func TestDialStreamOverAgePoolNoOrphan(t *testing.T) {
 	// 不会中途把它们标成 draining）。
 	pool.mu.Lock()
 	for _, mc := range pool.conns {
-		mc.createdAt = time.Now().Add(-61 * time.Second)
+		// 中-10 轮换年龄带 ±20% 抖动（60s → 48-72s），拨到 -80s 确保超龄。
+		mc.createdAt = time.Now().Add(-80 * time.Second)
 	}
 	pool.mu.Unlock()
 	if mc := pool.pick(); mc != nil {

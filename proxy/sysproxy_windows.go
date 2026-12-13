@@ -9,9 +9,9 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -115,18 +115,32 @@ type SysProxyState struct {
 	server      string
 	hadOverride bool
 	override    string
-	saved       bool
+	// 中-21：PAC（AutoConfigURL）。WinINET 设了 PAC 时优先按 PAC
+	// 脚本走，ProxyEnable/ProxyServer 可能被忽略——旧版不处理它，
+	// 用户原有 PAC 会让“系统代理已开启”实际不生效（或恢复后 PAC
+	// 还指向别处）。现在 Enable 时保存并清除、Disable 时恢复。
+	hadAutoConfig bool
+	autoConfig    string
+	// pacHandled 表示这份旧值包含 PAC 的保存结果、恢复时可以动
+	// AutoConfigURL。旧版本写的状态文件没有 PAC 字段（反序列化为
+	// false）：那种文件恢复时绝不能删 AutoConfigURL——旧版 Enable
+	// 从没清过它，删掉就是毁掉用户原有的 PAC 配置。
+	pacHandled bool
+	saved      bool
 }
 
 // sysProxyStateJSON 是 SysProxyState 的落盘形态（见 sysproxy_state.go）。
 // 字段与 SysProxyState 一一对应，只差在可导出、可 JSON 序列化。
 type sysProxyStateJSON struct {
-	HadEnable   bool   `json:"had_enable"`
-	Enable      uint32 `json:"enable"`
-	HadServer   bool   `json:"had_server"`
-	Server      string `json:"server"`
-	HadOverride bool   `json:"had_override"`
-	Override    string `json:"override"`
+	HadEnable     bool   `json:"had_enable"`
+	Enable        uint32 `json:"enable"`
+	HadServer     bool   `json:"had_server"`
+	Server        string `json:"server"`
+	HadOverride   bool   `json:"had_override"`
+	Override      string `json:"override"`
+	HadAutoConfig bool   `json:"had_auto_config,omitempty"`
+	AutoConfig    string `json:"auto_config,omitempty"`
+	PACHandled    bool   `json:"pac_handled,omitempty"`
 }
 
 // marshalSysProxyState 把内存里的旧值转成可落盘的 JSON。
@@ -135,12 +149,15 @@ func marshalSysProxyState(old *SysProxyState) (json.RawMessage, error) {
 		return nil, fmt.Errorf("no saved proxy state to persist")
 	}
 	return json.Marshal(sysProxyStateJSON{
-		HadEnable:   old.hadEnable,
-		Enable:      old.enable,
-		HadServer:   old.hadServer,
-		Server:      old.server,
-		HadOverride: old.hadOverride,
-		Override:    old.override,
+		HadEnable:     old.hadEnable,
+		Enable:        old.enable,
+		HadServer:     old.hadServer,
+		Server:        old.server,
+		HadOverride:   old.hadOverride,
+		Override:      old.override,
+		HadAutoConfig: old.hadAutoConfig,
+		AutoConfig:    old.autoConfig,
+		PACHandled:    old.pacHandled,
 	})
 }
 
@@ -151,13 +168,16 @@ func unmarshalSysProxyState(raw json.RawMessage) (*SysProxyState, error) {
 		return nil, err
 	}
 	return &SysProxyState{
-		hadEnable:   j.HadEnable,
-		enable:      j.Enable,
-		hadServer:   j.HadServer,
-		server:      j.Server,
-		hadOverride: j.HadOverride,
-		override:    j.Override,
-		saved:       true,
+		hadEnable:     j.HadEnable,
+		enable:        j.Enable,
+		hadServer:     j.HadServer,
+		server:        j.Server,
+		hadOverride:   j.HadOverride,
+		override:      j.Override,
+		hadAutoConfig: j.HadAutoConfig,
+		autoConfig:    j.AutoConfig,
+		pacHandled:    j.PACHandled,
+		saved:         true,
 	}, nil
 }
 
@@ -180,40 +200,126 @@ func isPIDAlive(pid int) bool {
 	return code == 259 // STILL_ACTIVE
 }
 
-func readProxySettings() (*SysProxyState, error) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.QUERY_VALUE)
+// proxyRegistry 是 Internet Settings 注册表键的最小抽象（中-21）：
+// 真实现走 Windows 注册表，测试用内存假实现注入写失败，验证
+// 部分失败回滚与恢复报错（这些路径在 Linux 上跑不了真注册表）。
+type proxyRegistry interface {
+	getDWord(name string) (uint32, bool)
+	getString(name string) (string, bool)
+	setDWord(name string, v uint32) error
+	setString(name, v string) error
+	deleteValue(name string) error // 值不存在视为成功
+}
+
+type winProxyRegistry struct{ k registry.Key }
+
+func (r winProxyRegistry) getDWord(name string) (uint32, bool) {
+	v, _, err := r.k.GetIntegerValue(name)
 	if err != nil {
-		return nil, err
+		return 0, false
 	}
-	defer k.Close()
-	st := &SysProxyState{}
-	if v, _, err := k.GetIntegerValue("ProxyEnable"); err == nil {
-		st.hadEnable = true
-		st.enable = uint32(v)
+	return uint32(v), true
+}
+
+func (r winProxyRegistry) getString(name string) (string, bool) {
+	v, _, err := r.k.GetStringValue(name)
+	if err != nil {
+		return "", false
 	}
-	if v, _, err := k.GetStringValue("ProxyServer"); err == nil {
-		st.hadServer = true
-		st.server = v
+	return v, true
+}
+
+func (r winProxyRegistry) setDWord(name string, v uint32) error {
+	return r.k.SetDWordValue(name, v)
+}
+
+func (r winProxyRegistry) setString(name, v string) error {
+	return r.k.SetStringValue(name, v)
+}
+
+func (r winProxyRegistry) deleteValue(name string) error {
+	err := r.k.DeleteValue(name)
+	if err != nil && errors.Is(err, syscall.Errno(2)) { // ERROR_FILE_NOT_FOUND
+		return nil
 	}
-	if v, _, err := k.GetStringValue("ProxyOverride"); err == nil {
-		st.hadOverride = true
-		st.override = v
+	return err
+}
+
+// openProxyRegistry 打开 Internet Settings 键（读写），返回抽象与关闭函数。
+func openProxyRegistry() (proxyRegistry, func(), error) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return nil, nil, err
 	}
-	st.saved = true
-	return st, nil
+	return winProxyRegistry{k: k}, func() { _ = k.Close() }, nil
+}
+
+// readProxySettingsFrom 读当前系统代理全部相关值（含 PAC，中-21）。
+func readProxySettingsFrom(reg proxyRegistry) *SysProxyState {
+	st := &SysProxyState{pacHandled: true, saved: true}
+	st.enable, st.hadEnable = reg.getDWord("ProxyEnable")
+	st.server, st.hadServer = reg.getString("ProxyServer")
+	st.override, st.hadOverride = reg.getString("ProxyOverride")
+	st.autoConfig, st.hadAutoConfig = reg.getString("AutoConfigURL")
+	return st
+}
+
+// writeProxySettings 把一份旧值写回注册表（恢复语义）：原来有的写回、
+// 原来没有的删掉。pacHandled 为 false 的旧状态文件不动 AutoConfigURL
+// （见 SysProxyState.pacHandled）。任一步失败都收集进返回错误——
+// 旧实现用 _ = 吞掉写错误、照样打“restored”是假阳性（中-21）。
+func writeProxySettings(reg proxyRegistry, st *SysProxyState) error {
+	var errs []error
+	set := func(name string, had bool, fn func() error) {
+		var err error
+		if had {
+			err = fn()
+		} else {
+			err = reg.deleteValue(name)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		}
+	}
+	set("ProxyEnable", st.hadEnable, func() error { return reg.setDWord("ProxyEnable", st.enable) })
+	set("ProxyServer", st.hadServer, func() error { return reg.setString("ProxyServer", st.server) })
+	set("ProxyOverride", st.hadOverride, func() error { return reg.setString("ProxyOverride", st.override) })
+	if st.pacHandled {
+		set("AutoConfigURL", st.hadAutoConfig, func() error { return reg.setString("AutoConfigURL", st.autoConfig) })
+	}
+	return errors.Join(errs...)
+}
+
+// applySystemProxy 把系统代理指向 proxyServer 并返回旧值（不发通知，
+// 通知由调用方做）。写序：ProxyServer → ProxyOverride → 清 PAC →
+// ProxyEnable=1 最后写（中-21：旧版先写 Enable=1 再写 Server，
+// 中途失败会留下“代理开着但指向旧/空地址”的半成品且不回滚）。
+// 任一步失败都把旧值整体写回再返回错误。
+func applySystemProxy(reg proxyRegistry, proxyServer string) (*SysProxyState, error) {
+	old := readProxySettingsFrom(reg)
+	steps := []struct {
+		name string
+		fn   func() error
+	}{
+		{"ProxyServer", func() error { return reg.setString("ProxyServer", proxyServer) }},
+		{"ProxyOverride", func() error { return reg.setString("ProxyOverride", "<local>") }}, // <local> 表示本地地址不走代理
+		{"AutoConfigURL", func() error { return reg.deleteValue("AutoConfigURL") }},
+		{"ProxyEnable", func() error { return reg.setDWord("ProxyEnable", 1) }},
+	}
+	for _, step := range steps {
+		if err := step.fn(); err != nil {
+			if rbErr := writeProxySettings(reg, old); rbErr != nil {
+				log.Printf("ERROR: set system proxy failed at %s (%v) and rollback also failed: %v", step.name, err, rbErr)
+				return nil, fmt.Errorf("set %s: %w (rollback failed: %v)", step.name, err, rbErr)
+			}
+			return nil, fmt.Errorf("set %s: %w (rolled back to previous proxy settings)", step.name, err)
+		}
+	}
+	return old, nil
 }
 
 // SetSystemProxy 设置系统代理。socksAddr / httpAddr 为本机监听地址（127.0.0.1:端口）。
 func SetSystemProxy(socksAddr, httpAddr string) (*SysProxyState, error) {
-	old, err := readProxySettings()
-	if err != nil {
-		return nil, fmt.Errorf("read proxy settings: %w", err)
-	}
-	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
-	if err != nil {
-		return nil, err
-	}
-	defer k.Close()
 	// ProxyServer 支持按协议分开：http/https 走 HTTP 代理，socks 走 SOCKS5。
 	// 若某项没启用，用已启用那项的地址。
 	proxyServer := ""
@@ -229,14 +335,13 @@ func SetSystemProxy(socksAddr, httpAddr string) (*SysProxyState, error) {
 	if proxyServer == "" {
 		return nil, fmt.Errorf("no proxy address configured")
 	}
-	if err := k.SetDWordValue("ProxyEnable", 1); err != nil {
+	reg, closeReg, err := openProxyRegistry()
+	if err != nil {
 		return nil, err
 	}
-	if err := k.SetStringValue("ProxyServer", proxyServer); err != nil {
-		return nil, err
-	}
-	// <local> 表示本地地址不走代理。
-	if err := k.SetStringValue("ProxyOverride", "<local>"); err != nil {
+	defer closeReg()
+	old, err := applySystemProxy(reg, proxyServer)
+	if err != nil {
 		return nil, err
 	}
 	if err := notifyProxyChanged(); err != nil {
@@ -253,40 +358,31 @@ func SetSystemProxy(socksAddr, httpAddr string) (*SysProxyState, error) {
 	return old, nil
 }
 
-// RestoreSystemProxy 恢复启动前保存的旧值。返回关键通知失败的错误
-// （注册表恢复本身若失败，见函数内日志）；调用方不得在返回
-// 错误时打“restored/disabled”成功日志。成功时日志里带耗时
-// （注册表写回 + 关键通知 + 最多 300ms 的次要通知），供复测计时用。
+// RestoreSystemProxy 恢复启动前保存的旧值。注册表写回失败返回普通
+// 错误（调用方必须保留状态文件重试，绝不能报成功）；注册表已写回
+// 但关键通知失败返回 errSysProxyNotifyOnly 的包装。成功时日志里带
+// 耗时（注册表写回 + 关键通知 + 最多 300ms 的次要通知），供复测计时。
 func RestoreSystemProxy(old *SysProxyState) error {
 	if old == nil || !old.saved {
 		return nil
 	}
 	start := time.Now()
-	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
+	reg, closeReg, err := openProxyRegistry()
 	if err != nil {
 		log.Printf("ERROR: restore proxy: cannot open registry: %v", err)
 		return err
 	}
-	defer k.Close()
-	setVal := func(name string, had bool, fn func() error) {
-		if had {
-			_ = fn()
-		} else {
-			_ = k.DeleteValue(name)
-		}
+	defer closeReg()
+	if err := writeProxySettings(reg, old); err != nil {
+		log.Printf("ERROR: restore system proxy registry failed: %v", err)
+		// 尽量补一次通知（已写回的那部分值让运行中客户端看到），
+		// 但返回值是注册表错误，调用方不得打成功日志、不得删状态文件。
+		notifyProxyChangedBestEffort()
+		return fmt.Errorf("restore system proxy registry: %w", err)
 	}
-	setVal("ProxyEnable", old.hadEnable, func() error {
-		return k.SetDWordValue("ProxyEnable", old.enable)
-	})
-	setVal("ProxyServer", old.hadServer, func() error {
-		return k.SetStringValue("ProxyServer", old.server)
-	})
-	setVal("ProxyOverride", old.hadOverride, func() error {
-		return k.SetStringValue("ProxyOverride", old.override)
-	})
 	if err := notifyProxyChanged(); err != nil {
 		log.Printf("ERROR: system proxy registry restored but refresh notification failed: %v", err)
-		return err
+		return fmt.Errorf("%w: %v", errSysProxyNotifyOnly, err)
 	}
 	log.Printf("system proxy restored in %v", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -294,37 +390,28 @@ func RestoreSystemProxy(old *SysProxyState) error {
 
 // ClearSystemProxy 直接关闭系统代理（-unproxy 用）。
 func ClearSystemProxy() error {
-	k, err := registry.OpenKey(registry.CURRENT_USER, inetSettingsPath, registry.SET_VALUE)
+	reg, closeReg, err := openProxyRegistry()
 	if err != nil {
 		return err
 	}
-	defer k.Close()
-	if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
+	defer closeReg()
+	if err := reg.setDWord("ProxyEnable", 0); err != nil {
 		return err
+	}
+	// 中-21：PAC 不在这里删——本客户端从不设置 PAC（只在 Enable 时
+	// 清除并在 Disable 时恢复），-unproxy 时还存在的 AutoConfigURL
+	// 是用户/公司原有的配置，删掉是破坏性的；但要提醒：PAC 存在时
+	// 浏览器可能仍按 PAC 走，关 ProxyEnable 未必恢复直连。
+	if pac, ok := reg.getString("AutoConfigURL"); ok && pac != "" {
+		log.Printf("warn: AutoConfigURL (PAC) is still set to %q; browsers may keep using it — remove it in Windows proxy settings if you want plain direct access", pac)
 	}
 	// 通知失败要返回错误（v4.13 前这里用 _ = 丢掉了，-unproxy
 	// 看似成功、实际系统没刷新）。注册表已写 0，调用方仍可凭
 	// 错误知道刷新没生效。
 	if err := notifyProxyChanged(); err != nil {
-		return fmt.Errorf("system proxy registry cleared but refresh notification failed: %w", err)
+		return fmt.Errorf("%w: %v", errSysProxyNotifyOnly, err)
 	}
 	return nil
-}
-
-// LocalProxyAddrs 返回适合写入系统代理的本机地址（始终用 127.0.0.1，
-// 即使监听在 0.0.0.0，系统代理也是本机在用）。
-func LocalProxyAddrs(socksListen, httpListen string) (socksAddr, httpAddr string) {
-	strip := func(addr string) string {
-		if addr == "" {
-			return ""
-		}
-		// "0.0.0.0:10808" -> "127.0.0.1:10808"；"127.0.0.1:10808" 不变
-		if strings.HasPrefix(addr, "0.0.0.0:") {
-			return "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
-		}
-		return addr
-	}
-	return strip(socksListen), strip(httpListen)
 }
 
 var _ = unsafe.Pointer(nil)

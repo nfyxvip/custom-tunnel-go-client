@@ -71,3 +71,98 @@ func TestDoHCacheBounded(t *testing.T) {
 		t.Fatalf("cache size = %d, want <= %d", len(r.cache), maxDoHCacheEntries)
 	}
 }
+
+// 中-12：同域名并发查询 singleflight 合并，只发一遍 A+AAAA。
+func TestDoHSingleflight(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(100 * time.Millisecond) // 拉长在飞窗口，确保并发重叠
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"Status":0,"Answer":[{"name":"example.com.","type":1,"data":"93.184.216.34"}]}`)
+	}))
+	defer srv.Close()
+	r := &geoIPResolver{endpoint: srv.URL, client: srv.Client(), timeout: 5 * time.Second, cache: make(map[string]dohCacheEntry)}
+
+	const n = 20
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			ips, err := r.resolveIPs("example.com")
+			if err == nil && len(ips) == 0 {
+				err = fmt.Errorf("empty ips")
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent resolveIPs: %v", err)
+		}
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("DoH hits = %d, want 2 (singleflight A+AAAA)", got)
+	}
+}
+
+// 中-12：连续失败达阈值后熔断，冷却内不发请求；冷却结束试探成功后恢复。
+func TestDoHCircuitBreaker(t *testing.T) {
+	var hits atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if fail.Load() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"Status":0,"Answer":[{"name":"x.","type":1,"data":"1.2.3.4"}]}`)
+	}))
+	defer srv.Close()
+	r := &geoIPResolver{endpoint: srv.URL, client: srv.Client(), timeout: 5 * time.Second,
+		cache: make(map[string]dohCacheEntry), breakerThreshold: 3, breakerCooldown: 150 * time.Millisecond}
+
+	// 3 个不同域名各失败一次（避开否定缓存），触发熔断。
+	for i := 0; i < 3; i++ {
+		if _, err := r.resolveIPs(fmt.Sprintf("fail%d.example.com", i)); err == nil {
+			t.Fatal("failing DoH must return error")
+		}
+	}
+	before := hits.Load()
+	if _, err := r.resolveIPs("blocked.example.com"); err == nil {
+		t.Fatal("breaker-open resolveIPs must return error (geoip no-match semantics)")
+	}
+	if hits.Load() != before {
+		t.Fatalf("breaker open but DoH was queried (hits %d -> %d)", before, hits.Load())
+	}
+	// 冷却结束 + 服务恢复：试探成功，熔断解除。
+	fail.Store(false)
+	time.Sleep(200 * time.Millisecond)
+	ips, err := r.resolveIPs("blocked.example.com")
+	if err != nil || len(ips) == 0 {
+		t.Fatalf("after cooldown resolveIPs = %v, %v; want success", ips, err)
+	}
+}
+
+// 中-12：默认超时 800ms；慢 DoH 在超时后按失败返回，不拖住连接。
+func TestDoHTimeout(t *testing.T) {
+	if dohTimeout != 800*time.Millisecond {
+		t.Fatalf("dohTimeout = %v, want 800ms", dohTimeout)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	r := &geoIPResolver{endpoint: srv.URL, client: srv.Client(), timeout: dohTimeout, cache: make(map[string]dohCacheEntry)}
+	start := time.Now()
+	if _, err := r.resolveIPs("slow.example.com"); err == nil {
+		t.Fatal("slow DoH must time out with error")
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("resolveIPs took %v, want ~800ms timeout", elapsed)
+	}
+}

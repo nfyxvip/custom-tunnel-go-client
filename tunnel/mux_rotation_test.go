@@ -172,15 +172,23 @@ func TestPoolRotationAllOverAgeWithStreams(t *testing.T) {
 		t.Fatalf("existing streams changed: %d/%d, want 1/1", old1.streamCount(), old2.streamCount())
 	}
 	// 池里必须有 2 条新连接顶上（老连接是额外暂留，不占名额）。
+	// 中-10：每轮最多轮换 1 条——一轮后只有 1 条老连接被标记
+	// draining，另一条下轮再轮换（替代连接已先补齐）。
 	p.mu.Lock()
 	fresh := 0
+	drainingOld := 0
 	total := len(p.conns)
 	for _, mc := range p.conns {
-		if mc.drainingAt.IsZero() {
+		if mc != old1 && mc != old2 {
 			fresh++
+		} else if !mc.drainingAt.IsZero() {
+			drainingOld++
 		}
 	}
 	p.mu.Unlock()
+	if drainingOld != 1 {
+		t.Fatalf("draining old conns after one refill = %d, want 1 (max one rotation per round)", drainingOld)
+	}
 	if fresh != 2 {
 		t.Fatalf("fresh conns = %d, want 2", fresh)
 	}

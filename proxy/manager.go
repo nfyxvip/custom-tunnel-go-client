@@ -5,6 +5,8 @@
 package proxy
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"sync"
@@ -23,6 +25,9 @@ type Manager struct {
 	// Disable() 时只有 stateOwned 才删文件。
 	statePath  string
 	stateOwned bool
+	// lockHeld 表示本进程持有了系统代理锁文件（中-21 双实例拦截，
+	// 见 sysproxy_state.go 的 acquireSysProxyLock）。
+	lockHeld bool
 }
 
 // NewManager 新建管理器。socks/http 为本机代理地址（SetSystemProxy 的参数）。
@@ -72,6 +77,8 @@ func (m *Manager) IsEnabled() bool {
 
 // Enable 开启系统代理（已开启时什么都不做）。
 // 非 Windows 上是空操作（返回 nil，不报错），与旧版 SetSystemProxy 的行为一致。
+// 中-21：另一实例还活着并持有系统代理（锁文件/状态文件 PID 存活）
+// 时直接返回错误拒绝，不再覆盖它的注册表与旧值。
 func (m *Manager) Enable() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -82,35 +89,68 @@ func (m *Manager) Enable() error {
 		log.Printf("system proxy is Windows-only; ignored on this OS")
 		return nil
 	}
+	// 上次 Disable 注册表恢复失败留下的待恢复旧值：先重试恢复，
+	// 成功才继续开启；仍失败就报错，绝不把当前注册表（仍指向
+	// 本进程）当成新旧值覆盖状态文件。
+	if m.old != nil {
+		if err := restoreSystemProxy(m.old); err != nil && !errors.Is(err, errSysProxyNotifyOnly) {
+			return fmt.Errorf("previous system proxy restore still failing, not enabling: %w", err)
+		}
+		m.old = nil
+		if m.statePath != "" && m.stateOwned {
+			removeSysProxyStateIfOwned(m.statePath, os.Getpid())
+			m.stateOwned = false
+		}
+	}
+	// 双实例锁：先取锁再动注册表。取锁失败（另一实例持有）直接拒绝。
+	if m.statePath != "" && !m.lockHeld {
+		if err := acquireSysProxyLock(m.statePath); err != nil {
+			return err
+		}
+		m.lockHeld = true
+	}
+	// 状态文件第二道检查：锁文件被手动删掉、但状态文件还记着活着的
+	// 另一实例时同样拒绝（旧版是继续 Enable、只是不写状态文件，
+	// 注册表照样被覆盖、旧值互相踩）。
+	if m.statePath != "" {
+		if st, err := readSysProxyState(m.statePath); err == nil && st.PID != 0 && st.PID != os.Getpid() {
+			if isPIDAlive(st.PID) {
+				m.releaseLockLocked()
+				return fmt.Errorf("system proxy state file is owned by live pid %d (another instance); refusing to enable — stop that instance first, or if it is gone run with -unproxy", st.PID)
+			}
+			// 残留的旧文件、PID 已死：先按文件里的旧值恢复，
+			// 再开启并写本进程的状态文件（RecoverStaleState 在
+			// 启动时已做过一次，这里是控制台按钮 Enable 时的同一兜底）。
+			// 恢复失败（注册表写不回）时不继续 Enable：此时注册表
+			// 状态不明，叠加新代理只会让旧值彻底丢掉。
+			if !recoverStaleSysProxyState(m.statePath) {
+				m.releaseLockLocked()
+				return fmt.Errorf("recovering stale system proxy state failed; not enabling (see log above)")
+			}
+		}
+	}
 	old, err := SetSystemProxy(m.socks, m.http)
 	if err != nil {
+		m.releaseLockLocked()
 		return err
 	}
 	m.old = old
 	m.enabled = true
 	// 落盘兜底：写状态文件（PID + 旧值）。写失败只警告，不影响已开启的代理——
 	// 最坏情况是回到 v4.12 的行为（进程被强杀后靠下次 -unproxy 手动清）。
-	// 若已有状态文件且记录的 PID 还活着（另一实例在跑），不抢占：
-	// 只打警告、不写文件，避免覆盖另一实例的旧值。
 	if m.statePath != "" {
-		if st, err := readSysProxyState(m.statePath); err == nil && st.PID != 0 && st.PID != os.Getpid() {
-			if isPIDAlive(st.PID) {
-				// 另一实例还活着：不抢占，只打警告、不写文件，
-				// 避免覆盖另一实例的旧值。
-				log.Printf("warn: system proxy state file owned by live pid %d; not taking ownership", st.PID)
-			} else {
-				// 残留的旧文件、PID 已死：先按文件里的旧值恢复，
-				// 再写本进程的状态文件（RecoverStaleState 在启动时
-				// 已做过一次，这里是控制台按钮 Enable 时的同一兜底）。
-				recoverStaleSysProxyState(m.statePath)
-				m.writeStateLocked(old)
-			}
-		} else {
-			m.writeStateLocked(old)
-		}
+		m.writeStateLocked(old)
 	}
-	log.Printf("system proxy enabled by console")
+	log.Printf("system proxy enabled")
 	return nil
+}
+
+// releaseLockLocked 释放系统代理锁（调用方须持 m.mu）。
+func (m *Manager) releaseLockLocked() {
+	if m.lockHeld && m.statePath != "" {
+		releaseSysProxyLock(m.statePath)
+	}
+	m.lockHeld = false
 }
 
 // writeStateLocked 把 Enable() 保存的旧值写入状态文件（调用方须持 m.mu）。
@@ -130,25 +170,40 @@ func (m *Manager) writeStateLocked(old *SysProxyState) {
 }
 
 // Disable 关闭系统代理并恢复 Enable() 前保存的旧值（未开启时什么都不做）。
-// 恢复的注册表已写回、但刷新通知失败时，不打“disabled”成功日志，
-// 只打 ERROR（注册表是对的，运行中的客户端可能仍缓存旧代理）。
-// 状态文件仍要删（旧值已写回注册表，留着文件下次启动会重复恢复）。
-func (m *Manager) Disable() {
+// 中-21 区分两类恢复失败：
+//   - 注册表写回失败：状态文件保留（下次启动/看门狗重试）、锁也保留
+//     （注册表仍指向本进程，另一实例不该这时接管），只打 ERROR，
+//     绝不打“disabled”成功日志；本进程内重新 Enable 可再试恢复。
+//   - 仅刷新通知失败（errSysProxyNotifyOnly）：注册表已是对的，
+//     状态文件删掉、锁释放，只打 ERROR 提醒运行中客户端可能缓存旧代理。
+//
+// 返回恢复错误（nil 表示完全成功）：控制台据此如实上报，不再
+// 恢复失败也回 ok:true（中-21 假阳性）。
+func (m *Manager) Disable() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.enabled {
-		return
+		return nil
 	}
-	notifyErr := RestoreSystemProxy(m.old)
-	m.old = nil
+	err := restoreSystemProxy(m.old)
 	m.enabled = false
+	if err != nil && !errors.Is(err, errSysProxyNotifyOnly) {
+		// m.old 保留：重新 Enable 前先重试恢复（见 Enable），
+		// 否则新 Enable 会把“仍指向本进程的注册表”当旧值存下来，
+		// 真正的旧值就丢了。
+		log.Printf("ERROR: system proxy restore failed: %v; state file kept for recovery on next startup, run with -unproxy to clear manually", err)
+		return err
+	}
+	m.old = nil
 	if m.statePath != "" && m.stateOwned {
 		removeSysProxyStateIfOwned(m.statePath, os.Getpid())
 		m.stateOwned = false
 	}
-	if notifyErr != nil {
-		log.Printf("ERROR: system proxy registry restored but refresh notification failed: %v", notifyErr)
-		return
+	m.releaseLockLocked()
+	if err != nil {
+		log.Printf("ERROR: system proxy registry restored but refresh notification failed: %v", err)
+		return err
 	}
-	log.Printf("system proxy disabled by console")
+	log.Printf("system proxy disabled")
+	return nil
 }

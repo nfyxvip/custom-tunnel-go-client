@@ -5,8 +5,10 @@
 //	DialStream(cfg, host, port)：开一条流（io.ReadWriteCloser）。
 //	服务端支持 v3（READY 带 proto:3）时走池；旧 v2 服务端回落到 DialTunnel
 //	（v2 单连接），行为与原来一致。
-//	建流时等 OPEN-ACK（目标已拨通）或 RESET（目标连不上 → ErrTargetConnectFailed，
-//	不做故障转移，与 v2 的 ERROR 帧等价）。
+//	建流时等 OPEN-ACK（目标已拨通）或 RESET（按帧体原因分类：
+//	目标连不上 → ErrTargetConnectFailed 快速失败；busy → 换连接
+//	退避重试；协议错误 → 快速失败。旧服务端无帧体 RESET 按
+//	目标连不上处理）。
 //	池连接断了时它上面的流全部报错关闭，池在后台自动重建。
 package tunnel
 
@@ -40,8 +42,6 @@ const (
 	// （配置 pool_min_size / pool_max_size 可改）。
 	DefaultPoolMinSize = 4
 	DefaultPoolMaxSize = 16
-	// pingInterval 池连接保活间隔（PING 帧，防 NAT/防火墙丢弃，也刷新服务端空闲计时）。
-	pingInterval = 60 * time.Second
 	// poolRefillInterval 池后台补连接的检查间隔。
 	poolRefillInterval = 5 * time.Second
 	// maxConsecutiveBadFrames 连续坏帧上限（与服务端 H-6 同口径）：
@@ -59,17 +59,39 @@ const (
 
 // 以下时限是 var 而非 const，供测试调小以快速触发超时路径；生产用默认值。
 var (
+	// pingInterval 池连接保活间隔（PING 帧，防 NAT/防火墙丢弃，也刷新服务端空闲计时）。
+	pingInterval = 60 * time.Second
+	// muxLivenessTimeout 入站存活时限（严-3）：距上次收到任何入站帧
+	// （含 PONG）超过它即判定连接已被 NAT/防火墙黑洞，pingLoop 主动
+	// 关连接、pick 不再选它、readLoop 读时限也以它为界。取 2.5 个
+	// ping 周期：容忍一次 PONG 丢失/延迟，又不让黑洞连接长期接新流。
+	muxLivenessTimeout = 150 * time.Second
+	// streamIdleTimeout 流空闲时限（严-3）：任一方向（读到 DATA 或
+	// 写出 DATA）有活动即刷新；双向都空闲超过它，Read 返回
+	// errStreamIdleTimeout 并中止本流，不再无限阻塞。取 30 分钟：
+	// 正常长下载持续有数据、不会被误杀；长轮询/SSH 类空闲流在
+	// 30 分钟内也不受影响，超过则按死流清理（排水连接靠它退役）。
+	streamIdleTimeout = 30 * time.Minute
 	// openTimeout 等 OPEN-ACK 的总时限（全部 OPEN 重试尝试共用，
-	// 重试不延长总时限）。
-	openTimeout = 15 * time.Second
+	// 重试不延长总时限）。严-2：与服务端目标拨号时限 30 秒对齐——
+	// 旧值 15 秒（单次窗口最大 9 秒）让拨号 9-30 秒的慢目标永远
+	// 连不上。
+	openTimeout = 30 * time.Second
 	// openAckRetryTimeout 首个 OPEN 尝试等 OPEN-ACK 的时限：超时未
 	// 收到 ACK（OPEN 或 ACK 帧可能被坏帧降级丢弃）即换新流 ID 重发
-	// OPEN。后续尝试的等待逐次翻倍（2s、4s），最后一次尝试用完
-	// openTimeout 的剩余时间，给慢目标留足单次拨号窗口，避免慢目标
-	// 被反复重置、永远拨不通。
-	openAckRetryTimeout = 2 * time.Second
-	// openMaxAttempts OPEN 尝试次数上限（含首次），即最多重试 2 次。
+	// OPEN。严-2：首试占总预算大头（20/30 秒），给慢目标留足单次
+	// 拨号窗口；后续尝试等待逐次翻倍并以剩余总时限为界（生产下
+	// 第二次用完剩余约 10 秒），慢目标不再被反复重置。
+	openAckRetryTimeout = 20 * time.Second
+	// openMaxAttempts OPEN 尝试次数上限（含首次）。
 	openMaxAttempts = 3
+	// busyOpenMaxAttempts RESET 原因=busy 时 DialStream 换连接重试
+	// OPEN 的总尝试上限（含首次，严-1），且受 DialStream 总时限约束。
+	busyOpenMaxAttempts = 4
+	// busyOpenBackoffBase busy 重试退避基数：base、2×base… 封顶
+	// busyOpenBackoffMax，叠加 ±20% 抖动。
+	busyOpenBackoffBase = 200 * time.Millisecond
+	busyOpenBackoffMax  = 2 * time.Second
 	// poolRefillBackoffBase / poolRefillBackoffMax 池补连接拨号失败
 	// 后的退避：连续失败时等待按 base、2×base、4×base… 指数增长
 	// （±20% 抖动），封顶 max；拨号成功即清零。防止节点不可达时
@@ -78,6 +100,11 @@ var (
 	poolRefillBackoffMax  = 60 * time.Second
 	// muxWriteTimeout 隧道写方向的写时限（M-4）：超时则标记连接死亡并重建。
 	muxWriteTimeout = 30 * time.Second
+	// writeQueueMaxData 每条连接写队列里排队 DATA 帧的上限（中-13）：
+	// 写调用方同步等待自己的帧写完（背压不变），队列只吸收并发
+	// 写者；控制帧（OPEN/CLOSE/RESET/PING）不受此限、且优先于
+	// 排队的 DATA 写出。超限的 DATA 写者等空位（受流 deadline 约束）。
+	writeQueueMaxData = 512
 	// recvDeliverTimeout readLoop 向流投递 DATA 的超时（M-29）：超时后 fail 本流并发 RESET。
 	recvDeliverTimeout = 5 * time.Second
 	// slowOpenLogThreshold OPEN 等待超过该值即记一条慢目标日志（M-7）。
@@ -92,12 +119,18 @@ var (
 	// poolGrowWaitTimeout 等在途的池扩容拨号完成的最长时限。
 	// M-1（v4.11）：旧值 15 秒短于单次拨号最长耗时（DialTimeoutSec 默认
 	// 10 秒 + SetupTimeoutSec 默认 30 秒 ≈ 40 秒），等待者会在领头拨号
-	// 完成前超时、各自再拨；现对齐到 45 秒（40 秒 + 余量）。
+	// 完成前超时、各自再拨；现对齐到 45 秒（40 秒 + 余量）。DialStream
+	// 调用时另以其总时限为界（严-2），不会等满 45 秒。
 	poolGrowWaitTimeout = 45 * time.Second
-	// dialStreamTotalTimeout DialStream 从开始到回落完成的最长总时限
-	// （H-2，v4.11）：池等待（poolDialWaitTimeout）+ 回落 DialTunnel
-	// 都计入，超时即报错，不再让代理 handler 被拖住数十秒至两分钟。
-	dialStreamTotalTimeout = 120 * time.Second
+	// poolGrowMaxConcurrency 同时在途的池扩容拨号上限（中-10）：
+	// refill 补多条连接时有限并行（不再串行逐条拨），DialStream
+	// 突发扩容也以它为界、不会各自现拨。
+	poolGrowMaxConcurrency = 3
+	// dialStreamTotalTimeout DialStream 总时限（H-2，v4.11；严-2
+	// 从 120 秒收紧）：池等待、扩容拨号、OPEN（含 busy 重试）与
+	// 回落 DialTunnel 全部计入。取 35 秒 ≈ openTimeout 30 秒 +
+	// 扩容/回落握手余量；OPEN 超时直接失败、不再整轮重开。
+	dialStreamTotalTimeout = 35 * time.Second
 	// fallbackDialMaxConcurrency 回落 DialTunnel 的并发上限（H-2，v4.11）：
 	// 池满/拨号失败时每条等待的流各开一条 v2 TLS 连接，无上限会撞上
 	// 服务端单 IP 上限；超限的回落直接快速失败。
@@ -120,6 +153,20 @@ var errTooManyStreams = errors.New("mux: too many streams on this connection")
 // errPoolRefillBackoff 池补连接正处于失败退避期：本次不拨号。
 // DialStream 见到它回落 v2（与拨号失败同处理），refill 等下一轮。
 var errPoolRefillBackoff = errors.New("mux: pool refill backing off after dial failures")
+
+// OPEN 失败分类（严-1/严-2）：DialStream 据此决定换连接重试、
+// 快速失败还是走扩容/等待，不再把所有失败都当连接故障整轮重开。
+var (
+	// errOpenBusy RESET 原因=busy：服务端忙，换一条连接退避重试。
+	errOpenBusy = errors.New("mux: server busy, retry open on another connection")
+	// errOpenProtocol RESET 原因=protocol error（或未知原因）：快速失败。
+	errOpenProtocol = errors.New("mux: server protocol error on open")
+	// errOpenTimeout OPEN 等 ACK 超过总时限：慢目标，快速失败，
+	// 不再触发 DialStream 整轮重开/回落重拨。
+	errOpenTimeout = errors.New("mux: open stream timeout")
+	// errStreamIdleTimeout 流双向空闲超过 streamIdleTimeout（严-3）。
+	errStreamIdleTimeout = errors.New("mux: stream idle timeout")
+)
 
 // poolRefillBackoffDelay 连续 failures 次拨号失败后的退避时长：
 // base 起指数翻倍、封顶 poolRefillBackoffMax，再叠加 ±20% 抖动
@@ -178,30 +225,123 @@ type Stream struct {
 	id        uint32
 	recv      chan []byte // 收到的 DATA 载荷（带缓冲）
 	pending   []byte      // 上一帧没读完的剩余部分
-	openDone  chan error  // 建流确认：OPEN-ACK → nil，RESET → ErrTargetConnectFailed
+	openDone  chan error  // 建流确认：OPEN-ACK → nil，RESET → 按原因分类的错误
 	done      chan struct{}
 	closeOnce sync.Once
 	closed    atomic.Bool
+	// cleanClose 对端发来 CLOSE 优雅关闭（中-4）：Read 先排空 recv
+	// 里已排队的尾部 DATA 再返回 EOF；RESET/连接断开不置位，
+	// 尾部数据可丢弃。置位必须在 close(done) 之前。
+	cleanClose atomic.Bool
+	// lastActivity 最近一次双向活动（UnixNano，严-3 空闲超时用）：
+	// 读到 DATA、写出 DATA 都刷新。零值（手工构造的流）按首次
+	// Read 时刻处理。
+	lastActivity atomic.Int64
 	// M-32：timer 与 deadline 由 dlMu 保护，SetDeadline/Close/fail 都经它停 timer。
 	dlMu     sync.Mutex
 	timer    *time.Timer // SetDeadline 的定时器，干净关闭时停掉（MUX-7）
 	deadline time.Time   // 最近一次 SetDeadline 设的值，零值表示未设
 }
 
+// touchActivity 刷新流的最近活动时刻（严-3）。
+func (s *Stream) touchActivity() {
+	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+// idleDeadline 返回当前空闲超时截止时刻；lastActivity 未初始化时
+// 先以当前时刻初始化（手工构造的流不被立即判空闲）。
+func (s *Stream) idleDeadline() time.Time {
+	last := s.lastActivity.Load()
+	if last == 0 {
+		s.touchActivity()
+		last = s.lastActivity.Load()
+	}
+	return time.Unix(0, last).Add(streamIdleTimeout)
+}
+
+// drainCleanTail 干净关闭后非阻塞排空 recv 里一帧尾部 DATA
+// （中-4）：取到非空载荷放进 pending 返回 true，队列已空返回 false。
+func (s *Stream) drainCleanTail() bool {
+	for {
+		select {
+		case payload := <-s.recv:
+			if len(payload) > 0 {
+				s.pending = payload
+				return true
+			}
+		default:
+			return false
+		}
+	}
+}
+
 // Read 返回解密后的载荷。流关闭/RESET/池连接断开时返回错误。
+// 中-4：对端 CLOSE 优雅关闭时先排空已排队的尾部 DATA 再 EOF——
+// DATA 帧在 CLOSE 之前到达且 readLoop 顺序投递，done 关闭时尾部
+// 数据已全部在 recv 里；旧实现 done/recv 同时就绪时 select 随机
+// 选，done 先中则尾部数据被丢弃。RESET/断开路径仍可丢弃尾部。
+// 严-3：双向空闲超过 streamIdleTimeout 返回 errStreamIdleTimeout
+// 并中止本流，Read 不再无限阻塞；等待期间写方向有活动则顺延。
 func (s *Stream) Read(p []byte) (int, error) {
 	for len(s.pending) == 0 {
+		// 中-4：done 已关闭时先定性——干净关闭排空尾部 DATA，
+		// RESET/断开确定性丢弃尾部，不靠 select 随机选。
 		select {
 		case <-s.done:
+			if s.cleanClose.Load() && s.drainCleanTail() {
+				continue
+			}
+			return 0, io.EOF
+		default:
+		}
+		// streamIdleTimeout<=0 表示禁用空闲超时（idleC 为 nil 永不触发）。
+		var idle *time.Timer
+		var idleC <-chan time.Time
+		if streamIdleTimeout > 0 {
+			idle = time.NewTimer(time.Until(s.idleDeadline()))
+			idleC = idle.C
+		}
+		stopIdle := func() {
+			if idle != nil {
+				idle.Stop()
+			}
+		}
+		select {
+		case <-s.done:
+			stopIdle()
+			// 排空尾部 DATA（非阻塞：数据已全部排队，见上）。
+			if s.cleanClose.Load() && s.drainCleanTail() {
+				continue
+			}
 			return 0, io.EOF
 		case payload, ok := <-s.recv:
+			stopIdle()
 			if !ok {
 				return 0, io.EOF
+			}
+			// 与 RESET/断开竞态时同样丢弃尾部（干净关闭不丢）。
+			select {
+			case <-s.done:
+				if !s.cleanClose.Load() {
+					return 0, io.EOF
+				}
+			default:
 			}
 			if len(payload) == 0 {
 				continue
 			}
+			s.touchActivity()
 			s.pending = payload
+		case <-idleC:
+			if time.Now().Before(s.idleDeadline()) {
+				continue // 等待期间写方向有活动，顺延再等
+			}
+			s.fail(errStreamIdleTimeout)
+			if s.mc != nil {
+				s.mc.removeStream(s.id)
+				go func() { _ = s.mc.writeFrame(FrameReset, s.id, nil) }()
+			}
+			return 0, errStreamIdleTimeout
 		}
 	}
 	n := copy(p, s.pending)
@@ -232,6 +372,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 			}
 			return total, err
 		}
+		s.touchActivity() // 严-3：写出算活动，顺延空闲超时
 		total += n
 		p = p[n:]
 	}
@@ -271,18 +412,20 @@ func (s *Stream) RemoteAddr() net.Addr {
 }
 
 // Close 发 CLOSE 帧并清理本流（幂等）。
+// 中-13：CLOSE 是控制帧，走写队列优先通道，不再排在批量 DATA
+// 后面等满 muxWriteTimeout；队列里同流先排队的 DATA 仍先于
+// CLOSE 写出（顺序不破）。
 func (s *Stream) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		s.dlMu.Lock()
-		if s.timer != nil {
-			s.timer.Stop() // MUX-7：干净关闭后定时器不再触发 fail
-			s.timer = nil
+		s.stopDeadlineTimer()
+		if s.mc != nil {
+			_ = s.mc.writeFrame(FrameClose, s.id, nil)
+			s.mc.removeStream(s.id)
 		}
-		s.dlMu.Unlock()
-		_ = s.mc.writeFrame(FrameClose, s.id, nil)
-		s.mc.removeStream(s.id)
-		close(s.done)
+		if s.done != nil {
+			close(s.done)
+		}
 	})
 	return nil
 }
@@ -314,15 +457,20 @@ func (s *Stream) SetDeadline(d time.Time) error {
 	return nil
 }
 
-// fail 池连接断开或收到 RESET 时调用：标记关闭，唤醒正在 Read 的调用方，
-// 并从池 map 里删掉本流（MUX-7：否则过期条目一直撑大 streamCount()）。
-func (s *Stream) fail(err error) {
+// stopDeadlineTimer 停掉 SetDeadline 的定时器（MUX-7/M-32）。
+func (s *Stream) stopDeadlineTimer() {
 	s.dlMu.Lock()
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
 	}
 	s.dlMu.Unlock()
+}
+
+// fail 池连接断开或收到 RESET 时调用：标记关闭，唤醒正在 Read 的调用方，
+// 并从池 map 里删掉本流（MUX-7：否则过期条目一直撑大 streamCount()）。
+func (s *Stream) fail(err error) {
+	s.stopDeadlineTimer()
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		if err != nil {
@@ -331,29 +479,139 @@ func (s *Stream) fail(err error) {
 			default:
 			}
 		}
-		close(s.done)
+		if s.done != nil {
+			close(s.done)
+		}
 	})
 	// 在 closeOnce 之外删 map：closeAll 先换 map 再调 fail，删空 map 是空操作。
-	s.mc.removeStream(s.id)
+	if s.mc != nil {
+		s.mc.removeStream(s.id)
+	}
+}
+
+// failClean 对端 CLOSE 优雅关闭时调用（中-4）：先置 cleanClose 再
+// 关闭 done，Read 据此排空 recv 尾部 DATA 后才返回 EOF。
+func (s *Stream) failClean() {
+	s.cleanClose.Store(true)
+	s.fail(nil)
 }
 
 // MuxConn 一条复用隧道连接：底层是一条已认证的 TunnelConn（TLS + 会话密钥），
-// 上面跑多条流。写帧加锁（多 goroutine 并发写），读循环单 goroutine 分发。
+// 上面跑多条流。写帧经单 writer goroutine 的优先队列串行写出
+// （中-13，见 writeFrameDeadline），读循环单 goroutine 分发。
 // createdAt：连接建成的时间（轮换用）；drainingAt：开始排水的时刻
 // （零值表示未排水），由 Pool.mu 保护，pick/refill 在持 Pool.mu 时读写。
 type MuxConn struct {
 	tc         *TunnelConn
 	proto      int    // 协商出的协议版本：4（v4 AAD 帧）或 3（v3 无 AAD 帧）
 	serverName string // 节点名（日志用）
-	writeMu    sync.Mutex
 	mu         sync.Mutex
 	streams    map[uint32]*Stream
 	nextID     uint32
 	done       chan struct{}
+	// readDone/pingDone 在 readLoop/pingLoop 退出时关闭（非 nil 时），
+	// 供测试 join 后再恢复全局时限变量，避免 -race 误报/真竞态。
+	readDone   chan struct{}
+	pingDone   chan struct{}
 	once       sync.Once
 	dead       atomic.Bool
 	createdAt  time.Time
 	drainingAt time.Time
+	// lastInbound 最近一次收到入站帧的时刻（UnixNano，严-3）：
+	// readLoop 每收到一帧好帧刷新；pingLoop/pick 据此判黑洞连接。
+	// 零值（手工构造）按 createdAt 处理，两者皆零按刚建成处理。
+	lastInbound atomic.Int64
+	// pendingOpens 已被 pick 选中、但流还没进 streams 表的在途
+	// 建流数（中-9）：pick 时预留，流进表或建流失败时释放，
+	// 并发 pick 据此分散到不同连接，不再全挤最闲的那条。
+	pendingOpens atomic.Int32
+	// maxAgeFactor 本连接轮换年龄抖动系数（中-10）：建成时取
+	// [0.8,1.2]，实际轮换年龄 = pool maxAge × 系数，整池连接
+	// 不再同一 tick 齐龄。零值（手工构造）按 1.0 处理。
+	maxAgeFactor float64
+	// 写队列（中-13）：writeQ 由 writeQMu 保护；writer goroutine
+	// 单独串行写帧，控制帧优先于排队的 DATA。字段零值可用，
+	// writer 首次写时懒启动（手工构造的连接也能写）。
+	writeQMu     sync.Mutex
+	writeQ       []*writeRequest
+	writeQClosed bool
+	writeNotify  chan struct{} // 有新帧入队（缓冲 1）
+	writeDataSem chan struct{} // 排队 DATA 上限信号量（writeQueueMaxData）
+	writerOnce   sync.Once
+}
+
+// noteInbound 刷新最近入站帧时刻（严-3）。
+func (m *MuxConn) noteInbound() {
+	m.lastInbound.Store(time.Now().UnixNano())
+}
+
+// lastInboundTime 返回最近入站帧时刻（零值回退见字段注释）。
+func (m *MuxConn) lastInboundTime() time.Time {
+	if v := m.lastInbound.Load(); v != 0 {
+		return time.Unix(0, v)
+	}
+	if !m.createdAt.IsZero() {
+		return m.createdAt
+	}
+	return time.Now()
+}
+
+// inboundStale 连接是否已被判定黑洞：距上次入站帧超过
+// muxLivenessTimeout（严-3）。muxLivenessTimeout<=0 时禁用判定。
+func (m *MuxConn) inboundStale(now time.Time) bool {
+	return muxLivenessTimeout > 0 && now.Sub(m.lastInboundTime()) > muxLivenessTimeout
+}
+
+// reservePendingOpen pick 选中本连接时预留一个建流名额（中-9）。
+func (m *MuxConn) reservePendingOpen() {
+	m.pendingOpens.Add(1)
+}
+
+// releasePendingOpen 释放一个建流预留（流已进表或建流失败时）。
+// openStream 未经 pick 直接调用时无预留可放，钳在 0 不变负。
+func (m *MuxConn) releasePendingOpen() {
+	for {
+		n := m.pendingOpens.Load()
+		if n <= 0 {
+			return
+		}
+		if m.pendingOpens.CompareAndSwap(n, n-1) {
+			return
+		}
+	}
+}
+
+// loadCount 本连接当前负载：活动流 + 在途建流预留（pick 选最闲用）。
+func (m *MuxConn) loadCount() int {
+	return m.streamCount() + int(m.pendingOpens.Load())
+}
+
+// effectiveMaxAge 本连接的实际轮换年龄（pool maxAge × 抖动系数，中-10）。
+func (m *MuxConn) effectiveMaxAge(base time.Duration) time.Duration {
+	if base <= 0 || m.maxAgeFactor <= 0 {
+		return base
+	}
+	return time.Duration(float64(base) * m.maxAgeFactor)
+}
+
+// overAge 本连接是否已超过实际轮换年龄（base<=0 表示不轮换）。
+func (m *MuxConn) overAge(base time.Duration, now time.Time) bool {
+	return base > 0 && now.Sub(m.createdAt) >= m.effectiveMaxAge(base)
+}
+
+// newMaxAgeFactor 取一个 [0.8,1.2] 的轮换年龄抖动系数（中-10）。
+func newMaxAgeFactor() float64 {
+	return 0.8 + 0.4*randv2.Float64()
+}
+
+// recoverConn 连接级 panic 兜底（中-22）：readLoop/pingLoop/
+// writerLoop 任一 panic 只关本连接并记日志，不拖死整个进程；
+// 池后台会重建连接。用法：defer m.recoverConn("readLoop")。
+func (m *MuxConn) recoverConn(where string) {
+	if r := recover(); r != nil {
+		log.Printf("mux %s: panic in %s: %v, closing connection", m.serverName, where, r)
+		m.closeAll()
+	}
 }
 
 // dialMuxServer 对指定节点拨通一条复用连接：TLS -> 认证（proto=4）-> 等 READY。
@@ -439,22 +697,185 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 	tc := &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: readyProto}
 	mc := &MuxConn{
 		tc: tc, proto: readyProto, serverName: srv.Name, streams: make(map[uint32]*Stream),
-		done: make(chan struct{}), createdAt: time.Now(),
+		done: make(chan struct{}), createdAt: time.Now(), maxAgeFactor: newMaxAgeFactor(),
+		readDone: make(chan struct{}), pingDone: make(chan struct{}),
 	}
+	mc.noteInbound() // READY 刚收到，入站存活计时从建成起算
+	mc.ensureWriter()
 	go mc.readLoop()
 	go mc.pingLoop()
 	return mc, readyProto, nil
 }
 
-// writeFrame 加密打包一帧并写给隧道（加写锁，防多 goroutine 交错）。
+// writeRequest 写队列里的一帧（中-13）：fr 已加密打包，done 在
+// writer 写完（或连接关闭清队）后收到结果，缓冲 1 不阻塞 writer。
+type writeRequest struct {
+	fr       []byte
+	typ      byte
+	streamID uint32
+	done     chan error
+}
+
+// isControlFrame 控制帧（OPEN/CLOSE/RESET/PING）优先于排队的 DATA
+// 写出（中-13）：批量 DATA 不再把 Close/保活堵满 muxWriteTimeout。
+func isControlFrame(typ byte) bool {
+	return typ != FrameData
+}
+
+// ensureWriter 懒启动 writer goroutine 并初始化写队列通道。
+func (m *MuxConn) ensureWriter() {
+	m.writerOnce.Do(func() {
+		m.writeQMu.Lock()
+		m.writeNotify = make(chan struct{}, 1)
+		m.writeDataSem = make(chan struct{}, writeQueueMaxData)
+		m.writeQMu.Unlock()
+		go m.writerLoop()
+	})
+}
+
+// writerLoop 单 goroutine 串行写帧（中-13）：帧原子性由单写者
+// 保证（不再需要 writeMu）；每轮从队列挑下一帧——控制帧优先，
+// 但不得越过同流更早排队的 DATA（DATA→CLOSE/RESET 顺序不破），
+// DATA 之间、控制帧之间保持 FIFO。
+// 残余队头阻塞：一帧正在写时（对端不读）仍要等它写完或
+// muxWriteTimeout 到期，控制帧只能跳过排队帧、不能抢占在写帧；
+// 写超时即 closeAll，队列里其余帧全部以 ErrClosedPipe 唤醒。
+func (m *MuxConn) writerLoop() {
+	var cur *writeRequest
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("mux %s: panic in writerLoop: %v, closing connection", m.serverName, r)
+			if cur != nil {
+				select {
+				case cur.done <- io.ErrClosedPipe:
+				default:
+				}
+			}
+			m.closeAll()
+		}
+	}()
+	for {
+		req := m.popWriteRequest()
+		if req == nil {
+			return // 连接已关闭且队列已清
+		}
+		cur = req
+		err := m.writeRawFrame(req.fr)
+		if err != nil && isWriteTimeout(err) {
+			log.Printf("mux: write timeout to server %s, marking conn dead", m.serverName)
+			m.closeAll()
+		}
+		req.done <- err
+		cur = nil
+	}
+}
+
+// isWriteTimeout 写错误是否为写时限到期（M-4）。
+func isWriteTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
+// writeRawFrame 把一帧已打包的字节写给隧道（仅 writerLoop 调用）。
+// M-4：每次写设 muxWriteTimeout 写时限。
+func (m *MuxConn) writeRawFrame(fr []byte) error {
+	_ = m.tc.conn.SetWriteDeadline(time.Now().Add(muxWriteTimeout))
+	_, err := WriteAll(m.tc.conn, fr)
+	_ = m.tc.conn.SetWriteDeadline(time.Time{})
+	return err
+}
+
+// popWriteRequest 从写队列取下一帧；队列空则等入队通知或连接关闭。
+// 返回 nil 表示连接已关闭、writer 应退出。
+func (m *MuxConn) popWriteRequest() *writeRequest {
+	for {
+		m.writeQMu.Lock()
+		if len(m.writeQ) > 0 {
+			idx := pickWriteIndex(m.writeQ)
+			req := m.writeQ[idx]
+			m.writeQ = append(m.writeQ[:idx], m.writeQ[idx+1:]...)
+			m.writeQMu.Unlock()
+			return req
+		}
+		if m.writeQClosed || m.dead.Load() {
+			m.writeQMu.Unlock()
+			return nil
+		}
+		notify := m.writeNotify
+		m.writeQMu.Unlock()
+		select {
+		case <-notify:
+		case <-m.done:
+		}
+	}
+}
+
+// pickWriteIndex 挑下一帧的下标（中-13）：第一个不被同流更早
+// DATA 挡住的控制帧优先；没有可优先的控制帧则取队首（FIFO）。
+func pickWriteIndex(q []*writeRequest) int {
+	for i, req := range q {
+		if !isControlFrame(req.typ) {
+			continue
+		}
+		blocked := false
+		for _, earlier := range q[:i] {
+			if earlier.typ == FrameData && earlier.streamID == req.streamID {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			return i
+		}
+	}
+	return 0
+}
+
+// drainWriteQueue 连接关闭时清队：排队帧全部以 ErrClosedPipe 唤醒
+// 等待的写者，后续入队直接失败。closeAll 调用，幂等。
+func (m *MuxConn) drainWriteQueue() {
+	m.writeQMu.Lock()
+	queued := m.writeQ
+	m.writeQ = nil
+	m.writeQClosed = true
+	m.writeQMu.Unlock()
+	for _, req := range queued {
+		select {
+		case req.done <- io.ErrClosedPipe:
+		default:
+		}
+	}
+}
+
+// removeWriteRequest 把一帧从队列摘掉（写者 deadline 到期放弃时）；
+// 已被 writer 取走（正在写）则返回 false，该帧仍会写出。
+func (m *MuxConn) removeWriteRequest(req *writeRequest) bool {
+	m.writeQMu.Lock()
+	defer m.writeQMu.Unlock()
+	for i, q := range m.writeQ {
+		if q == req {
+			m.writeQ = append(m.writeQ[:i], m.writeQ[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// writeFrame 加密打包一帧并写给隧道（经写队列串行写出）。
 func (m *MuxConn) writeFrame(typ byte, streamID uint32, body []byte) error {
 	return m.writeFrameDeadline(typ, streamID, body, time.Time{})
 }
 
 // writeFrameDeadline 同 writeFrame，但带流的 deadline（M-20）：
-// 发之前与拿到 writeMu 之后各检查一次，超时则 fail 本流（由调用方执行），
-// 不再只依赖底层连接 deadline。
-// M-4：每次写都设 30 秒写时限，超时则标记连接死亡（closeAll，池后台重建）。
+// 入队前与等待写完时都受 deadline 约束，超时返回
+// errStreamDeadline（由调用方 fail 本流）；帧若已被 writer 取走
+// 正在写，仍会写完（不半途截断帧），调用方先行返回。
+// 中-13：同步等待自己的帧写完，背压语义与旧 writeMu 版一致；
+// 区别是控制帧可越过排队的 DATA，Close 不再被批量数据堵住。
+// DATA 排队数以 writeQueueMaxData 为界，控制帧不受此限。
 func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, deadline time.Time) error {
 	if m.dead.Load() {
 		return io.ErrClosedPipe
@@ -476,28 +897,53 @@ func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, dea
 	if err != nil {
 		return err
 	}
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	if m.dead.Load() {
+	m.ensureWriter()
+	if !isControlFrame(typ) {
+		// DATA 排队上限：满则等空位（受 deadline/连接关闭约束）。
+		var deadlineC <-chan time.Time
+		if !deadline.IsZero() {
+			t := time.NewTimer(time.Until(deadline))
+			defer t.Stop()
+			deadlineC = t.C
+		}
+		select {
+		case m.writeDataSem <- struct{}{}:
+			defer func() { <-m.writeDataSem }()
+		case <-deadlineC:
+			return errStreamDeadline
+		case <-m.done:
+			return io.ErrClosedPipe
+		}
+	}
+	req := &writeRequest{fr: fr, typ: typ, streamID: streamID, done: make(chan error, 1)}
+	m.writeQMu.Lock()
+	if m.writeQClosed || m.dead.Load() {
+		m.writeQMu.Unlock()
 		return io.ErrClosedPipe
 	}
 	if !deadline.IsZero() && time.Now().After(deadline) {
+		m.writeQMu.Unlock()
 		return errStreamDeadline
 	}
-	_ = m.tc.conn.SetWriteDeadline(time.Now().Add(muxWriteTimeout))
-	_, werr := WriteAll(m.tc.conn, fr)
-	_ = m.tc.conn.SetWriteDeadline(time.Time{})
-	if werr != nil {
-		if errors.Is(werr, os.ErrDeadlineExceeded) {
-			log.Printf("mux: write timeout to server %s, marking conn dead", m.serverName)
-			m.closeAll()
-		} else if ne, ok := werr.(net.Error); ok && ne.Timeout() {
-			log.Printf("mux: write timeout to server %s, marking conn dead", m.serverName)
-			m.closeAll()
-		}
-		return werr
+	m.writeQ = append(m.writeQ, req)
+	notify := m.writeNotify
+	m.writeQMu.Unlock()
+	select {
+	case notify <- struct{}{}:
+	default:
 	}
-	return nil
+	if deadline.IsZero() {
+		return <-req.done
+	}
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case err := <-req.done:
+		return err
+	case <-t.C:
+		m.removeWriteRequest(req)
+		return errStreamDeadline
+	}
 }
 
 // 回落原因（日志 reason= 字段，固定取值供排查/检索）：
@@ -573,7 +1019,15 @@ func dialTunnelFallback(cfg *Config, host string, port int, deadline time.Time, 
 // maxConsecutiveBadFrames 才断连接，好帧把计数清零。长度非法/IO 错误
 // 时帧边界已丢，仍直接断连接。
 // proto 4 时读 v4 复用帧（流头在密文外做 AAD），proto 3 时读 v3 帧。
+// 严-3：每帧读设 muxLivenessTimeout 读时限——入站黑洞（NAT 静默
+// 丢弃）时读不再无限阻塞，到期断连接；正常连接靠 PONG/DATA
+// 持续刷新。每收到一帧好帧刷新 lastInbound（pingLoop/pick 判活）。
+// 中-22：panic 只关本连接，不拖死进程。
 func (m *MuxConn) readLoop() {
+	if m.readDone != nil {
+		defer close(m.readDone)
+	}
+	defer m.recoverConn("readLoop")
 	defer m.closeAll()
 	// badFrame 处理：帧损坏只丢弃该帧，连续坏帧超限才断连接；
 	// 日志格式与服务端一致，每分钟最多一条（首条必记，用户可见）。
@@ -592,6 +1046,9 @@ func (m *MuxConn) readLoop() {
 		return true // 只丢弃该帧，继续读
 	}
 	for {
+		if muxLivenessTimeout > 0 {
+			_ = m.tc.conn.SetReadDeadline(time.Now().Add(muxLivenessTimeout))
+		}
 		var typ byte
 		var id uint32
 		var body []byte
@@ -620,9 +1077,13 @@ func (m *MuxConn) readLoop() {
 			if errors.Is(err, errFrameCorrupt) && badFrame(err) {
 				continue
 			}
-			return // 隧道断了、帧边界已丢或坏帧超限：关闭全部流
+			if isWriteTimeout(err) { // 读时限到期同为 net timeout
+				log.Printf("mux %s: no inbound frame for %v, closing blackholed connection", m.serverName, muxLivenessTimeout)
+			}
+			return // 隧道断了、帧边界已丢、坏帧超限或入站黑洞：关闭全部流
 		}
 		badFrames = 0
+		m.noteInbound()
 		switch typ {
 		case FrameData:
 			m.mu.Lock()
@@ -634,6 +1095,7 @@ func (m *MuxConn) readLoop() {
 			// M-29：recv 投递加超时——某条存活慢流的 recv 一满，readLoop
 			// 不能无限堵住（否则整条池连接上所有流都被头堵）；超时后
 			// fail 本流并发 RESET，让其他流继续走。
+			s.touchActivity() // 严-3：下行数据算流活动
 			select {
 			case s.recv <- body:
 			case <-s.done:
@@ -652,11 +1114,13 @@ func (m *MuxConn) readLoop() {
 				}
 			}
 		case FrameReset:
+			// 严-1：按帧体原因字节分类（无帧体=目标连不上，兼容
+			// 旧服务端）；建流期 openStream 据此决定重试/快速失败。
 			m.mu.Lock()
 			s, ok := m.streams[id]
 			m.mu.Unlock()
 			if ok && s != nil {
-				s.fail(ErrTargetConnectFailed)
+				s.fail(resetError(body))
 				m.removeStream(id)
 			}
 		case FrameClose:
@@ -664,11 +1128,11 @@ func (m *MuxConn) readLoop() {
 			s, ok := m.streams[id]
 			m.mu.Unlock()
 			if ok && s != nil {
-				s.fail(nil)
+				s.failClean() // 中-4：Read 先排空尾部 DATA 再 EOF
 				m.removeStream(id)
 			}
 		case FramePong:
-			// 保活回复，无事可做
+			// 保活回复：lastInbound 已在上面刷新（严-3 判活依据）
 		case FramePing:
 			// 服务端不应发 PING，忽略
 		default:
@@ -683,9 +1147,23 @@ func (m *MuxConn) readLoop() {
 	}
 }
 
+// resetError 把 RESET 帧体原因字节映射为建流错误（严-1）：
+// busy 可换连接重试，protocol/未知原因快速失败，目标连不上
+// （含旧服务端无帧体）与旧行为一致。
+func resetError(body []byte) error {
+	switch ParseResetReason(body) {
+	case ResetReasonBusy:
+		return errOpenBusy
+	case ResetReasonTargetFailed:
+		return ErrTargetConnectFailed
+	default: // ResetReasonProtocolError 及未知原因
+		return errOpenProtocol
+	}
+}
+
 // failStream 因本端原因中止一条流（M-29 慢读超时）：fail 它、从表里删除，
-// 再发 RESET 告诉对端（发 RESET 不阻塞 readLoop，writeMu 可能正被
-// 慢写占住，M-4 的写时限会兜底）。
+// 再发 RESET 告诉对端（异步发，不阻塞 readLoop；RESET 是控制帧，
+// 写队列优先通道会让它越过排队的 DATA）。
 func (m *MuxConn) failStream(id uint32) {
 	m.mu.Lock()
 	s, ok := m.streams[id]
@@ -698,8 +1176,16 @@ func (m *MuxConn) failStream(id uint32) {
 	go func() { _ = m.writeFrame(FrameReset, id, nil) }()
 }
 
-// pingLoop 每 60 秒发一个 PING（流 ID 0，不对应任何流），保活并刷新服务端空闲计时。
+// pingLoop 每 pingInterval 发一个 PING（流 ID 0，不对应任何流），
+// 保活并刷新服务端空闲计时。严-3：发 PING 前先验入站存活——距
+// 上次入站帧（含 PONG）超过 muxLivenessTimeout（2.5 个周期）
+// 判定连接已被 NAT 黑洞，主动关连接让池重建，不再只看写错误
+// （黑洞时写进内核缓冲照样“成功”）。中-22：panic 只关本连接。
 func (m *MuxConn) pingLoop() {
+	if m.pingDone != nil {
+		defer close(m.pingDone)
+	}
+	defer m.recoverConn("pingLoop")
 	t := time.NewTicker(pingInterval)
 	defer t.Stop()
 	for {
@@ -707,7 +1193,13 @@ func (m *MuxConn) pingLoop() {
 		case <-m.done:
 			return
 		case <-t.C:
+			if m.inboundStale(time.Now()) {
+				log.Printf("mux %s: no inbound frame (incl. PONG) for %v, closing blackholed connection", m.serverName, time.Since(m.lastInboundTime()).Round(time.Second))
+				m.closeAll()
+				return
+			}
 			if err := m.writeFrame(FramePing, 0, nil); err != nil {
+				m.closeAll()
 				return
 			}
 		}
@@ -736,9 +1228,14 @@ func (m *MuxConn) isDead() bool { return m.dead.Load() }
 func (m *MuxConn) closeAll() {
 	m.once.Do(func() {
 		m.dead.Store(true)
-		close(m.done)
-		_ = m.tc.Close()
+		if m.done != nil {
+			close(m.done)
+		}
+		if m.tc != nil && m.tc.conn != nil {
+			_ = m.tc.Close()
+		}
 	})
+	m.drainWriteQueue() // 中-13：排队帧全部唤醒，不让写者等满写时限
 	m.mu.Lock()
 	streams := m.streams
 	m.streams = make(map[uint32]*Stream)
@@ -757,11 +1254,15 @@ func (m *MuxConn) Close() error {
 }
 
 // openStream 开一条流：分配流 ID、发 OPEN、等 OPEN-ACK 或 RESET。
-// 总时限 openTimeout（15 秒）不变，但单个尝试等 ACK 超过
-// openAckRetryTimeout（首试 2 秒，之后逐次翻倍）仍无 ACK 时，换新
-// 流 ID 重发 OPEN——OPEN 或 OPEN-ACK 帧可能被坏帧降级丢弃，干等满
-// 15 秒再失败不如早重试。尝试次数上限 openMaxAttempts，最后一次
-// 尝试用完总时限的剩余时间（慢目标的单次拨号窗口不被切碎）。
+// 总时限 openTimeout（30 秒，与服务端目标拨号时限对齐，严-2）；
+// 首个尝试占 openAckRetryTimeout（20 秒）大头窗口，超时未收到
+// ACK（OPEN 或 ACK 帧可能被坏帧降级丢弃）才换新流 ID 重发 OPEN，
+// 后续尝试用完剩余总时限——拨号 9-30 秒的慢目标不再被切碎的
+// 小窗口反复重置。尝试次数上限 openMaxAttempts。
+// RESET 按原因分类返回（严-1）：errOpenBusy / errOpenProtocol /
+// ErrTargetConnectFailed；等 ACK 总超时返回 errOpenTimeout。
+// 中-9：本函数消费 pick 预留的 pendingOpens 名额——流进表时
+// 释放（此后 streamCount 计入），建流提前失败时由 defer 释放。
 // 重试安全：openStream 返回前调用方还没写过任何 DATA，OPEN 只携带
 // 目标地址，重发不会造成数据重复；旧流先从表里删除（迟到的旧
 // ACK/DATA 按未知流丢弃），再发 RESET 让服务端关掉旧流可能已拨通
@@ -769,6 +1270,20 @@ func (m *MuxConn) Close() error {
 // M-7：OPEN-ACK 等得久（目标拨号慢）时记一条含目标与耗时的日志——
 // 流槽位在等待期间一直被占用，慢目标占位要有可见性。
 func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
+	return m.openStreamDeadline(host, port, time.Time{})
+}
+
+// openStreamDeadline 同 openStream，但另受调用方总时限约束
+// （DialStream 的 dialStreamTotalTimeout，严-1/严-2）：实际
+// 截止取 openTimeout 与调用方时限的较早者，busy 重试与慢目标
+// 等待都不越过总预算。deadline 零值表示只用 openTimeout。
+func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) (*Stream, error) {
+	reservationHeld := true
+	defer func() {
+		if reservationHeld {
+			m.releasePendingOpen()
+		}
+	}()
 	if m.dead.Load() {
 		return nil, io.ErrClosedPipe
 	}
@@ -777,13 +1292,15 @@ func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 		return nil, err
 	}
 	openStart := time.Now()
-	deadline := openStart.Add(openTimeout)
+	if d := openStart.Add(openTimeout); deadline.IsZero() || d.Before(deadline) {
+		deadline = d
+	}
 	wait := openAckRetryTimeout
 	for attempt := 1; ; attempt++ {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			log.Printf("mux: open stream to %s:%d timed out after %v (slow target holding a stream slot)", host, port, openTimeout)
-			return nil, errors.New("mux: open stream timeout")
+			log.Printf("mux: open stream to %s:%d timed out after %v (slow target holding a stream slot)", host, port, time.Since(openStart).Round(time.Millisecond))
+			return nil, errOpenTimeout
 		}
 		m.mu.Lock()
 		if len(m.streams) >= MaxStreamsPerConn {
@@ -800,6 +1317,13 @@ func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 		}
 		m.streams[id] = s
 		m.mu.Unlock()
+		s.touchActivity()
+		if reservationHeld {
+			// 流已进表、streamCount 开始计入，释放 pick 预留（中-9），
+			// 避免同一在途建流被双重计数。
+			reservationHeld = false
+			m.releasePendingOpen()
+		}
 
 		if err := m.writeFrame(FrameOpen, id, openBody); err != nil {
 			m.removeStream(id)
@@ -827,13 +1351,13 @@ func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 			// 先删表再 RESET：迟到的旧 ACK/DATA 从此按未知流丢弃，
 			// 服务端收到 RESET 后关掉旧流的目标连接（还在拨号的
 			// 占位流同样被清掉，拨号 goroutine 随后自弃目标）。
-			// RESET 异步发，不让写锁/慢写拖住重试（M-4 写时限兜底）。
+			// RESET 异步发，不让慢写拖住重试（控制帧优先通道兜底）。
 			m.removeStream(id)
 			s.fail(errors.New("mux: open stream attempt timed out"))
 			go func() { _ = m.writeFrame(FrameReset, id, nil) }()
 			if attempt >= openMaxAttempts || time.Until(deadline) <= 0 {
-				log.Printf("mux: open stream to %s:%d timed out after %v (slow target holding a stream slot)", host, port, openTimeout)
-				return nil, errors.New("mux: open stream timeout")
+				log.Printf("mux: open stream to %s:%d timed out after %v (slow target holding a stream slot)", host, port, time.Since(openStart).Round(time.Millisecond))
+				return nil, errOpenTimeout
 			}
 			log.Printf("mux: open stream to %s:%d no OPEN-ACK within %v, retrying with new stream id (attempt %d/%d, server %s)", host, port, attemptWait.Round(time.Millisecond), attempt+1, openMaxAttempts, m.serverName)
 			wait *= 2
@@ -879,12 +1403,14 @@ type Pool struct {
 	lastWait       time.Time // 最近一次新流等过空位的时间
 	idleTicks      int       // 连续空闲的自适应 tick 数
 	tickCount      int       // refill 轮数（自适应每 2 轮跑一次，即 10 秒）
-	// v4.10 严格复用：池扩容拨号单飞（由 growMu 保护），突发不再各自现拨
-	// TLS 连接。growing 为 true 表示已有 goroutine 正在拨号扩容，
-	// growDone 在该次拨号完成时关闭，等它的调用方重拾 pick()。
-	growMu   sync.Mutex
-	growing  bool
-	growDone chan struct{}
+	// v4.10 严格复用：池扩容拨号限并发（由 growMu 保护），突发不再
+	// 各自现拨 TLS 连接。中-10：同时在途上限 poolGrowMaxConcurrency
+	// （refill 补多条时有限并行）；growing 表示有扩容在途，
+	// growDone 在任一扩容完成时关闭并重建，唤醒等待者重拾 pick()。
+	growMu       sync.Mutex
+	growing      bool
+	growInFlight int
+	growDone     chan struct{}
 	// closedCh：Pool.Close() 时关闭（M-12，v4.11），唤醒正在等 growDone
 	// 的 growOne 调用方与 DialStream 循环；在途 DialStream 不再对着
 	// 已关闭的池紧循环（C-1）。
@@ -1016,7 +1542,15 @@ func (p *Pool) refillLoop() {
 		case <-p.stop:
 			return
 		case <-t.C:
-			p.refill()
+			func() {
+				// 中-22：单轮 refill panic 只记日志，循环继续。
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("pool: panic in refill: %v", r)
+					}
+				}()
+				p.refill()
+			}()
 		}
 	}
 }
@@ -1039,12 +1573,18 @@ func (p *Pool) refill() {
 	}
 	now := time.Now()
 	var healthy, draining []*MuxConn
+	rotated := 0 // 中-10：每轮最多轮换 1 条，整池不再同 tick 齐退
 	for _, mc := range p.conns {
 		if mc == nil || mc.isDead() {
 			continue
 		}
-		if p.maxAge > 0 && mc.drainingAt.IsZero() && now.Sub(mc.createdAt) >= p.maxAge {
+		// 中-10：实际轮换年龄带每连接 ±20% 抖动（maxAgeFactor），
+		// 且每轮最多标记 1 条 draining；其余超龄连接本轮仍留在
+		// healthy 计数里（pick 照样跳过它们），下一轮再轮换，
+		// 替代连接照常按可用数补齐（见下方 need 计算）。
+		if mc.drainingAt.IsZero() && rotated < 1 && mc.overAge(p.maxAge, now) {
 			mc.drainingAt = now
+			rotated++
 			log.Printf("pool: rotating conn age=%ds streams=%d", int(now.Sub(mc.createdAt).Seconds()), mc.streamCount())
 		}
 		if !mc.drainingAt.IsZero() {
@@ -1103,7 +1643,15 @@ func (p *Pool) refill() {
 			p.size = newSize
 		}
 	}
-	need := p.size - len(healthy)
+	// need 按可用连接数算（未超龄、入站未黑洞）：超龄未轮换的与
+	// 黑洞连接 pick 选不中，替代连接要先补上，不等它们退役。
+	usableHealthy := 0
+	for _, mc := range healthy {
+		if !mc.overAge(p.maxAge, now) && !mc.inboundStale(now) {
+			usableHealthy++
+		}
+	}
+	need := p.size - usableHealthy
 	// 修正：总连接数（新鲜 + 排水）松上限为 maxSize + size，防止排水连接
 	// 长时间有流时越攒越多。到上限这轮少补或不补，只记日志。
 	if capLeft := p.maxSize + p.size - (len(healthy) + len(draining)); capLeft < need {
@@ -1116,26 +1664,60 @@ func (p *Pool) refill() {
 	}
 	p.conns = append(healthy, draining...)
 	p.mu.Unlock()
-	// H-1（v4.11）：补连接也走单飞 growOne，不再直接调 dialOne()——
+	// H-1（v4.11）：补连接也走 growOne，不再直接调 dialOne()——
 	// 旧 refill 每 5 秒自行拨号，与 DialStream 的 growOne 并发、口径还
 	// 不一致（健康数 vs 可用数），可同时建好两条连接都入池。
-	// growOne 失败（拨不通/v2）即等下一轮；返回 (false, nil) 表示已有
-	// 扩容在途、池已满或已关闭，本轮不再补。
-	for i := 0; i < need; i++ {
-		grew, err := p.growOneWait(false)
-		if err != nil {
-			if errors.Is(err, ErrMuxNotSupported) {
+	// 中-10：补多条时有限并行（每批至多 poolGrowMaxConcurrency
+	// 条同时拨），不再串行逐条等握手；任一批拨号失败即停本轮
+	// （退避已记），ErrMuxNotSupported 只门控判定一次、不因并行
+	// 失败把连续失败计数一轮打满。返回 (false, nil) 表示扩容
+	// 已达并发上限、池已满或已关闭，本轮不再补。
+	for need > 0 {
+		batch := poolGrowMaxConcurrency
+		if batch < 1 {
+			batch = 1
+		}
+		if batch > need {
+			batch = need
+		}
+		var wg sync.WaitGroup
+		var batchMu sync.Mutex
+		grew := 0
+		var batchErr error
+		for i := 0; i < batch; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					if r := recover(); r != nil { // 中-22
+						log.Printf("pool: panic in refill dial: %v", r)
+					}
+				}()
+				ok, err := p.growOneWait(false)
+				batchMu.Lock()
+				if ok {
+					grew++
+				}
+				if err != nil && batchErr == nil {
+					batchErr = err
+				}
+				batchMu.Unlock()
+			}()
+		}
+		wg.Wait()
+		if batchErr != nil {
+			if errors.Is(batchErr, ErrMuxNotSupported) {
 				// 与 DialStream 同门控：池里还有健康连接时单次瞬时
 				// 失败不置 v2only，否则 refill 会在后台把健康池子
 				// 误杀、全部流绕开复用回落（见 noteMuxNotSupported）。
-				p.noteMuxNotSupported(err)
+				p.noteMuxNotSupported(batchErr)
 			}
-			// 拨不通：等下一轮再试，不阻塞调用方
+			return // 拨不通：等下一轮再试，不阻塞调用方
+		}
+		if grew == 0 {
 			return
 		}
-		if !grew {
-			return
-		}
+		need -= grew
 	}
 }
 
@@ -1283,7 +1865,8 @@ func (p *Pool) healthyCountLocked() int {
 	return n
 }
 
-// usableCountLocked 返回池里 pick() 能选中的连接数（未断、未排水、未超龄），
+// usableCountLocked 返回池里 pick() 能选中的连接数（未断、未排水、
+// 未超实际轮换年龄、入站未黑洞），
 // 调用方须持 p.mu。
 // healthyCountLocked 把“超龄但还没被轮换标成 draining”的连接也算健康，
 // 但 pick() 会跳过它们——用健康数判断“池满还是缺连接”会在超龄池上
@@ -1295,7 +1878,7 @@ func (p *Pool) usableCountLocked() int {
 		if mc == nil || mc.isDead() || !mc.drainingAt.IsZero() {
 			continue
 		}
-		if p.maxAge > 0 && now.Sub(mc.createdAt) >= p.maxAge {
+		if mc.overAge(p.maxAge, now) || mc.inboundStale(now) {
 			continue
 		}
 		n++
@@ -1312,31 +1895,52 @@ func (p *Pool) poolState() (usable, size int) {
 	return p.usableCountLocked(), p.size
 }
 
-// growOne 池扩容拨号（单飞）：只在池子低于目标大小时拨一条新连接。
+// growOne 池扩容拨号（限并发）：只在池子低于目标大小时拨一条新连接。
 // 返回 (true, nil) 表示本次调用把一条新连接放进了池；
-// 返回 (false, nil) 表示已有其他 goroutine 在扩容、或池子已被填满，
+// 返回 (false, nil) 表示扩容已达并发上限、或池子已被填满，
 // 调用方应重拾 pick() 而不是自己再拨一条；
 // 返回 (false, err) 表示拨号失败（调用方回落 v2）。
 // 服务端是 v2（proto 不是 3/4）或读 READY 失败时返回
 // ErrMuxNotSupported，调用方回落 v2，并经 noteMuxNotSupported
 // 门控判定是否标记 v2only。
 // v4.10：修复突发超开——旧 DialStream 里每个并发调用在池为空时各自调
-// dialOne()，30 条并发流就开 30 条 TLS 连接；现在同一时刻最多一个
-// 扩容拨号在途，其余调用方等它完成、复用新连接。
+// dialOne()，30 条并发流就开 30 条 TLS 连接。中-10：同时在途上限
+// poolGrowMaxConcurrency（3），且在途数计入 need 判断、总连接
+// 不超池大小；其余调用方等任一扩容完成、复用新连接。
 // v4.11：refill 也走本函数（H-1），见 growOneWait。
 func (p *Pool) growOne() (bool, error) {
 	return p.growOneWait(true)
 }
 
-// growOneWait 同 growOne，但 wait=false 时已有扩容在途即立即返回
-// (false, nil)，不等它完成——供后台 refill 用：refill 不应被一次
-// 漫长的扩容拨号（最长约 40 秒）拖住整轮，也不必等，下一轮再看。
+// growOneWait 同 growOne，但 wait=false 时扩容已达并发上限即立即
+// 返回 (false, nil)，不等它完成——供后台 refill 用：refill 不应被
+// 一次漫长的扩容拨号（最长约 40 秒）拖住整轮，也不必等。
 func (p *Pool) growOneWait(wait bool) (bool, error) {
+	return p.growOneWaitDeadline(wait, time.Time{})
+}
+
+// growOneWaitDeadline 同 growOneWait，但等待扩容完成另受调用方
+// 总时限约束（DialStream，严-2）：等待取 poolGrowWaitTimeout 与
+// 距 deadline 的较短者。deadline 零值表示只用 poolGrowWaitTimeout。
+func (p *Pool) growOneWaitDeadline(wait bool, deadline time.Time) (bool, error) {
+	maxConc := poolGrowMaxConcurrency
+	if maxConc < 1 {
+		maxConc = 1
+	}
 	p.growMu.Lock()
-	if p.growing {
+	if p.growInFlight >= maxConc {
 		done := p.growDone
 		p.growMu.Unlock()
 		if !wait {
+			return false, nil
+		}
+		waitFor := poolGrowWaitTimeout
+		if !deadline.IsZero() {
+			if d := time.Until(deadline); d < waitFor {
+				waitFor = d
+			}
+		}
+		if waitFor <= 0 {
 			return false, nil
 		}
 		select {
@@ -1345,7 +1949,7 @@ func (p *Pool) growOneWait(wait bool) (bool, error) {
 			// M-12（v4.11）：池关闭即唤醒等待者，不再等满
 			// poolGrowWaitTimeout；调用方重拾 pick() 后由 DialStream
 			// 的关闭检查返回错误，不紧循环（C-1）。
-		case <-time.After(poolGrowWaitTimeout):
+		case <-time.After(waitFor):
 		}
 		return false, nil
 	}
@@ -1354,7 +1958,8 @@ func (p *Pool) growOneWait(wait bool) (bool, error) {
 	// 用可用数（不含超龄连接）判断：超龄连接 pick() 选不中，池子
 	// 实际已无可用连接，必须补新连接顶上。
 	p.mu.Lock()
-	needGrow := !p.closed && p.usableCountLocked() < p.size
+	// 在途扩容计入 need：并行拨号总和不超池大小（中-10）。
+	needGrow := !p.closed && p.usableCountLocked()+p.growInFlight < p.size
 	backoff := time.Until(p.refillRetryAt)
 	p.mu.Unlock()
 	if !needGrow {
@@ -1367,15 +1972,20 @@ func (p *Pool) growOneWait(wait bool) (bool, error) {
 		p.growMu.Unlock()
 		return false, errPoolRefillBackoff
 	}
+	p.growInFlight++
 	p.growing = true
-	p.growDone = make(chan struct{})
+	if p.growDone == nil {
+		p.growDone = make(chan struct{})
+	}
 	p.growMu.Unlock()
 
 	mc, proto, err := p.dialOne()
 
 	p.growMu.Lock()
-	p.growing = false
-	close(p.growDone)
+	p.growInFlight--
+	p.growing = p.growInFlight > 0
+	close(p.growDone) // 广播唤醒等待者，随即重建供下一批等待
+	p.growDone = make(chan struct{})
 	p.growMu.Unlock()
 
 	if err != nil {
@@ -1405,26 +2015,46 @@ func (p *Pool) growOneWait(wait bool) (bool, error) {
 	return false, nil
 }
 
-// pick 选活动流最少的那条健康连接，没有则返回 nil。
-// v4.5：排水中的连接和超龄的连接不再接新流。
+// pick 选负载（活动流 + 在途建流预留）最少的那条可用连接，
+// 没有则返回 nil。选中即预留 pendingOpens 名额（中-9）：并发
+// pick 在流进表前就已分散，不再全挤同一条最闲连接把它的
+// MaxStreamsPerConn 槽位打爆。调用方必须随后 openStream
+// （流进表/失败时释放预留）；只探活不建流的调用方须自行
+// releasePendingOpen。
+// 跳过：已断、排水、超实际轮换年龄（中-10 抖动）、入站黑洞
+// （严-3）、负载已达 MaxStreamsPerConn 的连接。
 func (p *Pool) pick() *MuxConn {
+	return p.pickExcluding(nil)
+}
+
+// pickExcluding 同 pick，但跳过 exclude 里的连接（busy 重试换
+// 连接用，严-1）。exclude 为 nil 时等价 pick。
+func (p *Pool) pickExcluding(exclude map[*MuxConn]bool) *MuxConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	now := time.Now()
 	var best *MuxConn
 	bestN := -1
 	for _, mc := range p.conns {
-		if mc == nil || mc.isDead() {
+		if mc == nil || mc.isDead() || exclude[mc] {
 			continue
 		}
 		if !mc.drainingAt.IsZero() {
 			continue
 		}
-		if p.maxAge > 0 && time.Since(mc.createdAt) >= p.maxAge {
+		if mc.overAge(p.maxAge, now) || mc.inboundStale(now) {
 			continue
 		}
-		if n := mc.streamCount(); best == nil || n < bestN {
+		n := mc.loadCount()
+		if n >= MaxStreamsPerConn {
+			continue
+		}
+		if best == nil || n < bestN {
 			best, bestN = mc, n
 		}
+	}
+	if best != nil {
+		best.reservePendingOpen()
 	}
 	return best
 }
@@ -1463,11 +2093,34 @@ func (p *Pool) Close() {
 	}
 }
 
+// busyBackoffDelay 第 failures 次 busy 后的重试退避（严-1）：
+// busyOpenBackoffBase 起指数翻倍、封顶 busyOpenBackoffMax，
+// 叠加 ±20% 抖动（jitter 取 [0,1]）。纯函数，供测试校验。
+func busyBackoffDelay(failures int, jitter float64) time.Duration {
+	if failures <= 0 {
+		return 0
+	}
+	d := busyOpenBackoffBase
+	for i := 1; i < failures && d < busyOpenBackoffMax; i++ {
+		d *= 2
+	}
+	if d > busyOpenBackoffMax {
+		d = busyOpenBackoffMax
+	}
+	if jitter < 0 {
+		jitter = 0
+	}
+	if jitter > 1 {
+		jitter = 1
+	}
+	return time.Duration(float64(d) * (0.8 + 0.4*jitter))
+}
+
 // DialStream 开一条到目标的流（复用模式；服务端不支持 v3 时回落 v2 单连接）。
 // 返回 io.ReadWriteCloser，代理层直接当普通连接用。
 // v4.10 严格复用：流只走池子里的连接。
-//   - 池子低于目标大小时才扩容，且扩容拨号单飞（growOne），突发并发不再
-//     各自现拨 TLS 连接；
+//   - 池子低于目标大小时才扩容，且扩容拨号限并发（growOne），突发并发
+//     不再各自现拨 TLS 连接；
 //   - 池子已满员时等流位释放（短间隔重拾 pick），不再现拨超出池子上限的
 //     连接；等满 poolDialWaitTimeout 仍无空位才回落 v2（兜底）。
 //
@@ -1476,6 +2129,11 @@ func (p *Pool) Close() {
 // 连接时睡一小会再重拾——池关闭后 pick() 恒为 nil、growOne 恒返回
 // (false, nil)，旧循环无睡眠无时限地空转、占满一个 CPU 核；
 // 回落 DialTunnel 走 dialTunnelFallback（H-2：并发上限 + 总时限）。
+// 严-1/严-2：OPEN 失败按类处理——目标连不上/协议错误/等 ACK
+// 总超时直接快速失败（不再整轮重开或回落重拨慢目标）；busy
+// 换一条连接退避重试（上限 busyOpenMaxAttempts）；其余连接
+// 故障有限次重试。全部受 dialStreamTotalTimeout 总预算约束，
+// OPEN 与扩容等待都以总时限为界。
 func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
 	pool := cfg.Pool()
 	// MUX-5：已知当前节点不支持 v3 且重试期未到，直接走 v2，
@@ -1486,6 +2144,12 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 		return dialTunnelFallback(cfg, host, port, overallDeadline, fallbackReasonV2Only, nil)
 	}
 	deadline := start.Add(poolDialWaitTimeout)
+	if deadline.After(overallDeadline) {
+		deadline = overallDeadline
+	}
+	busyAttempts := 0
+	triedBusy := make(map[*MuxConn]bool)
+	genericFailures := 0
 	for {
 		// C-1：池已关闭（切节点/断开丢弃旧池）时立即返回，不再紧循环。
 		if pool.isClosed() {
@@ -1495,30 +2159,73 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 		if time.Now().After(overallDeadline) {
 			return nil, errors.New("mux: dial stream timed out")
 		}
-		// 先看池里有没有可用的复用连接
-		if mc := pool.pick(); mc != nil {
-			start := time.Now()
-			if s, err := mc.openStream(host, port); err == nil {
+		// 先看池里有没有可用的复用连接（busy 过的连接本轮跳过，严-1）
+		if mc := pool.pickExcluding(triedBusy); mc != nil {
+			openStart := time.Now()
+			s, err := mc.openStreamDeadline(host, port, overallDeadline)
+			if err == nil {
 				// v4.5：建流延迟进 EMA，超 2 秒不扩池。
-				pool.noteLatency(time.Since(start))
+				pool.noteLatency(time.Since(openStart))
 				return s, nil
-			} else if errors.Is(err, ErrTargetConnectFailed) {
+			}
+			switch {
+			case errors.Is(err, ErrTargetConnectFailed),
+				errors.Is(err, errOpenProtocol),
+				errors.Is(err, errOpenTimeout):
+				// 严-2：慢目标超时/目标失败/协议错误快速失败，
+				// 不再整轮重开（旧行为最坏约 24 次拨号拖满 120 秒），
+				// 也不回落 v2 重拨同一慢目标。
 				return nil, err
-			} else if errors.Is(err, errTooManyStreams) {
+			case errors.Is(err, errOpenBusy):
+				// 严-1：服务端忙，换一条连接退避重试（有界）。
+				busyAttempts++
+				triedBusy[mc] = true
+				if busyAttempts >= busyOpenMaxAttempts {
+					return nil, err
+				}
+				delay := busyBackoffDelay(busyAttempts, randv2.Float64())
+				if d := time.Until(overallDeadline); delay > d {
+					delay = d
+				}
+				log.Printf("mux: open stream to %s:%d busy on server %s, retrying on another connection in %v (attempt %d/%d)",
+					host, port, mc.serverName, delay.Round(time.Millisecond), busyAttempts+1, busyOpenMaxAttempts)
+				if delay > 0 {
+					select {
+					case <-time.After(delay):
+					case <-pool.closedCh:
+						return nil, io.ErrClosedPipe
+					}
+				}
+				continue
+			case errors.Is(err, errTooManyStreams):
 				// v4.5：流已满是需求超过容量的信号，记一次等待。
 				pool.noteWait()
+			default:
+				// 连接刚死等瞬时故障：有限次重试，间隔一小会防紧循环。
+				genericFailures++
+				if genericFailures > 8 {
+					return nil, err
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
-			// 其他错误（连接刚死等）：往下走，看是扩容还是等空位。
+			// 往下走，看是扩容还是等空位。
 		} else {
-			// 池里没有可用连接，但可用连接已满员，说明需求超过容量。
+			// 池里没有可选中连接，但可用连接已满员，说明需求超过容量。
 			if usable, size := pool.poolState(); usable >= size {
 				pool.noteWait()
+				if len(triedBusy) > 0 {
+					// 严-1：可用连接都 busy 过且池已满员（无新连接
+					// 可换）：退避已睡过，清掉排除集在原连接上重试，
+					// 总尝试仍受 busyOpenMaxAttempts 约束。
+					triedBusy = make(map[*MuxConn]bool)
+					continue
+				}
 			}
 		}
-		// 池子低于目标大小：单飞扩容拨号；已有扩容在途或池已被填满时
-		// growOne 返回 (false, nil)，直接重拾 pick()。
+		// 池子低于目标大小：限并发扩容拨号；扩容已达上限或池已被
+		// 填满时 growOne 返回 (false, nil)，直接重拾 pick()。
 		if usable, size := pool.poolState(); usable < size {
-			grew, err := pool.growOne()
+			grew, err := pool.growOneWaitDeadline(true, overallDeadline)
 			if err != nil {
 				if errors.Is(err, ErrMuxNotSupported) {
 					// 门控判定是否置 v2only：池空立即置（真·旧服务端
@@ -1536,9 +2243,10 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 				return dialTunnelFallback(cfg, host, port, overallDeadline, reason, err)
 			}
 			_ = grew // 无论是否由本次调用扩容，都重拾 pick() 再试
-			// C-1：growOne 未扩容且池里仍无可用连接时睡一小会再重拾，
-			// 避免无进展时高频空转。
-			if pool.pick() == nil {
+			// C-1：扩容未果且池里仍无可用连接时睡一小会再重拾，
+			// 避免无进展时高频空转。（不用 pick() 探活：pick 会
+			// 预留 pendingOpens 名额，中-9。）
+			if usable, _ := pool.poolState(); usable == 0 {
 				time.Sleep(poolPickRetryInterval)
 			}
 			continue

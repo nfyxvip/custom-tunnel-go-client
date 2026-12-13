@@ -122,11 +122,14 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
-	// 看门狗：只在要开系统代理时 spawn，放在 Enable() 之前——
-	// 它等的是父进程句柄，Enable() 之后才写状态文件也不影响它；
-	// 父进程被强杀时它按状态文件恢复。启动失败只打警告，
-	// 不影响父进程（看门狗是安全网，不是必需品）。
-	if cfg.SystemProxy && proxy.SystemProxySupported {
+	// 看门狗：无条件 spawn（严-4），放在 Enable() 之前——它等的是
+	// 父进程句柄，Enable() 之后才写状态文件也不影响它；父进程被
+	// 强杀时它按状态文件恢复。以前只在 system_proxy=true 时 spawn，
+	// 但控制台可随时开代理：false 启动 → 控制台开代理 → 被强杀 →
+	// 系统代理指向已死端口且无人恢复。现在只要平台支持就 spawn，
+	// 从未开过代理时它醒来发现无状态文件、直接退出，无副作用。
+	// 启动失败只打警告，不影响父进程（看门狗是安全网，不是必需品）。
+	if proxy.SystemProxySupported {
 		if wpid, err := spawnWatchdog(*cfgPath, statePath); err != nil {
 			log.Printf("warn: start system proxy watchdog: %v", err)
 		} else {
@@ -135,9 +138,12 @@ func main() {
 	}
 
 	// 启动时先恢复上次被强杀留下的系统代理（状态文件残留且 PID 已死），
-	// 再按配置开启。另一实例还活着时只打警告、不动它的代理。
+	// 再按配置开启。恢复也无条件做（严-4）：上次 false 启动、控制台
+	// 开了代理又被强杀，这次 false 启动也必须能把残留代理清掉。
+	// 无残留文件、或另一实例还活着（PID 匹配检查）时是空操作，
+	// 不会动不属于本进程的代理。
+	pm.RecoverStaleState()
 	if cfg.SystemProxy {
-		pm.RecoverStaleState()
 		if err := pm.Enable(); err != nil {
 			log.Fatalf("set system proxy: %v", err)
 		}

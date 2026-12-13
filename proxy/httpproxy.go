@@ -21,24 +21,15 @@ import (
 	"tunnel-client/tunnel"
 )
 
-// ServeHTTPProxy 在 addr 上监听 HTTP 代理。
+// ServeHTTPProxy 在 addr 上监听 HTTP 代理（accept 退避与 handler
+// panic 恢复见 proxy/accept.go，中-22）。
 func ServeHTTPProxy(cfg *tunnel.Config, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	log.Printf("HTTP proxy listening on %s", addr)
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			log.Printf("http accept error: %v", err)
-			continue
-		}
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
-		go handleHTTPProxy(cfg, c)
-	}
+	return serveAcceptLoop(ln, "http", func(c net.Conn) { handleHTTPProxy(cfg, c) })
 }
 
 // HTTP-1：头部读取上限——单行最多 8192 字节、最多 64 个头、
@@ -88,22 +79,39 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 
 	timeout := time.Duration(cfg.DialTimeoutSec) * time.Second
 
+	// 先把请求头读完（到空行）再拨号：CONNECT 的残留头行会漏进隧道
+	// 被目标当成请求正文、响应错位；明文分支也要先读头才能做认证
+	// 校验（中-21），未认证的请求不该先触发上游拨号。
+	// 数量与总大小都设上限（HTTP-1）。
+	var headers []string
+	headerTotal := 0
+	proxyAuth := ""
+	for {
+		if len(headers) >= maxProxyHeaders || headerTotal > maxProxyHeaderTotal {
+			return
+		}
+		l, err := readProxyLine(br)
+		if err != nil {
+			return
+		}
+		if l == "" {
+			break
+		}
+		headerTotal += len(l)
+		headers = append(headers, l)
+		if name, val, ok := strings.Cut(l, ":"); ok && strings.EqualFold(strings.TrimSpace(name), "Proxy-Authorization") {
+			proxyAuth = strings.TrimSpace(val)
+		}
+	}
+	// 中-21：配置 proxy_auth 后 CONNECT 与明文都要求 Basic 凭据。
+	if !checkProxyAuthorization(cfg, proxyAuth) {
+		log.Printf("[http] %s auth rejected from %s", method, c.RemoteAddr()) // M-7：不记完整目标
+		_, _ = fmt.Fprintf(c, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"tunnel\"\r\nContent-Length: 0\r\n\r\n")
+		return
+	}
+
 	// ---- HTTPS：CONNECT host:port ----
 	if strings.EqualFold(method, "CONNECT") {
-		// 必须先把 CONNECT 的请求头读完（到空行），否则残留的头行会漏进隧道，
-		// 被目标当成请求正文，响应就错位了。
-		for count := 0; ; count++ {
-			if count >= maxProxyHeaders {
-				return
-			}
-			l, err := readProxyLine(br)
-			if err != nil {
-				return
-			}
-			if l == "" {
-				break
-			}
-		}
 		host, portStr, err := net.SplitHostPort(target)
 		if err != nil {
 			return
@@ -153,23 +161,6 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	// M-7（v4.12）：日志只记方法与 host:port，不记完整请求目标（含查询串）。
 	log.Printf("[http] %s %s:%d via %s", method, host, port, route)
 
-	// 读完请求头（数量与总大小都设上限，见 HTTP-1）。
-	var headers []string
-	headerTotal := 0
-	for {
-		if len(headers) >= maxProxyHeaders || headerTotal > maxProxyHeaderTotal {
-			return
-		}
-		l, err := readProxyLine(br)
-		if err != nil {
-			return
-		}
-		if l == "" {
-			break
-		}
-		headerTotal += len(l)
-		headers = append(headers, l)
-	}
 	// 改写请求行：绝对 URI -> origin-form（path + query），其余头原样转发。
 	path := u.RequestURI()
 	if path == "" {

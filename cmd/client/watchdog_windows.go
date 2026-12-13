@@ -24,8 +24,9 @@
 //
 // 局限：看门狗自己也能被杀——`taskkill /F /IM tunnel-client.exe`
 // 会按镜像名把父子两个一起杀掉，那时退回“下次启动恢复”
-// （RecoverStaleState）；双实例同时开系统代理仍是未定义行为，
-// 看门狗以 PID 为键，PID 不符时不动文件，只做到不帮倒忙。
+// （RecoverStaleState，现无条件执行）；双实例开系统代理由
+// 状态文件旁的锁文件拦截（见 proxy/manager.go），看门狗以 PID
+// 为键，PID 不符时不动文件，只做到不帮倒忙。
 // 任务管理器里会看到两个 tunnel-client.exe，是正常的，
 // 见 README-Windows.txt。
 package main
@@ -43,7 +44,8 @@ import (
 )
 
 // spawnWatchdog 启动看门狗子进程，返回子进程 PID。
-// 只在 system_proxy=true 时由父进程调用；启动失败只返回错误，
+// 父进程无条件调用（严-4：控制台可随时开代理，看门狗必须先在）；
+// 启动失败只返回错误，
 // 不影响父进程启动（看门狗是安全网，不是必需品）。
 // cfgPath 是父进程实际用的配置文件路径（看门狗模式只用它来
 // 满足 flag 解析，不读配置；状态文件路径单独传，见下）。
@@ -94,9 +96,11 @@ func runWatchdog(parentPID int, statePath string) {
 		log.Printf("watchdog: wait for parent process %d failed: %v", parentPID, err)
 		return
 	}
+	// 中-21：返回值 true 只表示“已处理/无需重试”（含无状态文件、
+	// 从未开过代理），不能据此声称“已恢复”——旧日志是假阳性。
 	if proxy.RecoverStaleStateForPID(statePath, parentPID) {
-		log.Printf("watchdog: system proxy restored for dead parent process (pid %d)", parentPID)
+		log.Printf("watchdog: stale-state recovery check done for dead parent process (pid %d)", parentPID)
 	} else {
-		log.Printf("watchdog: nothing to restore for parent process (pid %d)", parentPID)
+		log.Printf("watchdog: stale state left in place for parent process (pid %d); next startup will retry", parentPID)
 	}
 }

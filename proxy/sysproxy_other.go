@@ -40,7 +40,3 @@ func ClearSystemProxy() error {
 	log.Printf("system proxy is Windows-only; nothing to clear on this OS")
 	return nil
 }
-
-func LocalProxyAddrs(socksListen, httpListen string) (socksAddr, httpAddr string) {
-	return socksListen, httpListen
-}

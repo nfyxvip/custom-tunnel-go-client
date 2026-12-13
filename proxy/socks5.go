@@ -1,5 +1,6 @@
 // 自定义加密隧道 - Go 客户端：SOCKS5 代理
-// 只支持 CONNECT（无认证）。目标可能是域名或 IP；
+// 只支持 CONNECT。认证默认无；配置 proxy_auth 后要求用户名/密码
+// （RFC 1929，见 proxy/auth.go）。目标可能是域名或 IP；
 // 路由按分流规则决定：proxy 走隧道（域名原样发给服务端解析，本地不解析），
 // direct 走本机直连（系统 DNS）。
 package proxy
@@ -15,24 +16,15 @@ import (
 	"tunnel-client/tunnel"
 )
 
-// ServeSOCKS5 在 addr 上监听 SOCKS5。每个连接一个 goroutine。
+// ServeSOCKS5 在 addr 上监听 SOCKS5。每个连接一个 goroutine
+// （accept 退避与 handler panic 恢复见 proxy/accept.go，中-22）。
 func ServeSOCKS5(cfg *tunnel.Config, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	log.Printf("SOCKS5 listening on %s", addr)
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			log.Printf("socks accept error: %v", err)
-			continue
-		}
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
-		go handleSOCKS5(cfg, c)
-	}
+	return serveAcceptLoop(ln, "socks", func(c net.Conn) { handleSOCKS5(cfg, c) })
 }
 
 func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
@@ -52,9 +44,30 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return
 	}
-	// 无需认证
-	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
-		return
+	if proxyAuthRequired(cfg) {
+		// 中-21：配置了 proxy_auth 时只接受用户名/密码方法（0x02）。
+		offered := false
+		for _, m := range methods {
+			if m == 0x02 {
+				offered = true
+				break
+			}
+		}
+		if !offered {
+			_, _ = c.Write([]byte{0x05, 0xFF}) // 无可接受的方法
+			return
+		}
+		if _, err := c.Write([]byte{0x05, 0x02}); err != nil {
+			return
+		}
+		if !socks5Auth(cfg, c, br) {
+			return
+		}
+	} else {
+		// 无需认证（默认，与旧行为一致）
+		if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+			return
+		}
 	}
 	// 请求：VER CMD RSV ATYP 地址 端口
 	var req [4]byte
@@ -128,6 +141,36 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 	// 转发：br 里可能已缓冲了浏览器后续数据，用它做读源
 	_ = c.SetReadDeadline(time.Time{})
 	tunnel.Relay(&bufConn{Conn: c, br: br}, target)
+}
+
+// socks5Auth 做 RFC 1929 用户名/密码子协商：VER(1) ULEN UNAME
+// PLEN PASSWD，回复 VER(1) STATUS（0 成功、1 失败）。
+func socks5Auth(cfg *tunnel.Config, c net.Conn, br *bufio.Reader) bool {
+	var hdr [2]byte // VER, ULEN
+	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != 0x01 {
+		return false
+	}
+	user := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(br, user); err != nil {
+		return false
+	}
+	var plen [1]byte
+	if _, err := io.ReadFull(br, plen[:]); err != nil {
+		return false
+	}
+	pass := make([]byte, int(plen[0]))
+	if _, err := io.ReadFull(br, pass); err != nil {
+		return false
+	}
+	if !checkProxyCreds(cfg, string(user), string(pass)) {
+		log.Printf("[socks] auth failed for user %q from %s", string(user), c.RemoteAddr())
+		_, _ = c.Write([]byte{0x01, 0x01})
+		return false
+	}
+	if _, err := c.Write([]byte{0x01, 0x00}); err != nil {
+		return false
+	}
+	return true
 }
 
 // bufConn 把 net.Conn 和已读入的 bufio.Reader 拼成一个连接，

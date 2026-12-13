@@ -244,8 +244,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-	} else {
-		s.pm.Disable()
+	} else if err := s.pm.Disable(); err != nil {
+		// 中-21：恢复失败如实上报，不回 ok:true 假阳性。
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "proxyEnabled": s.pm.IsEnabled()})
+		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "proxyEnabled": s.pm.IsEnabled()})
 }

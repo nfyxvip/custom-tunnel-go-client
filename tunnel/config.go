@@ -67,8 +67,18 @@ type Config struct {
 
 	SOCKSListen string `yaml:"socks_listen"` // 如 "127.0.0.1:10808"，空表示不启用
 	HTTPListen  string `yaml:"http_listen"`  // 如 "127.0.0.1:10809"，空表示不启用
-	VerifyPeer  bool   `yaml:"verify_peer"`  // 未写默认 true（H-3，v4.11）；false 只用于本地自签测试
-	CAFile      string `yaml:"ca_file"`      // 可选：指定 CA 包（如 cacert.pem）；为空且 verify_peer=true 时用系统根证书
+
+	// ProxyAuth：本地代理认证（中-21，opt-in），格式 "user:pass"。
+	// 为空（默认）= 无认证，与旧行为一致，本机系统代理/浏览器照常直连；
+	// 设置后 SOCKS5 要求用户名/密码认证（RFC 1929），HTTP 代理要求
+	// Proxy-Authorization: Basic。监听局域网地址（0.0.0.0 等）时强烈
+	// 建议设置，否则局域网任何主机都能白用本隧道。注意：开启后系统
+	// 代理指向的浏览器也要填这组凭据（Windows 系统代理本身不带凭据，
+	// 浏览器会弹窗询问）；浏览器内置版的内部代理同样受此约束，
+	// 一般不要在浏览器版配置里设置。
+	ProxyAuth  string `yaml:"proxy_auth"`
+	VerifyPeer bool   `yaml:"verify_peer"` // 未写默认 true（H-3，v4.11）；false 只用于本地自签测试
+	CAFile     string `yaml:"ca_file"`     // 可选：指定 CA 包（如 cacert.pem）；为空且 verify_peer=true 时用系统根证书
 
 	Rules         []Rule `yaml:"rules"`
 	DefaultAction string `yaml:"default_action"` // "proxy" 或 "direct"，默认 proxy
@@ -112,6 +122,10 @@ type Config struct {
 
 	psk   []byte         `yaml:"-"`
 	geoip *geoIPResolver `yaml:"-"`
+
+	// proxyUser/proxyPass：ProxyAuth 解析结果，加载时校验并拆分。
+	proxyUser string `yaml:"-"`
+	proxyPass string `yaml:"-"`
 
 	// 解析后的节点（active 在第一位，其余按配置顺序，供 DialTunnel 故障转移用）。
 	servers  []*Server `yaml:"-"`
@@ -427,17 +441,34 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err
 	}
-	// H-15：监听地址配成 0.0.0.0 时启动打一条醒目警告（保留 LAN 监听功能，
-	// 不硬拦；空 host 如 ":10808" 同样是全网监听，也警告）。
-	warnListenAddr("socks", cfg.SOCKSListen)
-	warnListenAddr("http", cfg.HTTPListen)
-	warnListenAddr("console", cfg.ConsoleListen)
+	// 中-21：proxy_auth 格式校验（"user:pass"，两段都非空）。
+	if cfg.ProxyAuth != "" {
+		user, pass, ok := strings.Cut(cfg.ProxyAuth, ":")
+		if !ok || user == "" || pass == "" || strings.ContainsAny(user, " \t") {
+			return nil, errors.New(`proxy_auth must be "user:pass" with non-empty user and password`)
+		}
+		cfg.proxyUser, cfg.proxyPass = user, pass
+	}
+	// H-15 + 中-21：监听地址非回环时启动打一条醒目警告（保留 LAN
+	// 监听功能，不硬拦）。覆盖 0.0.0.0、[::]、空 host（全网监听）
+	// 与具体局域网/公网 IP、非 localhost 主机名。
+	authNote := ""
+	if cfg.ProxyAuth == "" {
+		authNote = " and the proxy has NO authentication (set proxy_auth to require user:pass)"
+	}
+	warnListenAddr("socks", cfg.SOCKSListen, authNote)
+	warnListenAddr("http", cfg.HTTPListen, authNote)
+	warnListenAddr("console", cfg.ConsoleListen, " (console still requires its token)")
 	cfg.failover = true
 	return &cfg, nil
 }
 
-// warnListenAddr 监听地址是全网监听（0.0.0.0 或空 host）时打醒目警告。
-func warnListenAddr(kind, addr string) {
+// warnListenAddr 监听地址非回环时打醒目警告（H-15，中-21 补全）：
+// 全网监听（空 host、0.0.0.0、[::]）与具体非回环 IP（192.168.x.x 等
+// 局域网地址同样能被同网段主机连上，旧版只警告 0.0.0.0/空 host 是
+// 漏报）、非 localhost 主机名都警告；127.0.0.0/8、::1、localhost 不警告。
+// note 附在警告末尾（如无认证提示）。
+func warnListenAddr(kind, addr, note string) {
 	if addr == "" || addr == "off" {
 		return
 	}
@@ -445,9 +476,33 @@ func warnListenAddr(kind, addr string) {
 	if err != nil {
 		return
 	}
-	if host == "" || host == "0.0.0.0" {
-		log.Printf("WARNING: %s listening on all interfaces (%s): anyone on the LAN can reach it; use 127.0.0.1 unless LAN access is intended", kind, addr)
+	switch {
+	case host == "":
+		log.Printf("WARNING: %s listening on all interfaces (%s): anyone on the LAN can reach it%s; use 127.0.0.1 unless LAN access is intended", kind, addr, note)
+	case strings.EqualFold(host, "localhost"):
+		// 回环，不警告。
+	default:
+		ip := net.ParseIP(host)
+		switch {
+		case ip == nil:
+			log.Printf("WARNING: %s listening on hostname %s (%s): if it resolves beyond loopback, other hosts can reach it%s; use 127.0.0.1 unless LAN access is intended", kind, host, addr, note)
+		case ip.IsLoopback():
+			// 回环，不警告。
+		case ip.IsUnspecified():
+			log.Printf("WARNING: %s listening on all interfaces (%s): anyone on the LAN can reach it%s; use 127.0.0.1 unless LAN access is intended", kind, addr, note)
+		default:
+			log.Printf("WARNING: %s listening on non-loopback address %s: other hosts that can route to it can reach it%s; use 127.0.0.1 unless LAN access is intended", kind, addr, note)
+		}
 	}
+}
+
+// ProxyAuthCreds 返回本地代理认证凭据（中-21）。ok=false 表示未配置
+// 认证（默认），代理不要求凭据，与旧行为一致。
+func (c *Config) ProxyAuthCreds() (user, pass string, ok bool) {
+	if c.proxyUser == "" {
+		return "", "", false
+	}
+	return c.proxyUser, c.proxyPass, true
 }
 
 // resolveServers 把 servers 列表（或旧版单服务器字段）解析成候选节点，

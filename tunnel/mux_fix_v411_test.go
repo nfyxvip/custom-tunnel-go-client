@@ -85,22 +85,23 @@ func TestGrowOneWaiterWokenByPoolClose(t *testing.T) {
 	pool := cfg.Pool()
 	defer pool.Close()
 
-	// 领头扩容：先等它确实进入 growing 状态，再起等待者。
-	growerDone := make(chan error, 1)
-	go func() {
-		_, err := pool.growOne()
-		growerDone <- err
-	}()
+	// 中-10 后扩容限并发（poolGrowMaxConcurrency 条同时拨）：先把
+	// 并发名额占满（都挂在 TLS 握手里），再起等待者，它才进入等待。
+	for i := 0; i < poolGrowMaxConcurrency; i++ {
+		go func() {
+			_, _ = pool.growOne()
+		}()
+	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		pool.growMu.Lock()
-		growing := pool.growing
+		inFlight := pool.growInFlight
 		pool.growMu.Unlock()
-		if growing {
+		if inFlight >= poolGrowMaxConcurrency {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("grower did not start dialing within 2s")
+			t.Fatal("growers did not fill concurrency slots within 2s")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -125,9 +126,9 @@ func TestGrowOneWaiterWokenByPoolClose(t *testing.T) {
 	}
 }
 
-// H-1：并发 refill 必须走单飞 growOne，不得各自直接 dialOne()。
+// H-1：并发 refill 必须走限并发 growOne，不得各自直接 dialOne()。
 // 旧代码：8 路 refill 各拨 4 条，可开 ~32 条 TLS；新代码：池大小 4，
-// 同一时刻最多一个扩容拨号在途，总共只应打开 ≤4 条。
+// 在途扩容计入 need、总共只应打开池大小量级的连接。
 func TestRefillUsesSingleFlight(t *testing.T) {
 	cert := testSelfSignedCert(t)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})

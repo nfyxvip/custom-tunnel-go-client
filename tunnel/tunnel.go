@@ -313,8 +313,16 @@ func DialDirect(host string, port int, timeout time.Duration) (net.Conn, error) 
 func Relay(a, b io.ReadWriteCloser) {
 	done := make(chan struct{}, 2)
 	copyOne := func(dst io.Writer, src io.Reader) {
+		// 中-22：转发 goroutine 的 panic 不能拖死整个进程
+		// （调用方 handler 的 recover 管不到这里）；恢复后照常
+		// 发 done，Relay 关两端收尾。
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("relay copy panic (connection closed, process kept alive): %v", r)
+			}
+			done <- struct{}{}
+		}()
 		_, _ = io.Copy(dst, src)
-		done <- struct{}{}
 	}
 	go copyOne(a, b)
 	go copyOne(b, a)

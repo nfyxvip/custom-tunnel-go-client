@@ -509,11 +509,30 @@ const (
 	FrameOpen    = 0x01 // 新建流，帧体 JSON {"host":"...","port":...}
 	FrameData    = 0x02 // 流数据，帧体为原始字节
 	FrameClose   = 0x03 // 优雅关闭本流，帧体为空
-	FrameReset   = 0x04 // 立即中止本流（目标连不上、协议错误），帧体为空
+	FrameReset   = 0x04 // 立即中止本流，帧体可选 1 字节原因（见 ResetReason*；旧服务端无帧体）
 	FramePing    = 0x05 // 保活，帧体为空
 	FramePong    = 0x06 // 回复 PING，帧体为空
 	FrameOpenAck = 0x07 // OPEN 确认：目标已拨通，帧体为空
 )
+
+// RESET 帧体原因字节（Batch 2 严-1）：新服务端在 RESET 帧体首字节
+// 给出原因，旧服务端发无帧体 RESET，按 ResetReasonTargetFailed 处理。
+// 旧客户端忽略帧体（只看帧类型），新服务端发带原因的 RESET 不会
+// 破坏旧客户端。
+const (
+	ResetReasonTargetFailed  = 0 // 目标连不上（或旧服务端无帧体）：快速失败，不重试
+	ResetReasonBusy          = 1 // 服务端忙（流数/并发上限等）：可换连接退避重试
+	ResetReasonProtocolError = 2 // 协议错误：快速失败，不重试
+)
+
+// ParseResetReason 解析 RESET 帧体原因字节：无帧体（旧服务端）返回
+// ResetReasonTargetFailed，多余字节忽略。
+func ParseResetReason(body []byte) byte {
+	if len(body) == 0 {
+		return ResetReasonTargetFailed
+	}
+	return body[0]
+}
 
 const MaxStreamsPerConn = 64 // 每条隧道连接的流上限（与服务端一致）
 
