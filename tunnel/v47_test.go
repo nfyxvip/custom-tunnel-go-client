@@ -474,7 +474,7 @@ func TestV2FallbackLogs(t *testing.T) {
 	}
 	pool := cfg.Pool()
 	defer pool.Close()
-	pool.markV2Only()
+	pool.markV2Only(nil)
 	if !strings.Contains(buf.String(), "falling back to v2") || !strings.Contains(buf.String(), "node1") {
 		t.Fatalf("markV2Only log = %q, want fallback + node name", buf.String())
 	}

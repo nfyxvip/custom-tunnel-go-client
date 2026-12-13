@@ -26,10 +26,14 @@ type TunnelConn struct {
 	keyMu   sync.RWMutex // 保护 keyC2S/keyS2C：Close 清零时与读写帧并发（M-24）
 	keyC2S  []byte       // 客户端->服务端
 	keyS2C  []byte       // 服务端->客户端
-	proto   int          // 协商出的协议版本：4（v4 AAD 帧）或 0（v2/v3 无 AAD 帧）
+	proto   int          // 帧协议版本：单连接回落恒 0（v2 无 AAD 帧）；复用连接的 tc 记 READY 的 3/4，帧格式以 MuxConn.proto 为准
 	pending []byte       // 上一帧解密后还没读完的载荷
-	Host    string
-	Port    int
+	// 坏帧降级计数（只由 Read 的调用方 goroutine 访问，与 pending 同理）：
+	// 连续坏帧数与上次坏帧日志时刻，好帧清零。
+	badFrames  int
+	lastBadLog time.Time
+	Host       string
+	Port       int
 }
 
 // ErrTargetConnectFailed 服务端回 ERROR：节点通了，但目标连不上。
@@ -97,9 +101,14 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 		_ = conn.Close()
 		return nil, fmt.Errorf("tls handshake: %w", err)
 	}
-	// v4 认证：proto=4（带 host/port 的单连接模式；v4 服务端回 READY proto:4
-	// 即走 AAD 单连接帧，v3/v2 服务端回 proto:3/无 proto 即走无 AAD 的 v2 帧）。
-	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, host, port, 4)
+	// 单连接回落认证：proto=0（纯 v2，带 host/port），不要发 proto=4。
+	// 根因教训：曾假设服务端见到 proto=4+host/port 就走单连接 AAD 模式，
+	// 但未升级的服务端把 proto=4 无条件当复用连接处理——首帧按复用帧
+	// 格式解读、解密必失败（每条连接一个坏帧），等满超时后重试成风暴。
+	// proto=0 是已验证可用的 v2 路径，与新旧服务端都兼容；代价只是回落
+	// 连接没有 AAD（复用主路径仍是 proto=4，不受影响）。服务端单连接
+	// v4 实现落地后如需恢复 AAD，须先确认所有节点都已升级再改这里。
+	packet, authKey, cPriv, salt, err := BuildAuthPacket(srv.psk, srv.KeyID, host, port, 0)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -143,12 +152,17 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 	zeroBytes(shared) // CRY-1：共享秘密已派生进会话密钥，用完即清
 	// 建连完成：清掉时限，进转发阶段
 	_ = conn.SetDeadline(time.Time{})
-	// proto 4 → v4 AAD 单连接帧；其他（3/0）→ 无 AAD 的 v2 帧。
-	proto := 0
+	// 帧格式只跟随本端发出的认证 proto（0），不被 READY 单方面升级：
+	// 我们没发 proto=4，服务端回 READY proto:4 也不走 AAD 单连接帧
+	// （它若真按复用帧/AAD 帧发数据，本端按 v2 帧读会解密失败并走
+	// 坏帧降级——但守约的服务端对 proto=0 认证只会回 v2 帧）。
+	// TunnelConn.proto 恒为 0，Read/Write 恒走无 AAD 的 v2 帧，与上面
+	// 发出的认证保持一致。READY 的 salt/key_id 绑定校验（M-17）仍按
+	// 服务端声称的 proto 从严执行，见 validateReadyBinding 调用处。
 	if readyProto == 4 {
-		proto = 4
+		log.Printf("tunnel: server %s replied READY proto=4 to proto=0 single-conn auth, staying on plain v2 frames", srv.Name)
 	}
-	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: proto, Host: host, Port: port}, nil
+	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: 0, Host: host, Port: port}, nil
 }
 
 // keyC2SCopy/keyS2CCopy 返回会话密钥的一份副本（每帧加密/解密前取一份）：
@@ -171,6 +185,10 @@ func (t *TunnelConn) keyS2CCopy() []byte {
 }
 
 // Read 返回解密后的载荷。上一帧没读完时先返回剩余部分。
+// 坏帧降级（与服务端 H-6 / mux readLoop 同口径）：解密失败的下行帧
+// 已完整消费、边界还在，只丢弃该帧继续读下一帧；连续坏帧超过
+// maxConsecutiveBadFrames 才报错断开，好帧把计数清零。长度非法/IO
+// 错误时帧边界已丢，仍直接报错。
 func (t *TunnelConn) Read(p []byte) (int, error) {
 	for len(t.pending) == 0 {
 		var payload []byte
@@ -184,8 +202,21 @@ func (t *TunnelConn) Read(p []byte) (int, error) {
 		}
 		zeroBytes(key)
 		if err != nil {
+			if errors.Is(err, errFrameCorrupt) {
+				t.badFrames++
+				if t.badFrames > maxConsecutiveBadFrames {
+					log.Printf("tunnel: too many consecutive bad frames (%d), closing connection", t.badFrames)
+					return 0, err
+				}
+				if time.Since(t.lastBadLog) >= time.Minute {
+					t.lastBadLog = time.Now()
+					log.Printf("tunnel: bad frame dropped (consecutive %d): %v", t.badFrames, err)
+				}
+				continue
+			}
 			return 0, err
 		}
+		t.badFrames = 0
 		if len(payload) == 0 {
 			continue
 		}

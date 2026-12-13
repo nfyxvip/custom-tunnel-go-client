@@ -196,7 +196,7 @@ func TestPoolV2OnlyGate(t *testing.T) {
 	if pool.isV2Only() {
 		t.Fatal("fresh pool must not be v2only")
 	}
-	pool.markV2Only()
+	pool.markV2Only(nil)
 	if !pool.isV2Only() {
 		t.Fatal("after markV2Only, isV2Only must be true")
 	}
@@ -225,7 +225,7 @@ func TestDialStreamV2OnlyGoesStraightToV2(t *testing.T) {
 	}
 	pool := cfg.Pool()
 	defer pool.Close()
-	pool.markV2Only()
+	pool.markV2Only(nil)
 	start := time.Now()
 	_, err = DialStream(cfg, "example.com", 443)
 	if err == nil {

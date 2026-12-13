@@ -369,7 +369,7 @@ func TestPoolRotationKeepsV2Fallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := literalPool(cfg, 2, 2, 4, time.Minute)
-	p.markV2Only()
+	p.markV2Only(nil)
 	p.refill()
 	p.mu.Lock()
 	n := len(p.conns)

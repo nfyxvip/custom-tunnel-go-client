@@ -214,7 +214,7 @@ func TestDialStreamFallbackTimeout(t *testing.T) {
 	}
 	pool := cfg.Pool()
 	defer pool.Close()
-	pool.markV2Only()
+	pool.markV2Only(nil)
 
 	oldTotal := dialStreamTotalTimeout
 	dialStreamTotalTimeout = 3 * time.Second
@@ -240,7 +240,7 @@ func TestDialStreamFallbackConcurrencyLimit(t *testing.T) {
 	}
 	pool := cfg.Pool()
 	defer pool.Close()
-	pool.markV2Only()
+	pool.markV2Only(nil)
 
 	oldSem := fallbackDialSem
 	fallbackDialSem = make(chan struct{}, 1)
@@ -272,7 +272,7 @@ func TestDialTunnelFallbackFastFailRace(t *testing.T) {
 	}
 	pool := cfg.Pool()
 	defer pool.Close()
-	pool.markV2Only()
+	pool.markV2Only(nil)
 
 	const n = 100
 	start := time.Now()

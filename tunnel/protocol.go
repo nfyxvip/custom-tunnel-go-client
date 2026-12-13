@@ -23,9 +23,9 @@
 //	    （body 里不再含流头）；AAD = 这 5 字节流头。
 //	    取舍：proto 4 下 5 字节流头在密文外明文传输（类型+流 ID 可见），
 //	    这是用流头做 AAD 的代价——流头不再保密，但任何改写都会导致
-//	    解密失败、整条连接断开。
+//	    解密失败只丢弃该帧（坏帧降级，连续超限才断连接）。
 //	  v2 单连接帧：[u16 totalLen][24B nonce][密文]，
-//	    AAD = 2 字节大端 totalLen（帧头那两个字节）；解密失败断开连接。
+//	    AAD = 2 字节大端 totalLen（帧头那两个字节）；解密失败只丢弃该帧。
 //	  proto 3/v2 不用 AAD，行为与原来完全一致。
 //	会话密钥派生不变（同一批 HKDF info 字符串）。
 package tunnel
@@ -39,6 +39,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -364,6 +365,12 @@ func BuildMuxFrameV4(key []byte, typ byte, streamID uint32, body []byte) ([]byte
 	return out, nil
 }
 
+// errFrameCorrupt 帧损坏（解密失败或去填充失败）：帧本身已按长度头完整
+// 读完，流位置停在下一帧的边界上，调用方可以只丢弃这一帧、继续读下一帧，
+// 而不必断开整条连接（与服务端 H-6 坏帧降级同口径）。长度非法与 IO 错误
+// 不包这个哨兵——那时帧边界已丢失，继续读只会错位，必须断连接。
+var errFrameCorrupt = errors.New("frame corrupt (decrypt/unpad failed); framing intact")
+
 // readRawFrame 从流中读一个完整帧的原始字节：返回长度字段（2 字节）与帧体
 // （nonce + 其余部分），并校验长度范围。
 func readRawFrame(r io.Reader) (lenb [2]byte, body []byte, err error) {
@@ -382,6 +389,8 @@ func readRawFrame(r io.Reader) (lenb [2]byte, body []byte, err error) {
 }
 
 // ReadDataFrame 从流中读一个完整数据帧并解密，返回载荷（可能为空）。
+// 解密/去填充失败返回包 errFrameCorrupt 的错误（帧已完整消费，可续读）；
+// 长度非法或 IO 错误返回普通错误（帧边界已丢，须断连接）。
 func ReadDataFrame(r io.Reader, key []byte) ([]byte, error) {
 	_, body, err := readRawFrame(r)
 	if err != nil {
@@ -389,21 +398,23 @@ func ReadDataFrame(r io.Reader, key []byte) ([]byte, error) {
 	}
 	pt, err := aeadDecrypt(key, body[:24], body[24:])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
 	}
 	// L-3（v4.12）：解密明文用完即清。payload 是 pt 的子切片，先拷贝再清零。
 	payload, err := unpadPlaintext(pt)
 	if err != nil {
 		zeroBytes(pt)
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
 	}
 	out := append([]byte(nil), payload...)
 	zeroBytes(pt)
 	return out, nil
 }
 
-// ReadDataFrameV4 从流中读一个 v4 单连接数据帧并解密（AAD = 2 字节 totalLen），
-// 解密失败即返回错误（调用方应断开整条连接）。
+// ReadDataFrameV4 从流中读一个 v4 单连接数据帧并解密（AAD = 2 字节 totalLen）。
+// 解密/去填充失败返回包 errFrameCorrupt 的错误（帧已完整消费，可只丢弃
+// 该帧续读，连续坏帧超限才断连接，见 TunnelConn.Read）；长度非法或
+// IO 错误返回普通错误（帧边界已丢，须断连接）。
 func ReadDataFrameV4(r io.Reader, key []byte) ([]byte, error) {
 	lenb, body, err := readRawFrame(r)
 	if err != nil {
@@ -411,13 +422,13 @@ func ReadDataFrameV4(r io.Reader, key []byte) ([]byte, error) {
 	}
 	pt, err := aeadDecryptAAD(key, body[:24], body[24:], lenb[:])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
 	}
 	// L-3（v4.12）：解密明文用完即清（payload 是 pt 的子切片，先拷贝再清零）。
 	payload, err := unpadPlaintext(pt)
 	if err != nil {
 		zeroBytes(pt)
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
 	}
 	out := append([]byte(nil), payload...)
 	zeroBytes(pt)
@@ -425,7 +436,9 @@ func ReadDataFrameV4(r io.Reader, key []byte) ([]byte, error) {
 }
 
 // ReadMuxFrameV4 从流中读一个 v4 复用帧并解密（AAD = 5 字节明文流头），
-// 返回帧类型、流 ID 与帧体。解密失败即返回错误（调用方应断开整条连接）。
+// 返回帧类型、流 ID 与帧体。解密/去填充失败返回包 errFrameCorrupt 的
+// 错误（帧已完整消费，调用方只丢弃该帧续读，连续坏帧超限才断连接，
+// 见 MuxConn.readLoop）；长度非法或 IO 错误返回普通错误（须断连接）。
 func ReadMuxFrameV4(r io.Reader, key []byte) (typ byte, streamID uint32, body []byte, err error) {
 	lenb, raw, err := readRawFrame(r)
 	if err != nil {
@@ -433,17 +446,17 @@ func ReadMuxFrameV4(r io.Reader, key []byte) (typ byte, streamID uint32, body []
 	}
 	_ = lenb
 	if len(raw) < 24+5 {
-		return 0, 0, nil, errors.New("mux v4 frame too short")
+		return 0, 0, nil, fmt.Errorf("%w: mux v4 frame too short", errFrameCorrupt)
 	}
 	header := raw[24 : 24+5]
 	pt, err := aeadDecryptAAD(key, raw[:24], raw[24+5:], header)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
 	}
 	payload, err := unpadPlaintext(pt)
 	if err != nil {
 		zeroBytes(pt)
-		return 0, 0, nil, err
+		return 0, 0, nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
 	}
 	// L-3（v4.12）：解密明文用完即清（payload 是 pt 的子切片，先拷贝再清零）。
 	out := append([]byte(nil), payload...)
