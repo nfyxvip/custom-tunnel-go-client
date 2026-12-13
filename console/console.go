@@ -194,6 +194,10 @@ type statusResp struct {
 	NodeStats []tunnel.NodePoolStat    `json:"nodeStats"`
 	NegCache  tunnel.NegCacheStats     `json:"negCache"`
 	DoH       tunnel.DoHStatus         `json:"doh"`
+	// Batch B：节点质量分数/原因、流分配计数、自动切换状态。
+	NodeQuality []tunnel.NodeQualityStat `json:"nodeQuality"`
+	Flow        tunnel.FlowStats         `json:"flow"`
+	AutoSwitch  tunnel.AutoSwitchStatus  `json:"autoSwitch"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +219,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		NodeStats:      s.cfg.NodePoolStats(),
 		NegCache:       s.cfg.NegCacheStats(),
 		DoH:            s.cfg.DoHStatus(),
+		NodeQuality:    s.cfg.NodeQualityStats(),
+		Flow:           s.cfg.FlowStats(),
+		AutoSwitch:     s.cfg.AutoSwitchStatus(),
 	})
 }
 

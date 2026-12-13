@@ -57,6 +57,8 @@
     <div id="ruleNodes" class="note">…</div>
     <div id="nodeStats" class="note" style="margin-top:6px"></div>
     <div id="negDoh" class="note" style="margin-top:6px"></div>
+    <div id="nodeQuality" class="note" style="margin-top:6px"></div>
+    <div id="flowStats" class="note" style="margin-top:6px"></div>
   </div>
 
   <div class="card">
@@ -150,8 +152,32 @@ async function refresh() {
     if (state.nodeStats && state.nodeStats.length) {
       ns.textContent = state.nodeStats.map(n =>
         n.name + (n.active ? '(当前)' : '') + ' 池 ' + n.live + '/' + n.size +
-        ' 成功 ' + n.dials + ' 转移/失败 ' + n.fails + (n.down ? ' [down，转移中]' : '')
+        ' 成功 ' + n.dials + ' 转移/失败 ' + n.fails + (n.down ? ' [down，转移中]' : '') +
+        ' 干净连接 ' + n.cleanConns + ' 大流连接 ' + n.bulkConns + ' 流 ' + n.streams
       ).join('；');
+    }
+    // Batch B：节点质量（分数+扣分原因，坏节点标 [质量差]）
+    // 与流分配计数。全部 textContent 拼接防注入。
+    const nq = document.getElementById('nodeQuality');
+    if (state.nodeQuality && state.nodeQuality.length) {
+      nq.textContent = '节点质量：' + state.nodeQuality.map(q =>
+        q.name + ' ' + (q.score < 0 ? '样本不足' : q.score + ' 分') +
+        (q.bad ? ' [质量差]' : '') +
+        (q.reasons && q.reasons.length && q.score >= 0 ? '（' + q.reasons.join('；') + '）' : '')
+      ).join('；') + (state.autoSwitch && state.autoSwitch.enabled
+        ? '；自动切换开' + (state.autoSwitch.manualPaused ? '（手动暂停至 ' + state.autoSwitch.pauseUntil + '）' : '') +
+          (state.autoSwitch.lastSwitch ? '，' + state.autoSwitch.lastSwitch : '')
+        : '；自动切换关');
+    }
+    const fs = document.getElementById('flowStats');
+    if (state.flow) {
+      fs.textContent = state.flow.enabled
+        ? '流分配：大流 ' + state.flow.classifiedBulk + ' 条，交互流落干净连接 ' +
+          state.flow.interactiveClean + ' 次、落大流连接 ' + state.flow.interactiveOnBulk +
+          ' 次，预判大流归位 ' + state.flow.likelyBulkPlaced + ' 次，为补干净连接扩池 ' +
+          state.flow.poolGrewForClean + ' 次；交互上行排队均值 ' +
+          state.flow.writeWaitInteractiveAvgMs.toFixed(1) + 'ms'
+        : '流分配：已关闭（flow_allocation: false）';
     }
     const nd = document.getElementById('negDoh');
     if (state.negCache && state.doh) {

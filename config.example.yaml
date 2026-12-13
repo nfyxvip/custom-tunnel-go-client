@@ -264,3 +264,32 @@ pool_max_size: 16
 # 长连接跑大流量久了会被越压越慢，轮换让长时间看视频也能保持速度。
 # 默认 300，范围 60-3600；设为 0 关闭轮换。
 pool_max_age_sec: 300
+
+# ---- 流分配（Batch B，v4.22，默认开）----
+# 大流量流（视频/下载）与交互小流（网页/API）分开落连接，避免
+# 小流被大流队头阻塞：流累计达到 bulk_threshold_kb 判定大流，
+# 所在连接标记为大流专用，后续交互流避开它；同 host 近期产生
+# 过大流（或命中 bulk_host_suffixes）的新流预判大流，归位到
+# 已有大流连接。干净连接不足 interactive_reserve_conns 且池里
+# 有大流时，池在 pool_max_size 内自动扩容补干净连接。
+# flow_allocation: false 整体关闭（回到旧的最少流数选连接）。
+# flow_allocation: true
+# bulk_threshold_kb: 1024          # 大流判定阈值 KiB（64-65536）
+# bulk_max_streams_per_conn: 4     # 每条大流连接预判大流软上限（1-16）
+# interactive_reserve_conns: 2     # 保留的干净连接数（0-8，0=不预留不扩池）
+# bulk_host_suffixes: ["googlevideo.com"]  # 预判大流域名后缀（空列表=不用）
+
+# ---- 节点质量（Batch B，v4.22）----
+# 控制台「分流与节点」卡片展示每节点质量分数与扣分原因（拨号/
+# 建流成败与耗时、坏帧率、大流吞吐相对塌陷等），丢包路径的
+# 节点会被标 [质量差] 并说明原因。
+# node_quality_auto_switch 开启后：当前节点明显变差（<70 分）
+# 且有候选节点高出 node_quality_margin 分、持续两个评估周期
+# 时自动切当前节点；两次自动切换间隔至少 cooldown；手动切
+# 节点后暂停自动切换 manual_pause 秒（手动选择优先）。
+# 默认关。规则指定节点不受自动切换影响。
+# node_quality_auto_switch: false
+# node_quality_check_sec: 30          # 评估间隔秒（10-600）
+# node_quality_cooldown_sec: 600      # 自动切换冷却秒（60-86400）
+# node_quality_manual_pause_sec: 1800 # 手动切后暂停自动秒（0-86400）
+# node_quality_margin: 15             # 候选须高出的分数（5-50）

@@ -42,6 +42,7 @@ type TunnelConn struct {
 	Port       int
 	// ServerName 本连接实际走的节点名（Batch A，日志/控制台用）。
 	ServerName string
+	cfg        *Config // Batch B 节点质量钩子（可为 nil）
 }
 
 // NodeName 返回本连接实际走的节点名。
@@ -108,7 +109,19 @@ func dialTunnelOrder(cfg *Config, servers []*Server, host string, port int) (*Tu
 }
 
 // dialTunnelServer 对指定节点拨通一条隧道（DialTunnel 的单节点实现）。
+// Batch B：记录节点质量（拨号成败/握手耗时；目标连不上不算节点失败）。
 func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelConn, error) {
+	start := time.Now()
+	tun, err := dialTunnelServerInner(cfg, srv, host, port)
+	if err == nil {
+		cfg.noteNodeDialResult(srv.Name, true, time.Since(start), nil)
+	} else if !errors.Is(err, ErrTargetConnectFailed) {
+		cfg.noteNodeDialResult(srv.Name, false, 0, err)
+	}
+	return tun, err
+}
+
+func dialTunnelServerInner(cfg *Config, srv *Server, host string, port int) (*TunnelConn, error) {
 	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer)
 	if err != nil {
 		return nil, err
@@ -193,7 +206,7 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 	if readyProto == 4 {
 		log.Printf("tunnel: server %s replied READY proto=4 to proto=0 single-conn auth, staying on plain v2 frames", srv.Name)
 	}
-	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: 0, Host: host, Port: port, ServerName: srv.Name}, nil
+	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: 0, Host: host, Port: port, ServerName: srv.Name, cfg: cfg}, nil
 }
 
 // c2sCodec/s2cCodec 返回本连接缓存的帧 codec（懒建，Batch 4）。
@@ -255,6 +268,9 @@ func (t *TunnelConn) Read(p []byte) (int, error) {
 		if err != nil {
 			if errors.Is(err, errFrameCorrupt) {
 				t.badFrames++
+				if t.cfg != nil {
+					t.cfg.noteNodeBadFrame(t.ServerName)
+				}
 				if t.badFrames > maxConsecutiveBadFrames {
 					log.Printf("tunnel: too many consecutive bad frames (%d), closing connection", t.badFrames)
 					return 0, err

@@ -169,6 +169,39 @@ type Config struct {
 	PoolMinSize int `yaml:"pool_min_size"`
 	PoolMaxSize int `yaml:"pool_max_size"`
 
+	// Batch B 流分配（v4.22，见 flowclass.go）：大流量流与交互
+	// 小流分开落连接，避免小流被大流队头阻塞。旧配置不写即用
+	// 默认值（开）；flow_allocation: false 整体关闭、回到旧的
+	// 最少流数 pick + FIFO 写队列。
+	FlowAllocation *bool `yaml:"flow_allocation"`
+	// BulkThresholdKB：流累计上下行达到此 KiB 数判定为大流
+	// （默认 1024，即 1 MiB；范围 64-65536，0 用默认）。
+	BulkThresholdKB int `yaml:"bulk_threshold_kb"`
+	// BulkMaxStreamsPerConn：每条 bulk 连接上预判大流的软上限
+	// （默认 4；范围 1-16，0 用默认）。超了新预判大流改落
+	// 干净连接（在保留交互预留的前提下），不把一条连接压爆。
+	BulkMaxStreamsPerConn int `yaml:"bulk_max_streams_per_conn"`
+	// InteractiveReserveConns：希望保留的干净（无大流）连接数
+	// （默认 2；范围 0-8）。干净连接不足且池里有大流时池子
+	// 在 pool_max_size 内自动扩容；设 0 表示不预留（只做
+	// 落点分离、不为此扩池）。指针区分不填与填 0。
+	InteractiveReserveConns *int `yaml:"interactive_reserve_conns"`
+	// BulkHostSuffixes：预判大流的域名后缀表。不写默认
+	// ["googlevideo.com"]；写了完全按配置（空列表 = 不用
+	// 后缀预判，只靠同 host 历史大流缓存）。
+	BulkHostSuffixes []string `yaml:"bulk_host_suffixes"`
+
+	// Batch B 节点质量（v4.22，见 nodequality.go）：控制台展示
+	// 每节点分数与扣分原因（拨号/建流/坏帧/大流吞吐等）。
+	// NodeQualityAutoSwitch 开启后，当前节点明显变差且有明显
+	// 更好的候选时自动切 active（迟滞+持续两周期+冷却）；
+	// 默认关。手动切节点后自动切换暂停一段时间，手动优先。
+	NodeQualityAutoSwitch     bool `yaml:"node_quality_auto_switch"`
+	NodeQualityCheckSec       int  `yaml:"node_quality_check_sec"`        // 评估间隔秒，默认 30，范围 10-600
+	NodeQualityCooldownSec    int  `yaml:"node_quality_cooldown_sec"`     // 两次自动切换最小间隔秒，默认 600，范围 60-86400
+	NodeQualityManualPauseSec int  `yaml:"node_quality_manual_pause_sec"` // 手动切后暂停自动秒，默认 1800，范围 0-86400
+	NodeQualityMargin         int  `yaml:"node_quality_margin"`           // 候选须高出当前分数，默认 15，范围 5-50
+
 	// pools：每节点一个 v3 复用连接池（懒创建，Batch A）。
 	// 当前节点与被规则指定的节点各有自己的池并行维护；切当前节点
 	// 时只关掉既非当前、又不被任何规则引用的池。poolMu 保护 pools。
@@ -182,6 +215,11 @@ type Config struct {
 	// health：节点 down 标记（Batch A）：规则指定节点拨号失败后
 	// 短时间内直接故障转移到当前节点，不再每条连接都先等它超时。
 	health *nodeHealth `yaml:"-"`
+
+	// flow：Batch B 流分配状态（大流 host 缓存+计数器，指针共享）。
+	flow *flowState `yaml:"-"`
+	// quality：Batch B 节点质量统计与自动切换状态（指针共享）。
+	quality *qualityState `yaml:"-"`
 
 	psk   []byte         `yaml:"-"`
 	geoip *geoIPResolver `yaml:"-"`
@@ -349,6 +387,11 @@ type NodePoolStat struct {
 	Down   bool   `json:"down"`  // 近期拨号失败、故障转移跳过中
 	Dials  int64  `json:"dials"` // 经本节点成功建连次数（进程内累计）
 	Fails  int64  `json:"fails"` // 指定本节点但最终失败/转移走的次数
+	// Batch B：池内连接构成（流分配可见性）。
+	BulkConns   int `json:"bulkConns"`   // 有大流的连接数
+	CleanConns  int `json:"cleanConns"`  // 无大流的干净连接数
+	BulkStreams int `json:"bulkStreams"` // 已确认大流数
+	Streams     int `json:"streams"`     // 活动流总数
 }
 
 // NodePoolStats 返回全部节点的池状态（按配置顺序）。
@@ -367,6 +410,19 @@ func (c *Config) NodePoolStats() []NodePoolStat {
 		if p := pools[name]; p != nil {
 			p.mu.Lock()
 			st.Live, st.Size = p.healthyCountLocked(), p.size
+			for _, mc := range p.conns {
+				if mc == nil || mc.isDead() || !mc.drainingAt.IsZero() {
+					continue
+				}
+				bs := int(mc.bulkStreams.Load())
+				st.BulkStreams += bs
+				st.Streams += mc.streamCount()
+				if bs > 0 {
+					st.BulkConns++
+				} else {
+					st.CleanConns++
+				}
+			}
 			p.mu.Unlock()
 		}
 		if c.health != nil {
@@ -413,10 +469,21 @@ func (c *Config) FailoverEnabled() bool {
 	return c.failover
 }
 
-// SetActiveServer 把指定节点设为当前节点（控制台切线路用）：
-// 该节点移到候选列表第一位，active 与顶层节点字段同步更新。
-// 名字不存在时返回错误，原节点不变。
+// SetActiveServer 把指定节点设为当前节点（控制台/安卓手动切
+// 线路用）：该节点移到候选列表第一位，active 与顶层节点字段
+// 同步更新。名字不存在时返回错误，原节点不变。Batch B：手动
+// 切节点暂停节点质量自动切换一段时间（手动选择优先）。
 func (c *Config) SetActiveServer(name string) error {
+	if err := c.setActiveServerInternal(name); err != nil {
+		return err
+	}
+	c.noteManualSwitch()
+	return nil
+}
+
+// setActiveServerInternal 同 SetActiveServer，但不记手动暂停
+// （自动切换自己调用，避免把自己暂停掉）。
+func (c *Config) setActiveServerInternal(name string) error {
 	c.mu.Lock()
 	var target *Server
 	for i := range c.Servers {
@@ -607,6 +674,35 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	cfg.neg = newNegCache(negTTL)
 	cfg.health = newNodeHealth()
+	// Batch B 配置校验：流分配与节点质量参数范围（0/不填用默认）。
+	if cfg.BulkThresholdKB < 0 || cfg.BulkThresholdKB > 65536 || (cfg.BulkThresholdKB > 0 && cfg.BulkThresholdKB < 64) {
+		return nil, errors.New("bulk_threshold_kb must be 0 (default 1024) or 64-65536")
+	}
+	if cfg.BulkMaxStreamsPerConn < 0 || cfg.BulkMaxStreamsPerConn > 16 {
+		return nil, errors.New("bulk_max_streams_per_conn must be 0 (default 4) or 1-16")
+	}
+	if cfg.InteractiveReserveConns != nil && (*cfg.InteractiveReserveConns < 0 || *cfg.InteractiveReserveConns > 8) {
+		return nil, errors.New("interactive_reserve_conns must be 0-8 (default 2)")
+	}
+	for _, suf := range cfg.BulkHostSuffixes {
+		if strings.TrimSpace(suf) == "" || strings.ContainsAny(suf, " /\\:@") {
+			return nil, fmt.Errorf("bulk_host_suffixes: invalid suffix %q", suf)
+		}
+	}
+	if cfg.NodeQualityCheckSec < 0 || cfg.NodeQualityCheckSec > 600 || (cfg.NodeQualityCheckSec > 0 && cfg.NodeQualityCheckSec < 10) {
+		return nil, errors.New("node_quality_check_sec must be 0 (default 30) or 10-600")
+	}
+	if cfg.NodeQualityCooldownSec < 0 || cfg.NodeQualityCooldownSec > 86400 || (cfg.NodeQualityCooldownSec > 0 && cfg.NodeQualityCooldownSec < 60) {
+		return nil, errors.New("node_quality_cooldown_sec must be 0 (default 600) or 60-86400")
+	}
+	if cfg.NodeQualityManualPauseSec < 0 || cfg.NodeQualityManualPauseSec > 86400 {
+		return nil, errors.New("node_quality_manual_pause_sec must be 0 (default 1800) or 1-86400")
+	}
+	if cfg.NodeQualityMargin < 0 || cfg.NodeQualityMargin > 50 || (cfg.NodeQualityMargin > 0 && cfg.NodeQualityMargin < 5) {
+		return nil, errors.New("node_quality_margin must be 0 (default 15) or 5-50")
+	}
+	cfg.flow = &flowState{bulkHosts: make(map[string]time.Time)}
+	cfg.quality = &qualityState{nodes: make(map[string]*nodeQuality)}
 	// Batch 4 配置校验：时限负数/离谱大值直接报错（拼写错误不再静默
 	// 变成默认或挂死拨号）；0 仍表示用默认值。
 	if cfg.DialTimeoutSec < 0 || cfg.DialTimeoutSec > 600 {

@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.21
+自定义加密隧道 - Go 客户端（Windows 版）v4.22
 
 client.yaml 已填好你的真实配置（lax1 / sgtx / sgun / sanfo /
 sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
@@ -14,6 +14,16 @@ sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.22 改了什么（Batch B）：
+- 流分配：看视频/下载的大流量和打开网页的小流量自动分开走
+  不同的池连接，网页不再被视频流量堵住排队。默认开，不用改
+  配置；控制台「分流与节点」能看到大流/干净连接数与落点计数。
+- 节点质量：控制台给每个节点打分并说明扣分原因（握手慢、
+  坏帧多、大流吞吐塌陷等），质量差的节点会标出来。自动切换
+  默认关；想开在 client.yaml 加 node_quality_auto_switch: true
+  （手动切过节点后自动切换会暂停 30 分钟，手动选择优先）。
+- 覆盖 exe 即可，client.yaml 不用改（覆盖前先退出旧客户端）。
 
 v4.21 改了什么（Batch A）：
 - 规则指定节点：client.yaml 里 YouTube / googlevideo 已固定走

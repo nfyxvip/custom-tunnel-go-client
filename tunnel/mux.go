@@ -244,6 +244,82 @@ type Stream struct {
 	dlMu     sync.Mutex
 	timer    *time.Timer // SetDeadline 的定时器，干净关闭时停掉（MUX-7）
 	deadline time.Time   // 最近一次 SetDeadline 设的值，零值表示未设
+	// Batch B 流分类：目标与字节计数。累计达到阈值即 bulk，
+	// 所在连接随之标记为 bulk 连接，后续交互流避开它。
+	host       string
+	port       int
+	openedAt   time.Time
+	likelyBulk bool // 建流时预判大流（域名后缀/同 host 历史）
+	bulk       atomic.Bool
+	bytesUp    atomic.Int64
+	bytesDown  atomic.Int64
+	bulkNoted  atomic.Bool // 已计入 mc.bulkStreams（防重复增减）
+	rateNoted  atomic.Bool // 已上报大流吞吐样本
+}
+
+// noteBytes 记录流字节并做动态分类（Batch B）：累计上下行达到
+// 阈值时把本流标记为大流、所在连接标记为 bulk 连接，并把
+// host 记入预判缓存。分配关闭时只计数不分类。
+func (s *Stream) noteBytes(up bool, n int) {
+	if n <= 0 {
+		return
+	}
+	if up {
+		s.bytesUp.Add(int64(n))
+	} else {
+		s.bytesDown.Add(int64(n))
+	}
+	cfg := s.mc.cfgOrNil()
+	if cfg != nil {
+		f := cfg.ensureFlow()
+		if s.bulk.Load() || s.likelyBulk {
+			f.bytesBulk.Add(int64(n))
+		} else {
+			f.bytesInteractive.Add(int64(n))
+		}
+	}
+	if s.bulk.Load() || cfg == nil || !cfg.FlowAllocationEnabled() {
+		return
+	}
+	if s.bytesUp.Load()+s.bytesDown.Load() < cfg.bulkThresholdBytes() {
+		return
+	}
+	if !s.bulk.CompareAndSwap(false, true) {
+		return
+	}
+	s.markBulkOnConn()
+	cfg.ensureFlow().classifiedBulk.Add(1)
+	cfg.noteBulkHost(s.host)
+}
+
+// markBulkOnConn 把本流计入所在连接的 bulk 流数（幂等）。
+// 预判大流建流成功时也调用：它从一开始就占 bulk 名额，
+// 交互流立刻避开这条连接，不等它跑满阈值。
+func (s *Stream) markBulkOnConn() {
+	if s.mc != nil && s.bulkNoted.CompareAndSwap(false, true) {
+		s.mc.bulkStreams.Add(1)
+	}
+}
+
+// unmarkBulkOnConn 流结束时释放 bulk 名额（幂等，与 mark 配对）。
+func (s *Stream) unmarkBulkOnConn() {
+	if s.mc != nil && s.bulkNoted.CompareAndSwap(true, false) {
+		s.mc.bulkStreams.Add(-1)
+	}
+	// 大流吞吐样本（节点质量）：只报已确认大流且字节够多
+	// （>=256KiB，防预判大流实际是小流时低速率污染 EWMA）。
+	if s.bulk.Load() && s.bytesUp.Load()+s.bytesDown.Load() >= 256<<10 &&
+		s.rateNoted.CompareAndSwap(false, true) && s.mc != nil {
+		if cfg := s.mc.cfgOrNil(); cfg != nil && !s.openedAt.IsZero() {
+			cfg.noteNodeBulkRate(s.mc.serverName,
+				s.bytesUp.Load()+s.bytesDown.Load(), time.Since(s.openedAt))
+		}
+	}
+}
+
+// isBulkForWrite 写队列分级用：已确认或预判大流都按大流排队。
+func (s *Stream) isBulkForWrite() bool {
+	return s.bulk.Load() || s.likelyBulk
 }
 
 // NodeName 返回本流实际走的节点名（Batch A：控制台/日志展示
@@ -378,13 +454,14 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if n > RelayChunk {
 			n = RelayChunk
 		}
-		if err := s.mc.writeFrameDeadline(FrameData, s.id, p[:n], s.deadlineValue()); err != nil {
+		if err := s.mc.writeFrameClass(FrameData, s.id, p[:n], s.deadlineValue(), s.isBulkForWrite()); err != nil {
 			if errors.Is(err, errStreamDeadline) {
 				s.fail(err)
 			}
 			return total, err
 		}
-		s.touchActivity() // 严-3：写出算活动，顺延空闲超时
+		s.noteBytes(true, n) // Batch B：字节计数与大流分类
+		s.touchActivity()    // 严-3：写出算活动，顺延空闲超时
 		total += n
 		p = p[n:]
 	}
@@ -428,6 +505,7 @@ func (s *Stream) RemoteAddr() net.Addr {
 // 后面等满 muxWriteTimeout；队列里同流先排队的 DATA 仍先于
 // CLOSE 写出（顺序不破）。
 func (s *Stream) Close() error {
+	s.unmarkBulkOnConn() // Batch B：释放 bulk 名额+上报吞吐（幂等）
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		s.stopDeadlineTimer()
@@ -482,6 +560,7 @@ func (s *Stream) stopDeadlineTimer() {
 // fail 池连接断开或收到 RESET 时调用：标记关闭，唤醒正在 Read 的调用方，
 // 并从池 map 里删掉本流（MUX-7：否则过期条目一直撑大 streamCount()）。
 func (s *Stream) fail(err error) {
+	s.unmarkBulkOnConn() // Batch B：释放 bulk 名额+上报吞吐（幂等）
 	s.stopDeadlineTimer()
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
@@ -515,12 +594,25 @@ func (s *Stream) failClean() {
 // （零值表示未排水），由 Pool.mu 保护，pick/refill 在持 Pool.mu 时读写。
 type MuxConn struct {
 	tc         *TunnelConn
-	proto      int    // 协商出的协议版本：4（v4 AAD 帧）或 3（v3 无 AAD 帧）
-	serverName string // 节点名（日志用）
-	mu         sync.Mutex
-	streams    map[uint32]*Stream
-	nextID     uint32
-	done       chan struct{}
+	proto      int     // 协商出的协议版本：4（v4 AAD 帧）或 3（v3 无 AAD 帧）
+	serverName string  // 节点名（日志用）
+	cfg        *Config // Batch B：流分类/节点质量钩子（手工构造可为 nil）
+	// bulkStreams 本连接上已确认/预判大流数（Batch B）：>0 即
+	// bulk 连接，新交互流避开它；流结束时递减，归零恢复干净。
+	bulkStreams atomic.Int32
+	// sinceBulkWrite 写队列防饿死计数（writeQMu 保护）：连续
+	// 放行的交互 DATA 帧数，达到上限先放大流一帧。
+	sinceBulkWrite int
+	// intentionalClose 主动关闭（轮换/缩池/池关闭）标记：
+	// 节点质量只把非主动的连接死亡记为负面信号。
+	intentionalClose atomic.Bool
+	// bytesDownPending 下行字节聚合（Batch B）：攒满 1MiB 才
+	// 上报节点质量，避免每帧抢 quality 锁。
+	bytesDownPending atomic.Int64
+	mu               sync.Mutex
+	streams          map[uint32]*Stream
+	nextID           uint32
+	done             chan struct{}
 	// readDone/pingDone 在 readLoop/pingLoop 退出时关闭（非 nil 时），
 	// 供测试 join 后再恢复全局时限变量，避免 -race 误报/真竞态。
 	readDone   chan struct{}
@@ -551,6 +643,17 @@ type MuxConn struct {
 	writeDataSem chan struct{} // 排队 DATA 上限信号量（writeQueueMaxData）
 	writerOnce   sync.Once
 }
+
+// cfgOrNil 返回本连接的 Config（手工构造的连接可为 nil）。
+func (m *MuxConn) cfgOrNil() *Config {
+	if m == nil {
+		return nil
+	}
+	return m.cfg
+}
+
+// isBulkConn 本连接是否已有大流（Batch B 分配用）。
+func (m *MuxConn) isBulkConn() bool { return m.bulkStreams.Load() > 0 }
 
 // noteInbound 刷新最近入站帧时刻（严-3）。
 func (m *MuxConn) noteInbound() {
@@ -706,9 +809,9 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 	c2s, s2c := deriveSessionKeys(shared, srv.psk, salt)
 	zeroBytes(shared) // CRY-1：共享秘密已派生进会话密钥，用完即清
 	_ = conn.SetDeadline(time.Time{})
-	tc := &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: readyProto}
+	tc := &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: readyProto, ServerName: srv.Name, cfg: cfg}
 	mc := &MuxConn{
-		tc: tc, proto: readyProto, serverName: srv.Name, streams: make(map[uint32]*Stream),
+		tc: tc, proto: readyProto, serverName: srv.Name, cfg: cfg, streams: make(map[uint32]*Stream),
 		done: make(chan struct{}), createdAt: time.Now(), maxAgeFactor: newMaxAgeFactor(),
 		readDone: make(chan struct{}), pingDone: make(chan struct{}),
 	}
@@ -726,6 +829,8 @@ type writeRequest struct {
 	typ      byte
 	streamID uint32
 	done     chan error
+	bulk     bool      // Batch B：大流 DATA（写队列分级，交互优先）
+	enqueued time.Time // 入队时刻（写等待计量）
 }
 
 // isControlFrame 控制帧（OPEN/CLOSE/RESET/PING）优先于排队的 DATA
@@ -806,10 +911,20 @@ func (m *MuxConn) popWriteRequest() *writeRequest {
 	for {
 		m.writeQMu.Lock()
 		if len(m.writeQ) > 0 {
-			idx := pickWriteIndex(m.writeQ)
+			idx, since := pickWriteIndexClass(m.writeQ, m.sinceBulkWrite)
+			m.sinceBulkWrite = since
 			req := m.writeQ[idx]
 			m.writeQ = append(m.writeQ[:idx], m.writeQ[idx+1:]...)
 			m.writeQMu.Unlock()
+			// Batch B：写等待计量（入队→开始写），按流类别分开；
+			// 节点质量 EWMA 每 32 帧采样一次，避免热路径锁竞争。
+			if req.typ == FrameData && !req.enqueued.IsZero() && m.cfg != nil {
+				wait := time.Since(req.enqueued)
+				m.cfg.noteWriteWait(req.bulk, wait)
+				if req.enqueued.UnixNano()%32 == 0 {
+					m.cfg.noteNodeWriteWait(m.serverName, wait)
+				}
+			}
 			return req
 		}
 		if m.writeQClosed || m.dead.Load() {
@@ -827,23 +942,69 @@ func (m *MuxConn) popWriteRequest() *writeRequest {
 
 // pickWriteIndex 挑下一帧的下标（中-13）：第一个不被同流更早
 // DATA 挡住的控制帧优先；没有可优先的控制帧则取队首（FIFO）。
+// Batch B 分级版见 pickWriteIndexClass；本函数保留给旧测试/基准。
 func pickWriteIndex(q []*writeRequest) int {
-	for i, req := range q {
-		if !isControlFrame(req.typ) {
-			continue
-		}
-		blocked := false
+	idx, _ := pickWriteIndexClass(q, 0)
+	return idx
+}
+
+// pickWriteIndexClass 写队列分级挑选（Batch B）：
+// 控制帧 > 交互流 DATA > 大流 DATA；同级 FIFO；任何帧不得
+// 越过同流更早排队的帧（顺序不破）。防饿死：连续放行
+// writeBulkStarveLimit 帧交互 DATA 后，若大流在等，下一帧
+// 先放大流。sinceBulk 为连续交互放行计数，返回更新后的值。
+// 分配关闭时 bulk 恒为 false，退化为旧的控制优先+FIFO。
+func pickWriteIndexClass(q []*writeRequest, sinceBulk int) (int, int) {
+	blockedByEarlier := func(i int) bool {
 		for _, earlier := range q[:i] {
-			if earlier.typ == FrameData && earlier.streamID == req.streamID {
-				blocked = true
-				break
+			if earlier.streamID == q[i].streamID && earlier.typ == FrameData {
+				return true
 			}
 		}
-		if !blocked {
-			return i
+		return false
+	}
+	// 1. 控制帧优先（中-13 原语义）。
+	for i, req := range q {
+		if isControlFrame(req.typ) && !blockedByEarlier(i) {
+			return i, sinceBulk
 		}
 	}
-	return 0
+	// 2. DATA 分级：找第一个可放行的交互帧与大流帧。
+	firstInter, firstBulk := -1, -1
+	for i, req := range q {
+		if req.typ != FrameData || blockedByEarlier(i) {
+			continue
+		}
+		if req.bulk {
+			if firstBulk < 0 {
+				firstBulk = i
+			}
+		} else if firstInter < 0 {
+			firstInter = i
+		}
+		if firstInter >= 0 && firstBulk >= 0 {
+			break
+		}
+	}
+	switch {
+	case firstInter >= 0 && firstBulk >= 0:
+		if sinceBulk >= writeBulkStarveLimit {
+			return firstBulk, 0
+		}
+		if sinceBulk < writeBulkStarveLimit {
+			sinceBulk++
+		}
+		return firstInter, sinceBulk
+	case firstBulk >= 0:
+		return firstBulk, 0
+	case firstInter >= 0:
+		if sinceBulk < writeBulkStarveLimit {
+			sinceBulk++
+		}
+		return firstInter, sinceBulk
+	default:
+		return 0, sinceBulk
+	}
 }
 
 // drainWriteQueue 连接关闭时清队：排队帧全部以 ErrClosedPipe 唤醒
@@ -889,6 +1050,12 @@ func (m *MuxConn) writeFrame(typ byte, streamID uint32, body []byte) error {
 // 区别是控制帧可越过排队的 DATA，Close 不再被批量数据堵住。
 // DATA 排队数以 writeQueueMaxData 为界，控制帧不受此限。
 func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, deadline time.Time) error {
+	return m.writeFrameClass(typ, streamID, body, deadline, false)
+}
+
+// writeFrameClass 同 writeFrameDeadline，bulk 标记大流 DATA
+// （Batch B 写队列分级：交互 DATA 优先于大流 DATA）。
+func (m *MuxConn) writeFrameClass(typ byte, streamID uint32, body []byte, deadline time.Time, bulk bool) error {
 	if m.dead.Load() {
 		return io.ErrClosedPipe
 	}
@@ -927,7 +1094,7 @@ func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, dea
 			return io.ErrClosedPipe
 		}
 	}
-	req := &writeRequest{fr: fr, typ: typ, streamID: streamID, done: make(chan error, 1)}
+	req := &writeRequest{fr: fr, typ: typ, streamID: streamID, done: make(chan error, 1), bulk: bulk && typ == FrameData, enqueued: time.Now()}
 	m.writeQMu.Lock()
 	if m.writeQClosed || m.dead.Load() {
 		m.writeQMu.Unlock()
@@ -1062,6 +1229,9 @@ func (m *MuxConn) readLoop() {
 	var lastBadLog time.Time
 	badFrame := func(err error) bool {
 		badFrames++
+		if m.cfg != nil { // Batch B 节点质量：坏帧率信号
+			m.cfg.noteNodeBadFrame(m.serverName)
+		}
 		if badFrames > maxConsecutiveBadFrames {
 			log.Printf("mux %s: too many consecutive bad frames (%d), closing connection", m.serverName, badFrames)
 			return false // 断连接
@@ -1122,6 +1292,10 @@ func (m *MuxConn) readLoop() {
 			// M-29：recv 投递加超时——某条存活慢流的 recv 一满，readLoop
 			// 不能无限堵住（否则整条池连接上所有流都被头堵）；超时后
 			// fail 本流并发 RESET，让其他流继续走。
+			s.noteBytes(false, len(body)) // Batch B：字节计数与大流分类
+			if m.cfg != nil && m.bytesDownPending.Add(int64(len(body))) >= 1<<20 {
+				m.cfg.noteNodeBytesDown(m.serverName, int(m.bytesDownPending.Swap(0)))
+			}
 			s.touchActivity() // 严-3：下行数据算流活动
 			select {
 			case s.recv <- body:
@@ -1255,6 +1429,9 @@ func (m *MuxConn) isDead() bool { return m.dead.Load() }
 func (m *MuxConn) closeAll() {
 	m.once.Do(func() {
 		m.dead.Store(true)
+		if !m.intentionalClose.Load() && m.cfg != nil {
+			m.cfg.noteNodeConnDeath(m.serverName)
+		}
 		if m.done != nil {
 			close(m.done)
 		}
@@ -1274,8 +1451,9 @@ func (m *MuxConn) closeAll() {
 	}
 }
 
-// Close 关闭本连接及其全部流。
+// Close 关闭本连接及其全部流（主动关闭，不记节点质量负面信号）。
 func (m *MuxConn) Close() error {
+	m.intentionalClose.Store(true)
 	m.closeAll()
 	return nil
 }
@@ -1318,11 +1496,21 @@ func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 	return m.openStreamDeadline(host, port, time.Time{})
 }
 
+// openStreamClass 同 openStreamDeadline，另带建流时预判的流
+// 类别（Batch B）：预判大流建流成功即占 bulk 名额。
+func (m *MuxConn) openStreamClass(host string, port int, deadline time.Time, class int) (*Stream, error) {
+	return m.openStreamDeadlineClass(host, port, deadline, class)
+}
+
 // openStreamDeadline 同 openStream，但另受调用方总时限约束
 // （DialStream 的 dialStreamTotalTimeout，严-1/严-2）：实际
 // 截止取 openTimeout 与调用方时限的较早者，busy 重试与慢目标
 // 等待都不越过总预算。deadline 零值表示只用 openTimeout。
 func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) (*Stream, error) {
+	return m.openStreamDeadlineClass(host, port, deadline, flowClassInteractive)
+}
+
+func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.Time, class int) (*Stream, error) {
 	reservationHeld := true
 	defer func() {
 		if reservationHeld {
@@ -1355,9 +1543,13 @@ func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) 
 		id := m.allocStreamIDLocked()
 		s := &Stream{
 			mc: m, id: id,
-			recv:     make(chan []byte, streamRecvBufferFrames),
-			openDone: make(chan error, 1),
-			done:     make(chan struct{}),
+			recv:       make(chan []byte, streamRecvBufferFrames),
+			openDone:   make(chan error, 1),
+			done:       make(chan struct{}),
+			host:       host,
+			port:       port,
+			openedAt:   time.Now(),
+			likelyBulk: class == flowClassBulk,
 		}
 		m.streams[id] = s
 		m.mu.Unlock()
@@ -1390,6 +1582,9 @@ func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) 
 			if d := time.Since(openStart); d > slowOpenLogThreshold {
 				stats.openSlow.Add(1)
 				log.Printf("mux: open stream to %s slow: %v (target dial slow, stream slot held)", TargetTag(host, port), d.Round(time.Millisecond))
+			}
+			if s.likelyBulk {
+				s.markBulkOnConn() // Batch B：预判大流立即占 bulk 名额
 			}
 			return s, nil
 		case <-timer.C:
@@ -1682,6 +1877,20 @@ func (p *Pool) refill() {
 		}
 		waitedRecently := !p.lastWait.IsZero() && time.Since(p.lastWait) <= 10*time.Second
 		newSize, newIdleTicks, reason := adaptDecision(p.size, p.minSize, p.maxSize, len(healthy), totalStreams, minStreams, p.idleTicks, waitedRecently, p.serverSlowLocked())
+		// Batch B 缩池下限：池里有大流时不缩到 bulk 连接数 +
+		// 交互预留以下，否则刚扩出的干净连接又被缩掉、来回抖动，
+		// 交互流重新落回 bulk 连接。大流结束后 floor 自然消失。
+		if reason != "" && newSize < p.size && p.cfg != nil && p.cfg.FlowAllocationEnabled() {
+			bulkN := 0
+			for _, mc := range healthy {
+				if mc.isBulkConn() {
+					bulkN++
+				}
+			}
+			if bulkN > 0 && newSize < bulkN+p.cfg.interactiveReserve(p.size) {
+				newSize, reason = p.size, ""
+			}
+		}
 		p.idleTicks = newIdleTicks
 		if reason != "" && newSize != p.size {
 			if newSize < p.size {
@@ -1707,10 +1916,30 @@ func (p *Pool) refill() {
 	// need 按可用连接数算（未超龄、入站未黑洞）：超龄未轮换的与
 	// 黑洞连接 pick 选不中，替代连接要先补上，不等它们退役。
 	usableHealthy := 0
+	cleanHealthy, bulkHealthy := 0, 0
 	for _, mc := range healthy {
 		if !mc.overAge(p.maxAge, now) && !mc.inboundStale(now) {
 			usableHealthy++
+			if mc.isBulkConn() {
+				bulkHealthy++
+			} else {
+				cleanHealthy++
+			}
 		}
+	}
+	// Batch B：干净连接不足预留数且池里有大流时扩池补干净
+	// 连接（上限 pool_max_size，服务端慢时不扩）；反之缩池
+	// 已在上面决策，这里只做扩。空闲缩池的下限保护在 adapt
+	// 决策处（见下方 shrinkFloor 注释逻辑的等价实现：本轮
+	// 若刚缩过且会跌破 bulk+预留，下一轮扩回来会抖动，故
+	// 缩池决策前先算 floor）。
+	if p.cfg != nil && p.cfg.FlowAllocationEnabled() && bulkHealthy > 0 &&
+		cleanHealthy < p.cfg.interactiveReserve(p.size) &&
+		p.size < p.maxSize && usableHealthy >= p.size && !p.serverSlowLocked() {
+		p.size++
+		p.cfg.ensureFlow().poolGrewForClean.Add(1)
+		log.Printf("pool: size -> %d (clean conns %d < reserve %d with %d bulk conn(s), server %s)",
+			p.size, cleanHealthy, p.cfg.interactiveReserve(p.size), bulkHealthy, p.serverName())
 	}
 	need := p.size - usableHealthy
 	// 修正：总连接数（新鲜 + 排水）松上限为 maxSize + size，防止排水连接
@@ -1898,6 +2127,13 @@ func (p *Pool) dialOne() (*MuxConn, int, error) {
 	}
 	start := time.Now()
 	mc, proto, err := dialMuxServer(p.cfg, srv)
+	// Batch B 节点质量：拨号成败与握手耗时。不支持复用
+	// （ErrMuxNotSupported）是协议问题不是节点质量，不记失败。
+	if err == nil {
+		p.cfg.noteNodeDialResult(srv.Name, true, time.Since(start), nil)
+	} else if !errors.Is(err, ErrMuxNotSupported) && !errors.Is(err, ErrTargetConnectFailed) {
+		p.cfg.noteNodeDialResult(srv.Name, false, 0, err)
+	}
 	if err != nil {
 		// v4.5：拨号失败是服务端压力信号，30 秒内不扩池。
 		p.noteDialFail()
@@ -2102,11 +2338,24 @@ func (p *Pool) pick() *MuxConn {
 // pickExcluding 同 pick，但跳过 exclude 里的连接（busy 重试换
 // 连接用，严-1）。exclude 为 nil 时等价 pick。
 func (p *Pool) pickExcluding(exclude map[*MuxConn]bool) *MuxConn {
+	return p.pickForClass(exclude, flowClassInteractive)
+}
+
+// pickForClass 按流类别选连接（Batch B 流分配）：
+//   - 交互流：优先无大流的干净连接（最少负载）；全是 bulk
+//     连接时选大流最少的那条（被迫暴露队头阻塞，计数可见）；
+//   - 预判大流：优先已有 bulk 连接（大流数未达软上限者，
+//     大流最少优先），不去污染干净连接；bulk 连接都满时，
+//     在保留交互预留的前提下新开一条 bulk 连接（落干净连接）；
+//   - 分配关闭：旧行为（最少负载）。
+//
+// 选中即预留 pendingOpens（中-9），语义与 pick 相同。
+func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	var best *MuxConn
-	bestN := -1
+	var usable []*MuxConn
+	cleanCount := 0
 	for _, mc := range p.conns {
 		if mc == nil || mc.isDead() || exclude[mc] {
 			continue
@@ -2117,18 +2366,132 @@ func (p *Pool) pickExcluding(exclude map[*MuxConn]bool) *MuxConn {
 		if mc.overAge(p.maxAge, now) || mc.inboundStale(now) {
 			continue
 		}
-		n := mc.loadCount()
-		if n >= MaxStreamsPerConn {
+		if mc.loadCount() >= MaxStreamsPerConn {
 			continue
 		}
-		if best == nil || n < bestN {
-			best, bestN = mc, n
+		usable = append(usable, mc)
+		if !mc.isBulkConn() {
+			cleanCount++
+		}
+	}
+	if len(usable) == 0 {
+		return nil
+	}
+	leastLoad := func(cands []*MuxConn) *MuxConn {
+		var best *MuxConn
+		bestN := -1
+		for _, mc := range cands {
+			if n := mc.loadCount(); best == nil || n < bestN {
+				best, bestN = mc, n
+			}
+		}
+		return best
+	}
+	leastBulk := func(cands []*MuxConn) *MuxConn {
+		var best *MuxConn
+		bestB, bestN := -1, -1
+		for _, mc := range cands {
+			b, n := int(mc.bulkStreams.Load()), mc.loadCount()
+			if best == nil || b < bestB || (b == bestB && n < bestN) {
+				best, bestB, bestN = mc, b, n
+			}
+		}
+		return best
+	}
+	var clean, bulk []*MuxConn
+	for _, mc := range usable {
+		if mc.isBulkConn() {
+			bulk = append(bulk, mc)
+		} else {
+			clean = append(clean, mc)
+		}
+	}
+	var best *MuxConn
+	switch {
+	case p.cfg == nil || !p.cfg.FlowAllocationEnabled():
+		best = leastLoad(usable)
+	case class == flowClassBulk:
+		capPerConn := p.cfg.bulkMaxStreamsPerConn()
+		var roomy []*MuxConn
+		for _, mc := range bulk {
+			if int(mc.bulkStreams.Load()) < capPerConn {
+				roomy = append(roomy, mc)
+			}
+		}
+		switch {
+		case len(roomy) > 0:
+			best = leastBulk(roomy)
+		case len(clean) > p.cfg.interactiveReserve(p.size):
+			best = leastLoad(clean) // 新开一条 bulk 连接，保留交互预留
+		case len(bulk) > 0:
+			best = leastBulk(bulk) // 软上限可超，不动最后的干净连接
+		default:
+			best = leastLoad(clean)
+		}
+	default: // 交互流
+		if len(clean) > 0 {
+			best = leastLoad(clean)
+		} else {
+			best = leastBulk(bulk)
 		}
 	}
 	if best != nil {
 		best.reservePendingOpen()
 	}
 	return best
+}
+
+// connClassCounts 返回池内（干净连接数，bulk 连接数）——只数
+// pick 能选中的可用连接。供扩池/缩池决策与控制台展示。
+func (p *Pool) connClassCounts() (clean, bulk int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	for _, mc := range p.conns {
+		if mc == nil || mc.isDead() || !mc.drainingAt.IsZero() {
+			continue
+		}
+		if mc.overAge(p.maxAge, now) || mc.inboundStale(now) {
+			continue
+		}
+		if mc.isBulkConn() {
+			bulk++
+		} else {
+			clean++
+		}
+	}
+	return clean, bulk
+}
+
+// bumpSizeForClean 干净连接不足时把目标池大小 +1（Batch B）：
+// 池里有大流、干净连接少于预留数、且未达 pool_max_size、
+// 服务端不慢时才扩。返回是否扩了。扩出的连接由 growOne/refill
+// 拨号补上；空闲后自适应缩池会缩回去（缩池下限见 refill）。
+func (p *Pool) bumpSizeForClean() bool {
+	if p.cfg == nil || !p.cfg.FlowAllocationEnabled() {
+		return false
+	}
+	clean, bulk := p.connClassCounts()
+	if bulk == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.size >= p.maxSize || p.serverSlowLocked() {
+		return false
+	}
+	if clean >= p.cfg.interactiveReserve(p.size) {
+		return false
+	}
+	// 只在池已满员时扩：还没补满目标大小时先补满再说。
+	if p.usableCountLocked() < p.size {
+		return false
+	}
+	p.size++
+	p.cfg.ensureFlow().poolGrewForClean.Add(1)
+	log.Printf("pool: size -> %d (clean conns %d < reserve %d with %d bulk conn(s), server %s)",
+		p.size, clean, p.cfg.interactiveReserve(p.size), bulk, p.serverName())
+	return true
 }
 
 // Close 关闭池及全部连接（只执行一次）。
@@ -2382,6 +2745,10 @@ func dialStreamOnce(cfg *Config, server, host string, port int) (io.ReadWriteClo
 	busyAttempts := 0
 	triedBusy := make(map[*MuxConn]bool)
 	genericFailures := 0
+	// Batch B：建流时预判流类别（大流域名/同 host 历史），
+	// pick 按类别选连接；交互流无干净连接可用时先扩池一次。
+	flowClass := cfg.classifyFlowAtOpen(host)
+	grewForClean := false
 	for {
 		// C-1：池已关闭（切节点/断开丢弃旧池）时立即返回，不再紧循环。
 		if pool.isClosed() {
@@ -2391,13 +2758,52 @@ func dialStreamOnce(cfg *Config, server, host string, port int) (io.ReadWriteClo
 		if time.Now().After(overallDeadline) {
 			return nil, errors.New("mux: dial stream timed out")
 		}
+		// Batch B：交互流且池里一条干净连接都没有（全被大流
+		// 占了）时，先扩池补一条干净连接再落流——等一次握手
+		// （约 1-3 个 RTT）远好于落进 bulk 连接排队几秒。
+		// 只扩一次且受 pool_max_size/服务端慢刹车约束；扩不
+		// 出来（已达上限）照常落 bulk 连接，不卡死。
+		if flowClass == flowClassInteractive && !grewForClean && len(triedBusy) == 0 {
+			if clean, bulk := pool.connClassCounts(); clean == 0 && bulk > 0 {
+				grewForClean = true
+				// 池未填满目标大小时直接补一条（refill 本来也会
+				// 补）；已满员则先 bump 目标大小再补。
+				usable, size := pool.poolState()
+				if usable < size || pool.bumpSizeForClean() {
+					if _, err := pool.growOneWaitDeadline(true, overallDeadline); err == nil {
+						continue // 新干净连接已入池，重拾 pick
+					}
+					// 扩容拨号失败：落回原有路径（pick bulk 连接
+					// 或回落 v2），不因扩池失败丢掉这条流。
+				}
+			}
+		}
 		// 先看池里有没有可用的复用连接（busy 过的连接本轮跳过，严-1）
-		if mc := pool.pickExcluding(triedBusy); mc != nil {
+		if mc := pool.pickForClass(triedBusy, flowClass); mc != nil {
+			wasBulkConn := mc.isBulkConn()
 			openStart := time.Now()
-			s, err := mc.openStreamDeadline(host, port, overallDeadline)
+			s, err := mc.openStreamClass(host, port, overallDeadline, flowClass)
+			// Batch B 节点质量：建流成败/耗时（busy/target-failed
+			// 在 noteNodeOpenResult 内分开记）。
+			cfg.noteNodeOpenResult(mc.serverName, err, time.Since(openStart))
 			if err == nil {
 				// v4.5：建流延迟进 EMA，超 2 秒不扩池。
 				pool.noteLatency(time.Since(openStart))
+				// Batch B 落点计数：交互流落干净/bulk、预判大流
+				// 落 bulk/新连接，控制台可见分配是否生效。
+				if cfg.FlowAllocationEnabled() {
+					f := cfg.ensureFlow()
+					switch {
+					case flowClass == flowClassBulk && wasBulkConn:
+						f.likelyBulkPlaced.Add(1)
+					case flowClass == flowClassBulk:
+						f.likelyBulkNewConn.Add(1)
+					case wasBulkConn:
+						f.interactiveOnBulk.Add(1)
+					default:
+						f.interactiveClean.Add(1)
+					}
+				}
 				return s, nil
 			}
 			switch {
