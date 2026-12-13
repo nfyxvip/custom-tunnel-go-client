@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.22
+自定义加密隧道 - Go 客户端（Windows 版）v4.23
 
 client.yaml 已填好你的真实配置（lax1 / sgtx / sgun / sanfo /
 sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
@@ -14,6 +14,14 @@ sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.23 改了什么（Batch C，服务端已升级 v2.10.0）：
+- 单流条带化：看视频/下载的大流量自动拆到 4 条连接并行传，
+  一条连接丢包卡顿不再拖死整条流；连接中途断了分片自动换
+  其他连接重传。默认开，不用改配置；小流量（网页/API）不
+  受影响。日志里看到 stripe: upgraded width=4 就是已启用。
+- 流控窗口：上行大文件不再容易被服务端队列满断掉。
+- 覆盖 exe 即可，client.yaml 不用改（覆盖前先退出旧客户端）。
 
 v4.22 改了什么（Batch B）：
 - 流分配：看视频/下载的大流量和打开网页的小流量自动分开走
