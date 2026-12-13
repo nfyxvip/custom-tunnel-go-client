@@ -117,22 +117,24 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 	var target io.ReadWriteCloser
 	if route == "direct" {
 		tc, err := tunnel.DialDirect(host, port, timeout)
+		tunnel.NoteDialResult(route, err == nil)
 		if err != nil {
-			log.Printf("[socks] %s:%d direct failed: %v", host, port, err)
+			log.Printf("[socks] %s direct failed: %s", tunnel.TargetTag(host, port), tunnel.DialErrorCategory(err))
 			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
 		target = tc
 	} else {
 		tun, err := tunnel.DialStream(cfg, host, port)
+		tunnel.NoteDialResult(route, err == nil)
 		if err != nil {
-			log.Printf("[socks] %s:%d proxy failed: %v", host, port, err)
+			log.Printf("[socks] %s proxy failed: %s", tunnel.TargetTag(host, port), tunnel.DialErrorCategory(err))
 			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
 		target = tun
 	}
-	log.Printf("[socks] %s:%d via %s", host, port, route)
+	log.Printf("[socks] %s via %s", tunnel.TargetTag(host, port), route) // Batch 4：不记 host:port
 	// 成功回复：VER REP RSV ATYP BND.ADDR BND.PORT
 	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		_ = target.Close()
@@ -163,7 +165,7 @@ func socks5Auth(cfg *tunnel.Config, c net.Conn, br *bufio.Reader) bool {
 		return false
 	}
 	if !checkProxyCreds(cfg, string(user), string(pass)) {
-		log.Printf("[socks] auth failed for user %q from %s", string(user), c.RemoteAddr())
+		log.Printf("[socks] auth failed from %s", c.RemoteAddr()) // Batch 4：不记用户名
 		_, _ = c.Write([]byte{0x01, 0x01})
 		return false
 	}

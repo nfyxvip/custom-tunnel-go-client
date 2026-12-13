@@ -50,10 +50,13 @@ const (
 	// （链路丢包/坏帧）不会误杀整条连接上的全部流。
 	maxConsecutiveBadFrames = 32
 	// streamRecvBufferFrames 每条流的下行接收缓冲（帧数）。
-	// 服务端下行帧已改小到 8KB 量级，16 帧只够约 128KB 在途，
-	// readLoop 容易被慢读流顶住投递超时；64 帧约 512KB，与旧
-	// 16 帧 × 32KB 的字节上限相同，不放大单流内存上限。
-	// 上行帧大小（RelayChunk）不变。
+	// Batch 4 评估（64→16？）：服务端下行帧现 16000B，64 帧=约 1MB/流，
+	// 16 帧=约 256KB/流。队列只在本地读者（Relay→浏览器 socket）跟不上
+	// 时才填充；256KB 在 190Mbps 下约 10ms 缓冲，够吸收 goroutine 调度
+	// 抖动，理论上 16 帧可降慢读场景的排队延迟与内存上限。但用户尚在
+	// 做节点基线复测（参数冻结约定），且 16 帧让 readLoop 更早被单条
+	// 慢流顶住、连累同连接其他流（投递超时才 RESET）。本批保持 64，
+	// 基线测完后建议 A/B 16 与 64 再定。
 	streamRecvBufferFrames = 64
 )
 
@@ -883,17 +886,17 @@ func (m *MuxConn) writeFrameDeadline(typ byte, streamID uint32, body []byte, dea
 	if !deadline.IsZero() && time.Now().After(deadline) {
 		return errStreamDeadline
 	}
+	codec, cerr := m.tc.c2sCodec() // Batch 4：缓存 AEAD，零密钥拷贝
+	if cerr != nil {
+		return cerr
+	}
 	var fr []byte
 	var err error
-	// L-3（v4.12）：每帧用的会话密钥副本写完即清，不留在内存里。
-	key := m.tc.keyC2SCopy()
 	if m.proto == 4 {
-		fr, err = BuildMuxFrameV4(key, typ, streamID, body)
+		fr, err = codec.buildMuxV4(typ, streamID, body)
 	} else {
-		payload := BuildMuxPayload(typ, streamID, body)
-		fr, err = BuildDataFrame(key, payload)
+		fr, err = codec.buildMuxV3(typ, streamID, body)
 	}
-	zeroBytes(key)
 	if err != nil {
 		return err
 	}
@@ -968,10 +971,12 @@ var fallbackDialSem = make(chan struct{}, fallbackDialMaxConcurrency)
 // 底层错误、v2only/池满时可为 nil）：回落是慢路径/异常路径，没有
 // 日志时用户只看到“慢”，无从分辨是池满、退避还是节点不支持复用。
 func dialTunnelFallback(cfg *Config, host string, port int, deadline time.Time, reason string, cause error) (*TunnelConn, error) {
+	stats.fallback.Add(1)
+	// Batch 4：日志不记目标 host:port（浏览历史），用匿名标签关联。
 	if cause != nil {
-		log.Printf("mux: falling back to v2 single-conn for %s:%d (reason=%s): %v", host, port, reason, cause)
+		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s): %v", TargetTag(host, port), reason, cause)
 	} else {
-		log.Printf("mux: falling back to v2 single-conn for %s:%d (reason=%s)", host, port, reason)
+		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s)", TargetTag(host, port), reason)
 	}
 	select {
 	case fallbackDialSem <- struct{}{}:
@@ -1053,18 +1058,19 @@ func (m *MuxConn) readLoop() {
 		var id uint32
 		var body []byte
 		var err error
-		// L-3（v4.12）：每帧用的会话密钥副本读完即清，不留在内存里。
-		key := m.tc.keyS2CCopy()
+		codec, cerr := m.tc.s2cCodec() // Batch 4：缓存 AEAD
+		if cerr != nil {
+			return
+		}
 		if m.proto == 4 {
-			typ, id, body, err = ReadMuxFrameV4(m.tc.br, key)
+			typ, id, body, err = codec.readMuxV4(m.tc.br)
 		} else {
 			var payload []byte
-			payload, err = ReadDataFrame(m.tc.br, key)
+			payload, err = codec.readData(m.tc.br, false)
 			if err == nil {
 				typ, id, body, err = ParseMuxPayload(payload)
 				if err != nil {
 					// 载荷已解密、只是格式畸形：帧已消费，按坏帧丢弃。
-					zeroBytes(key)
 					if badFrame(err) {
 						continue
 					}
@@ -1072,7 +1078,6 @@ func (m *MuxConn) readLoop() {
 				}
 			}
 		}
-		zeroBytes(key)
 		if err != nil {
 			if errors.Is(err, errFrameCorrupt) && badFrame(err) {
 				continue
@@ -1253,6 +1258,24 @@ func (m *MuxConn) Close() error {
 	return nil
 }
 
+// allocStreamIDLocked 分配下一个流 ID（调用方持 m.mu）。Batch 4
+// 回绕守卫：跳过 0（PING 保留）与仍在 streams 表里的 ID——nextID
+//
+//	uint32 回绕（单连接 42 亿条流，轮换下实际不可达）时不与存活流
+//
+// 撞 ID。表上限 64，循环至多多走 65 步。
+func (m *MuxConn) allocStreamIDLocked() uint32 {
+	for {
+		m.nextID++
+		if m.nextID == 0 {
+			continue
+		}
+		if _, inUse := m.streams[m.nextID]; !inUse {
+			return m.nextID
+		}
+	}
+}
+
 // openStream 开一条流：分配流 ID、发 OPEN、等 OPEN-ACK 或 RESET。
 // 总时限 openTimeout（30 秒，与服务端目标拨号时限对齐，严-2）；
 // 首个尝试占 openAckRetryTimeout（20 秒）大头窗口，超时未收到
@@ -1299,7 +1322,7 @@ func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) 
 	for attempt := 1; ; attempt++ {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			log.Printf("mux: open stream to %s:%d timed out after %v (slow target holding a stream slot)", host, port, time.Since(openStart).Round(time.Millisecond))
+			log.Printf("mux: open stream to %s timed out after %v (slow target holding a stream slot)", TargetTag(host, port), time.Since(openStart).Round(time.Millisecond))
 			return nil, errOpenTimeout
 		}
 		m.mu.Lock()
@@ -1307,8 +1330,7 @@ func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) 
 			m.mu.Unlock()
 			return nil, errTooManyStreams
 		}
-		m.nextID++
-		id := m.nextID
+		id := m.allocStreamIDLocked()
 		s := &Stream{
 			mc: m, id: id,
 			recv:     make(chan []byte, streamRecvBufferFrames),
@@ -1344,7 +1366,8 @@ func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) 
 				return nil, err
 			}
 			if d := time.Since(openStart); d > slowOpenLogThreshold {
-				log.Printf("mux: open stream to %s:%d slow: %v (target dial slow, stream slot held)", host, port, d.Round(time.Millisecond))
+				stats.openSlow.Add(1)
+				log.Printf("mux: open stream to %s slow: %v (target dial slow, stream slot held)", TargetTag(host, port), d.Round(time.Millisecond))
 			}
 			return s, nil
 		case <-timer.C:
@@ -1356,10 +1379,10 @@ func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) 
 			s.fail(errors.New("mux: open stream attempt timed out"))
 			go func() { _ = m.writeFrame(FrameReset, id, nil) }()
 			if attempt >= openMaxAttempts || time.Until(deadline) <= 0 {
-				log.Printf("mux: open stream to %s:%d timed out after %v (slow target holding a stream slot)", host, port, time.Since(openStart).Round(time.Millisecond))
+				log.Printf("mux: open stream to %s timed out after %v (slow target holding a stream slot)", TargetTag(host, port), time.Since(openStart).Round(time.Millisecond))
 				return nil, errOpenTimeout
 			}
-			log.Printf("mux: open stream to %s:%d no OPEN-ACK within %v, retrying with new stream id (attempt %d/%d, server %s)", host, port, attemptWait.Round(time.Millisecond), attempt+1, openMaxAttempts, m.serverName)
+			log.Printf("mux: open stream to %s no OPEN-ACK within %v, retrying with new stream id (attempt %d/%d, server %s)", TargetTag(host, port), attemptWait.Round(time.Millisecond), attempt+1, openMaxAttempts, m.serverName)
 			wait *= 2
 		case <-m.done:
 			timer.Stop()
@@ -2135,6 +2158,55 @@ func busyBackoffDelay(failures int, jitter float64) time.Duration {
 // 故障有限次重试。全部受 dialStreamTotalTimeout 总预算约束，
 // OPEN 与扩容等待都以总时限为界。
 func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
+	host = NormalizeTargetHost(host)
+	if err := validateTargetPort(port); err != nil {
+		return nil, err
+	}
+	if IsIPv6Literal(host) {
+		stats.ipv6Rejected.Add(1)
+		return nil, ErrIPv6TargetUnsupported
+	}
+	start := time.Now()
+	conn, err := dialStreamOnce(cfg, host, port)
+	// 首试耗时已很长（服务端拨号超时类）说明目标大概率真不可达，
+	// 不再叠加一轮 DoH+OPEN 把失败拖到分钟级；快速 RESET 才重试。
+	if err == nil || !errors.Is(err, ErrTargetConnectFailed) || !IsDomainHost(host) ||
+		time.Since(start) > 5*time.Second {
+		return conn, err
+	}
+	// Batch 4 IPv6/RESET 回落：域名目标被服务端 RESET（目标连不上）时，
+	// 可能是服务端解析只拿到 AAAA/解析失败/本地 DNS 污染。客户端用
+	// DoH（加密、已有缓存与熔断）查 A 记录，拿到 IPv4 后以 IP 字面量
+	// 重试一次 OPEN——服务端仍做私网封禁校验，TLS SNI 在浏览器侧
+	// 不受影响。DoH 无 A 记录或重试仍失败则返回原始错误。
+	// 纯 IPv6 字面量无域名可查，上面已快速失败（不静默直连，见
+	// ErrIPv6TargetUnsupported 注释）。
+	if cfg.geoip == nil {
+		return nil, err
+	}
+	ips, derr := cfg.geoip.resolveIPs(host)
+	if derr != nil {
+		return nil, err
+	}
+	for _, ip := range ips {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			continue
+		}
+		stats.dohRetry.Add(1)
+		log.Printf("mux: open %s reset by server, retrying via DoH-resolved IPv4 %s", TargetTag(host, port), TargetTag(ip4.String(), port))
+		conn, rerr := dialStreamOnce(cfg, ip4.String(), port)
+		if rerr == nil {
+			stats.dohRetryOK.Add(1)
+			return conn, nil
+		}
+		return nil, err // 重试失败：报原始 RESET，不掩盖首因
+	}
+	return nil, err
+}
+
+// dialStreamOnce DialStream 的单次实现（不含 DoH IPv4 重试）。
+func dialStreamOnce(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
 	pool := cfg.Pool()
 	// MUX-5：已知当前节点不支持 v3 且重试期未到，直接走 v2，
 	// 不再每次先拨一次复用连接（TCP+uTLS+认证）再回落。
@@ -2187,8 +2259,9 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 				if d := time.Until(overallDeadline); delay > d {
 					delay = d
 				}
-				log.Printf("mux: open stream to %s:%d busy on server %s, retrying on another connection in %v (attempt %d/%d)",
-					host, port, mc.serverName, delay.Round(time.Millisecond), busyAttempts+1, busyOpenMaxAttempts)
+				stats.busyRetry.Add(1)
+				log.Printf("mux: open stream to %s busy on server %s, retrying on another connection in %v (attempt %d/%d)",
+					TargetTag(host, port), mc.serverName, delay.Round(time.Millisecond), busyAttempts+1, busyOpenMaxAttempts)
 				if delay > 0 {
 					select {
 					case <-time.After(delay):

@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.16
+自定义加密隧道 - Go 客户端（Windows 版）v4.19
 
 client.yaml 已填好你的真实配置（sgun / sanfo / sanfo-native /
 cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
@@ -13,6 +13,21 @@ cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.19 改了什么（重要：控制台打开方式变了）：
+- 控制台 token 不再打印进启动日志，也不再用 ?token= 参数。
+  启动后，client.yaml 同目录会生成 .tunnel-console-url.txt，
+  里面是一行带 #token= 的完整链接；打开这个文件、复制链接到
+  浏览器，就能切线路/开关系统代理。文件退出时自动删除，
+  token 每次启动都换新，旧标签页失效是正常的，重新复制即可。
+  旧版说明里“用启动日志里那行链接打开”已作废。
+  直接打开 http://127.0.0.1:10810 不带 token 会被拒。
+- 域名尾点（example.com.）自动规范化；IPv6 目标失败时自动
+  改查 IPv4 重试；日志里的目标改成匿名标识，不记域名明文。
+- ca_file 相对路径按 client.yaml 所在目录找，从任何目录启动
+  都能找到同目录的 cacert.pem。
+- 上行分片改 16000 字节，与服务端下行对齐；其余用法不变，
+  client.yaml 不用改，覆盖 exe 即可（覆盖前先退出旧客户端）。
 
 v4.16 改了什么：
 - 优化了点 X 关命令行窗口后系统代理恢复的速度（v4.15 能恢复，但要等
@@ -77,8 +92,9 @@ v4.13 改了什么：
 tunnel-client.exe -config client.yaml
 看到 SOCKS5 / HTTP 代理开始监听，就说明跑起来了。
 要停掉，按 Ctrl+C，或者直接点 X 关窗口；两种都会恢复系统代理。
-3. 控制台（Web 界面）：客户端启动后，用浏览器打开
-http://127.0.0.1:10810，就能看到当前线路、点按钮切换线路
+3. 控制台（Web 界面）：客户端启动后，打开 client.yaml 同目录的
+.tunnel-console-url.txt，复制里面的链接到浏览器（token 在链接里，
+不在日志里），就能看到当前线路、点按钮切换线路
 （sgun / sanfo / sanfo-native / cloudcone / lsj33，
 不用重启客户端，新连接立即走新线路）、
 开关系统代理、测试当前线路的出口 IP。
@@ -108,4 +124,5 @@ DNS 策略：直连的目标用本机系统 DNS 解析；走隧道的目标把�
 由服务端解析，本地不解析（不泄漏、不污染）。
 - default_action：都不匹配时的默认动作，proxy（走隧道）或 direct（直连）。
 - system_proxy：true 开启 Windows 系统代理自动设置，false 不碰系统设置。
-  不管这里是 true 还是 false，控制台（http://127.0.0.1:10810）都能随时开关。
+  不管这里是 true 还是 false，控制台（链接在 .tunnel-console-url.txt）
+  都能随时开关。

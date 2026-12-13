@@ -11,7 +11,9 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +53,15 @@ type Server struct {
 	CAFile string `yaml:"ca_file"` // 可选：为空时用顶层 ca_file
 
 	psk []byte `yaml:"-"`
+
+	// TLS 配置缓存（Batch 4）：ca_file 旧实现每拨号读文件+建 CertPool，
+	// 池扩容/回落突发时重复 IO 与解析。按 (verifyPeer, caFile) 缓存模板，
+	// 每次返回浅拷贝（uTLS 可能改写配置字段，不能共享同一指针）。
+	// ca_file 内容变更需重启客户端生效（自定义 CA 轮换罕见，可接受）。
+	tlsMu           *sync.Mutex // 指针：Server 会被值拷贝（normalizeServer），拷贝须共享同一把锁
+	tlsCached       *utls.Config
+	tlsCachedVerify bool
+	tlsCachedCA     string
 }
 
 // Config 客户端配置。
@@ -355,6 +366,21 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if !cfg.VerifyPeer {
 		log.Printf("WARNING: verify_peer is false, TLS certificate verification is disabled; only use this for local self-signed testing")
 	}
+	// Batch 4：ca_file 相对路径按配置文件所在目录解析，不按进程 cwd——
+	// 从快捷方式/服务方式启动时 cwd 不确定，旧行为会找不到 cacert.pem。
+	if abs, err := filepath.Abs(path); err == nil {
+		dir := filepath.Dir(abs)
+		resolveCA := func(ca string) string {
+			if ca == "" || filepath.IsAbs(ca) {
+				return ca
+			}
+			return filepath.Join(dir, ca)
+		}
+		cfg.CAFile = resolveCA(cfg.CAFile)
+		for i := range cfg.Servers {
+			cfg.Servers[i].CAFile = resolveCA(cfg.Servers[i].CAFile)
+		}
+	}
 	cfg.mu = &sync.RWMutex{}
 	cfg.poolMu = &sync.Mutex{}
 	if cfg.SOCKSListen == "" && cfg.HTTPListen == "" {
@@ -397,10 +423,18 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		return nil, errors.New("geoip_doh must use https://")
 	}
 	cfg.geoip = newGeoIPResolver(cfg.GeoIPDoH)
-	if cfg.DialTimeoutSec <= 0 {
+	// Batch 4 配置校验：时限负数/离谱大值直接报错（拼写错误不再静默
+	// 变成默认或挂死拨号）；0 仍表示用默认值。
+	if cfg.DialTimeoutSec < 0 || cfg.DialTimeoutSec > 600 {
+		return nil, errors.New("dial_timeout_sec must be 0 (default) or 1-600")
+	}
+	if cfg.SetupTimeoutSec < 0 || cfg.SetupTimeoutSec > 600 {
+		return nil, errors.New("setup_timeout_sec must be 0 (default) or 1-600")
+	}
+	if cfg.DialTimeoutSec == 0 {
 		cfg.DialTimeoutSec = 10
 	}
-	if cfg.SetupTimeoutSec <= 0 {
+	if cfg.SetupTimeoutSec == 0 {
 		cfg.SetupTimeoutSec = 30
 	}
 	if cfg.ConsoleListen == "" {
@@ -456,11 +490,59 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if cfg.ProxyAuth == "" {
 		authNote = " and the proxy has NO authentication (set proxy_auth to require user:pass)"
 	}
+	// Batch 4：监听地址格式校验（host:port、端口 1-65535）——旧实现
+	// 配错要等 net.Listen 报错才发现，且控制台监听失败只打日志不退出。
+	if err := validateListenAddr("socks_listen", cfg.SOCKSListen, false); err != nil {
+		return nil, err
+	}
+	if err := validateListenAddr("http_listen", cfg.HTTPListen, false); err != nil {
+		return nil, err
+	}
+	if err := validateListenAddr("console_listen", cfg.ConsoleListen, true); err != nil {
+		return nil, err
+	}
 	warnListenAddr("socks", cfg.SOCKSListen, authNote)
 	warnListenAddr("http", cfg.HTTPListen, authNote)
 	warnListenAddr("console", cfg.ConsoleListen, " (console still requires its token)")
 	cfg.failover = true
+	logGeoDataVersion() // Batch 4：geo 数据版本/过期提醒（每进程一次）
 	return &cfg, nil
+}
+
+// validateListenAddr 校验监听地址格式（Batch 4）：空表示不启用
+// （console 另允许 "off"）；其余须为 host:port，端口 1-65535，
+// host 为空（全网监听）、IP 字面量或合法主机名。
+func validateListenAddr(field, addr string, allowOff bool) error {
+	if addr == "" || (allowOff && addr == "off") {
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s %q: want host:port: %v", field, addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("%s %q: port must be 1-65535", field, addr)
+	}
+	if host == "" || net.ParseIP(host) != nil {
+		return nil
+	}
+	if len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") ||
+		strings.ContainsAny(host, " /\\:@[]") {
+		return fmt.Errorf("%s %q: invalid listen host", field, addr)
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return fmt.Errorf("%s %q: invalid listen host", field, addr)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return fmt.Errorf("%s %q: invalid listen host", field, addr)
+			}
+		}
+	}
+	return nil
 }
 
 // warnListenAddr 监听地址非回环时打醒目警告（H-15，中-21 补全）：
@@ -589,8 +671,17 @@ func (c *Config) resolveServers(serverName string) error {
 // normalizeServer 补默认值并解码 PSK：端口默认 8443，key_id 默认 "main"，
 // ca_file 为空时用顶层 ca_file；psk_hex 必须是 64 个 hex 字符。
 func (c *Config) normalizeServer(s Server) (*Server, error) {
+	// Batch 4：节点 host 归一（去空白/尾随点/小写，SNI 与拨号一致）
+	// 并校验格式；端口 0 用默认、其余须 1-65535。
+	s.Host = NormalizeTargetHost(s.Host)
+	if s.Host == "" || (net.ParseIP(s.Host) == nil && strings.ContainsAny(s.Host, " /\\:@")) {
+		return nil, fmt.Errorf("servers: invalid host %q for %s", s.Host, s.Name)
+	}
 	if s.Port == 0 {
 		s.Port = 8443
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		return nil, fmt.Errorf("servers: port must be 1-65535 for %s", s.Name)
 	}
 	if s.KeyID == "" {
 		s.KeyID = "main"
@@ -615,6 +706,9 @@ func (c *Config) normalizeServer(s Server) (*Server, error) {
 		return nil, fmt.Errorf("psk_hex for key_id %q is weak (all zero, repeated byte, low entropy or periodic pattern); generate one with: openssl rand -hex 32", s.KeyID)
 	}
 	s.psk = psk
+	if s.tlsMu == nil {
+		s.tlsMu = &sync.Mutex{}
+	}
 	return &s, nil
 }
 
@@ -668,16 +762,24 @@ func (c *Config) TLSConfig() (*utls.Config, error) {
 
 // tlsConfig 按本节点生成 TLS 客户端配置：ServerName 用本节点的 host，
 // CA 用本节点的 ca_file（为空时用系统根证书）。
+// Batch 4：模板缓存——ca_file 只读一次、CertPool 只建一次；每次返回
+// 浅拷贝，uTLS 对配置的改写不污染缓存。缓存键 (verifyPeer, caFile)。
 func (s *Server) tlsConfig(verifyPeer bool) (*utls.Config, error) {
+	if s.tlsMu == nil { // 手工构造的 Server（测试）兜底；生产路径 normalizeServer 已初始化
+		s.tlsMu = &sync.Mutex{}
+	}
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	if s.tlsCached != nil && s.tlsCachedVerify == verifyPeer && s.tlsCachedCA == s.CAFile {
+		return s.tlsCached.Clone(), nil
+	}
 	t := &utls.Config{
 		ServerName: s.Host,
 		MinVersion: utls.VersionTLS12,
 	}
 	if !verifyPeer {
 		t.InsecureSkipVerify = true
-		return t, nil
-	}
-	if s.CAFile != "" {
+	} else if s.CAFile != "" {
 		pem, err := os.ReadFile(s.CAFile)
 		if err != nil {
 			return nil, err
@@ -688,5 +790,6 @@ func (s *Server) tlsConfig(verifyPeer bool) (*utls.Config, error) {
 		}
 		t.RootCAs = pool
 	}
-	return t, nil
+	s.tlsCached, s.tlsCachedVerify, s.tlsCachedCA = t, verifyPeer, s.CAFile
+	return t.Clone(), nil
 }

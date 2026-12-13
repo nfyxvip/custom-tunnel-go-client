@@ -77,13 +77,24 @@
 
 <script>
 let state = { active: "", servers: [], proxyEnabled: false, proxySupported: true };
-// H-4（v4.11）：token 不再由服务端内嵌进页面，改从打开页面时带的 ?token= 参数里读。
-// 未带 token 时页面打不开（服务端 GET / 直接 403），须用启动日志里打印的控制台链接打开。
-const CONSOLE_TOKEN = new URLSearchParams(location.search).get('token') || '';
+// Batch 4：token 经 URL fragment（#token=…）传入——fragment 不发给
+// 服务端、不进 Referer。读到后存 sessionStorage 并立刻抹掉地址栏；
+// 刷新页面靠 sessionStorage。旧 ?token= 书签兼容迁移后同样抹掉。
+function readConsoleToken() {
+  const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const query = new URLSearchParams(location.search);
+  const t = hash.get('token') || query.get('token') || sessionStorage.getItem('consoleToken') || '';
+  if (t) {
+    sessionStorage.setItem('consoleToken', t);
+    history.replaceState(null, '', location.pathname);
+  }
+  return t;
+}
+const CONSOLE_TOKEN = readConsoleToken();
 
 async function refresh() {
   if (!CONSOLE_TOKEN) {
-    document.getElementById('nodeMsg').textContent = '未带控制台 token：请用启动日志里打印的控制台链接（带 ?token= 参数）打开本页。';
+    document.getElementById('nodeMsg').textContent = '未带控制台 token：请用客户端目录下 .tunnel-console-url.txt 文件里的链接打开本页。';
     document.getElementById('nodeMsg').className = 'msg err';
     return;
   }

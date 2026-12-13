@@ -18,7 +18,9 @@ import (
 // 先用 DoH 解析（有缓存），DoH 失败/超时时该规则视为不匹配，落到下一条
 // 规则/默认动作，绝不阻塞连接。
 func (c *Config) Route(host string) string {
-	h := strings.ToLower(strings.TrimSpace(host))
+	// Batch 4：尾随点归一化——example.com. 与 example.com 是同一目标，
+	// 不归一则绕过 *.example.com / geosite / geoip 全部规则落默认动作。
+	h := NormalizeTargetHost(host)
 	for _, r := range c.Rules {
 		if cc, ok := parseGeoSitePattern(r.Pattern); ok {
 			if c.matchGeoSite(cc, h) {
@@ -105,8 +107,8 @@ func (c *Config) matchGeoIP(cc, host string) bool {
 // matchPattern 判断 pattern 是否匹配 host（域名比较不区分大小写）。
 // pattern 形式：精确域名、"*.example.com"、".example.com"、CIDR。
 func matchPattern(pattern, host string) bool {
-	p := strings.ToLower(strings.TrimSpace(pattern))
-	h := strings.ToLower(strings.TrimSpace(host))
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(pattern)), ".")
+	h := NormalizeTargetHost(host)
 	if p == "" {
 		return false
 	}

@@ -103,7 +103,7 @@ func parseGeositeData(data []byte) ([]string, []string, []*regexp.Regexp) {
 // host 应已小写；这里再做一次小写与去空白，调用方直接传原始 host 也安全。
 // IP 字面量一律返回 false（GeoSite 只匹配域名）。
 func MatchGeositeCN(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
 	if h == "" || net.ParseIP(h) != nil {
 		return false
 	}

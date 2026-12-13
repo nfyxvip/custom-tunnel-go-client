@@ -536,8 +536,9 @@ func TestStreamRecvBufferFrames(t *testing.T) {
 	if streamRecvBufferFrames != 64 {
 		t.Fatalf("streamRecvBufferFrames = %d, want 64", streamRecvBufferFrames)
 	}
-	if RelayChunk != 32768 {
-		t.Fatalf("RelayChunk = %d, want 32768 (uplink frame size unchanged)", RelayChunk)
+	// Batch 4：上行帧 32768→16000，与服务端下行同口径落单个 TLS 记录。
+	if RelayChunk != 16000 {
+		t.Fatalf("RelayChunk = %d, want 16000 (Batch 4 uplink TLS-record fit)", RelayChunk)
 	}
 	if maxConsecutiveBadFrames != 32 {
 		t.Fatalf("maxConsecutiveBadFrames = %d, want 32 (align server H-6)", maxConsecutiveBadFrames)

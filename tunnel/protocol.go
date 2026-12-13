@@ -32,6 +32,7 @@ package tunnel
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
@@ -51,7 +52,7 @@ const (
 	AuthWindowSec = 120   // 认证时间戳允许偏差（秒），与服务端一致
 	MaxFrameLen   = 65535 // 数据帧最大长度（u16）
 	minFrameLen   = 24 + 16 + 2
-	RelayChunk    = 32768 // 转发时单帧最大载荷（留足填充+tag 空间，帧总长 < 65535）
+	RelayChunk    = 16000 // 转发时单帧最大载荷（Batch 4：32KB→16000，与服务端下行 downlinkChunk 同口径，整帧落在一个 TLS 记录内；帧长只是发送端分块，u16 长度头不变，旧服务端照常接收）
 )
 
 // zeroBytes 把字节切片清零（审计 v3 CRY-1：密钥材料用完即清，
@@ -256,24 +257,19 @@ func BuildAuthPacket(psk []byte, keyID, host string, port, proto int) (packet, a
 }
 
 // buildPaddedPlaintext 把载荷包成带随机填充的明文：[u16 填充长度][0-255 字节随机填充][载荷]。
+// Batch 4 后热路径走 frameCodec.buildFrame 单缓冲原地构建，本函数只留给
+// 兼容/测试路径；随机填充与 nonce 合并为一次 rand.Read（见 buildFrame）。
 func buildPaddedPlaintext(payload []byte) ([]byte, error) {
-	var b [1]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	var rnd [1 + 255]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, err
 	}
-	padLen := int(b[0]) // 0-255
-	var pad []byte
-	if padLen > 0 {
-		pad = make([]byte, padLen)
-		if _, err := rand.Read(pad); err != nil {
-			return nil, err
-		}
-	}
+	padLen := int(rnd[0]) // 0-255
 	pt := make([]byte, 0, 2+padLen+len(payload))
 	var tmp [2]byte
 	binary.BigEndian.PutUint16(tmp[:], uint16(padLen))
 	pt = append(pt, tmp[:]...)
-	pt = append(pt, pad...)
+	pt = append(pt, rnd[1:1+padLen]...)
 	pt = append(pt, payload...)
 	return pt, nil
 }
@@ -290,79 +286,175 @@ func unpadPlaintext(pt []byte) ([]byte, error) {
 	return pt[2+padLen:], nil
 }
 
+// frameCodec 一条会话密钥的帧编解码器（Batch 4 性能）：AEAD 对象只建一次
+// 并缓存（旧实现每帧 chacha20poly1305.NewX + 密钥拷贝），帧构建单缓冲
+// 原地加密、nonce+填充长度+填充一次 rand.Read 取齐。线格式与旧实现
+// 逐字节同构（随机填充长度分布不变），新旧端互通。
+// 并发安全：AEAD 的 Seal/Open 本身并发安全；codec 被 Close 摘除后
+// 在途帧仍持有引用、正常完成，不与清零竞态（见 TunnelConn.Close）。
+type frameCodec struct {
+	aead cipher.AEAD
+}
+
+func newFrameCodec(key []byte) (*frameCodec, error) {
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return nil, err
+	}
+	return &frameCodec{aead: aead}, nil
+}
+
+// aadKind 帧构建时 AAD 的取法。
+type aadKind int
+
+const (
+	aadNone        aadKind = iota // v2/v3：无 AAD
+	aadFrameLen                   // v4 单连接：AAD = 2 字节 totalLen
+	aadOuterHeader                // v4 复用：AAD = 5 字节明文流头
+)
+
+// buildFrame 单缓冲构建一帧：[u16 totalLen][24B nonce][outerHeader][密文]，
+// 明文 = [u16 padLen][padding][innerPrefix][body]，原地 Seal 进同一缓冲。
+// outerHeader 为 v4 复用帧的明文流头（其余帧 nil）；innerPrefix 为 v3
+// 复用帧在明文内的流头（其余帧 nil）。M-5：帧长 ≤65535 校验在分配前做
+// （按实际 padLen 算，超了返回错误，不静默截断）。
+func (c *frameCodec) buildFrame(outerHeader, innerPrefix, body []byte, aad aadKind) ([]byte, error) {
+	// 一次 rand 取齐 nonce(24) + padLen(1) + 填充(≤255)：旧实现每帧
+	// 2-3 次 crypto/rand（每次一次 getrandom 系统调用）。
+	var rnd [24 + 1 + 255]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return nil, err
+	}
+	padLen := int(rnd[24])
+	ptLen := 2 + padLen + len(innerPrefix) + len(body)
+	totalLen := 24 + len(outerHeader) + ptLen + 16 // 16 = Poly1305 tag
+	if totalLen > MaxFrameLen {
+		return nil, errors.New("frame too long")
+	}
+	out := make([]byte, 2+totalLen)
+	binary.BigEndian.PutUint16(out[:2], uint16(totalLen))
+	copy(out[2:26], rnd[:24]) // nonce
+	copy(out[26:], outerHeader)
+	ctOff := 26 + len(outerHeader)
+	pt := out[ctOff : ctOff+ptLen]
+	binary.BigEndian.PutUint16(pt[:2], uint16(padLen))
+	copy(pt[2:], rnd[25:25+padLen])
+	copy(pt[2+padLen:], innerPrefix)
+	copy(pt[2+padLen+len(innerPrefix):], body)
+	var aadBytes []byte
+	switch aad {
+	case aadFrameLen:
+		aadBytes = out[:2]
+	case aadOuterHeader:
+		aadBytes = out[26:ctOff]
+	}
+	// 原地加密：Seal 把密文写回明文所在区域（dst 前缀 + 明文区），
+	// 结果恰好填满 out，不再分配密文/拼接缓冲。
+	return c.aead.Seal(out[:ctOff], out[2:26], pt, aadBytes), nil
+}
+
+// buildData v2 单连接帧（无 AAD）。
+func (c *frameCodec) buildData(payload []byte) ([]byte, error) {
+	return c.buildFrame(nil, nil, payload, aadNone)
+}
+
+// buildDataV4 v4 单连接帧（AAD = totalLen）。
+func (c *frameCodec) buildDataV4(payload []byte) ([]byte, error) {
+	return c.buildFrame(nil, nil, payload, aadFrameLen)
+}
+
+// buildMuxV4 v4 复用帧（流头明文在密文外做 AAD）。
+func (c *frameCodec) buildMuxV4(typ byte, streamID uint32, body []byte) ([]byte, error) {
+	var header [5]byte
+	header[0] = typ
+	binary.BigEndian.PutUint32(header[1:], streamID)
+	return c.buildFrame(header[:], nil, body, aadOuterHeader)
+}
+
+// buildMuxV3 v3 复用帧（流头在明文内，无 AAD）：省掉旧路径先拼
+// BuildMuxPayload 再整段拷贝进明文的一次分配+拷贝。
+func (c *frameCodec) buildMuxV3(typ byte, streamID uint32, body []byte) ([]byte, error) {
+	var header [5]byte
+	header[0] = typ
+	binary.BigEndian.PutUint32(header[1:], streamID)
+	return c.buildFrame(nil, header[:], body, aadNone)
+}
+
+// openFrame 原地解密一帧帧体（body = [24B nonce][其余]，ctOff 为密文在
+// body 内的偏移），返回去填充后的载荷（body 的子切片，容量已钳住）。
+// 解密/去填充失败包 errFrameCorrupt（帧已完整消费，可只丢弃该帧续读）。
+// Batch 4：不再拷贝载荷再清零明文——载荷本身就是要上交的明文，
+// 填充区留在同一分配里但不可经返回切片触及（cap 钳制）。
+func (c *frameCodec) openFrame(body []byte, ctOff int, aad []byte) ([]byte, error) {
+	// Open 原地解密：返回值含 ctOff 字节前缀（nonce/流头），明文在其后。
+	opened, err := c.aead.Open(body[:ctOff], body[:24], body[ctOff:], aad)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
+	}
+	pt := opened[ctOff:]
+	payload, err := unpadPlaintext(pt)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
+	}
+	return payload[:len(payload):len(payload)], nil
+}
+
+// readData 读一个 v2（v4=false）或 v4 单连接数据帧并解密。
+func (c *frameCodec) readData(r io.Reader, v4 bool) ([]byte, error) {
+	lenb, body, err := readRawFrame(r)
+	if err != nil {
+		return nil, err
+	}
+	if v4 {
+		return c.openFrame(body, 24, lenb[:])
+	}
+	return c.openFrame(body, 24, nil)
+}
+
+// readMuxV4 读一个 v4 复用帧并解密（AAD = 5 字节明文流头）。
+func (c *frameCodec) readMuxV4(r io.Reader) (typ byte, streamID uint32, body []byte, err error) {
+	_, raw, err := readRawFrame(r)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	if len(raw) < 24+5 {
+		return 0, 0, nil, fmt.Errorf("%w: mux v4 frame too short", errFrameCorrupt)
+	}
+	header := raw[24 : 24+5]
+	typ, streamID = header[0], binary.BigEndian.Uint32(header[1:5])
+	body, err = c.openFrame(raw, 24+5, header)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return typ, streamID, body, nil
+}
+
 // BuildDataFrame 生成一个带随机填充的数据帧（与服务端一致）。
-// M-5：入口校验帧长 ≤65535，超了返回错误（u16 长度字段装不下，静默截断会损坏帧）。
+// 兼容入口：每调用建一次 codec；热路径请用 TunnelConn 缓存的 codec。
 func BuildDataFrame(key, payload []byte) ([]byte, error) {
-	pt, err := buildPaddedPlaintext(payload)
+	c, err := newFrameCodec(key)
 	if err != nil {
 		return nil, err
 	}
-	nonce, ct, err := aeadEncrypt(key, pt)
-	if err != nil {
-		return nil, err
-	}
-	bodyLen := 24 + len(ct)
-	if bodyLen > MaxFrameLen {
-		return nil, errors.New("frame too long")
-	}
-	out := make([]byte, 0, 2+bodyLen)
-	out = append(out, byte(bodyLen>>8), byte(bodyLen))
-	out = append(out, nonce...)
-	out = append(out, ct...)
-	return out, nil
+	return c.buildData(payload)
 }
 
-// BuildDataFrameV4 生成 v4 单连接数据帧：[u16 totalLen][24B nonce][密文]，
-// AAD = 2 字节大端 totalLen（帧头那两个字节）。M-5：帧长 ≤65535 校验同上。
+// BuildDataFrameV4 生成 v4 单连接数据帧（AAD = 2 字节 totalLen）。兼容入口，同上。
 func BuildDataFrameV4(key, payload []byte) ([]byte, error) {
-	pt, err := buildPaddedPlaintext(payload)
+	c, err := newFrameCodec(key)
 	if err != nil {
 		return nil, err
 	}
-	// 密文长度 = 明文长度 + 16（Poly1305 tag）；totalLen 在加密前即可算出。
-	totalLen := 24 + len(pt) + 16
-	if totalLen > MaxFrameLen {
-		return nil, errors.New("frame too long")
-	}
-	var aad [2]byte
-	binary.BigEndian.PutUint16(aad[:], uint16(totalLen))
-	nonce, ct, err := aeadEncryptAAD(key, pt, aad[:])
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, 0, 2+totalLen)
-	out = append(out, aad[:]...)
-	out = append(out, nonce...)
-	out = append(out, ct...)
-	return out, nil
+	return c.buildDataV4(payload)
 }
 
-// BuildMuxFrameV4 生成 v4 复用帧：[u16 totalLen][24B nonce][5B 流头（明文）][密文]，
-// totalLen = 24+5+len(密文)；AAD = 这 5 字节流头（类型 u8 + 流 ID u32 BE）。
-// 明文 = [u16 padLen][padding][body]，body 里不再含流头。
-// M-5：帧长 ≤65535 校验。
+// BuildMuxFrameV4 生成 v4 复用帧（AAD = 5 字节流头）。兼容入口，同上。
 func BuildMuxFrameV4(key []byte, typ byte, streamID uint32, body []byte) ([]byte, error) {
-	pt, err := buildPaddedPlaintext(body)
+	c, err := newFrameCodec(key)
 	if err != nil {
 		return nil, err
 	}
-	totalLen := 24 + 5 + len(pt) + 16
-	if totalLen > MaxFrameLen {
-		return nil, errors.New("frame too long")
-	}
-	header := BuildMuxPayload(typ, streamID, nil) // 恰好 5 字节流头
-	nonce, ct, err := aeadEncryptAAD(key, pt, header)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, 0, 2+totalLen)
-	var lenb [2]byte
-	binary.BigEndian.PutUint16(lenb[:], uint16(totalLen))
-	out = append(out, lenb[:]...)
-	out = append(out, nonce...)
-	out = append(out, header...)
-	out = append(out, ct...)
-	return out, nil
+	return c.buildMuxV4(typ, streamID, body)
 }
 
 // errFrameCorrupt 帧损坏（解密失败或去填充失败）：帧本身已按长度头完整
@@ -389,79 +481,33 @@ func readRawFrame(r io.Reader) (lenb [2]byte, body []byte, err error) {
 }
 
 // ReadDataFrame 从流中读一个完整数据帧并解密，返回载荷（可能为空）。
-// 解密/去填充失败返回包 errFrameCorrupt 的错误（帧已完整消费，可续读）；
-// 长度非法或 IO 错误返回普通错误（帧边界已丢，须断连接）。
+// 兼容入口；热路径用 TunnelConn 缓存的 codec（见 frameCodec.readData）。
 func ReadDataFrame(r io.Reader, key []byte) ([]byte, error) {
-	_, body, err := readRawFrame(r)
+	c, err := newFrameCodec(key)
 	if err != nil {
 		return nil, err
 	}
-	pt, err := aeadDecrypt(key, body[:24], body[24:])
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
-	}
-	// L-3（v4.12）：解密明文用完即清。payload 是 pt 的子切片，先拷贝再清零。
-	payload, err := unpadPlaintext(pt)
-	if err != nil {
-		zeroBytes(pt)
-		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
-	}
-	out := append([]byte(nil), payload...)
-	zeroBytes(pt)
-	return out, nil
+	return c.readData(r, false)
 }
 
 // ReadDataFrameV4 从流中读一个 v4 单连接数据帧并解密（AAD = 2 字节 totalLen）。
-// 解密/去填充失败返回包 errFrameCorrupt 的错误（帧已完整消费，可只丢弃
-// 该帧续读，连续坏帧超限才断连接，见 TunnelConn.Read）；长度非法或
-// IO 错误返回普通错误（帧边界已丢，须断连接）。
+// 兼容入口，同上。
 func ReadDataFrameV4(r io.Reader, key []byte) ([]byte, error) {
-	lenb, body, err := readRawFrame(r)
+	c, err := newFrameCodec(key)
 	if err != nil {
 		return nil, err
 	}
-	pt, err := aeadDecryptAAD(key, body[:24], body[24:], lenb[:])
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
-	}
-	// L-3（v4.12）：解密明文用完即清（payload 是 pt 的子切片，先拷贝再清零）。
-	payload, err := unpadPlaintext(pt)
-	if err != nil {
-		zeroBytes(pt)
-		return nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
-	}
-	out := append([]byte(nil), payload...)
-	zeroBytes(pt)
-	return out, nil
+	return c.readData(r, true)
 }
 
 // ReadMuxFrameV4 从流中读一个 v4 复用帧并解密（AAD = 5 字节明文流头），
-// 返回帧类型、流 ID 与帧体。解密/去填充失败返回包 errFrameCorrupt 的
-// 错误（帧已完整消费，调用方只丢弃该帧续读，连续坏帧超限才断连接，
-// 见 MuxConn.readLoop）；长度非法或 IO 错误返回普通错误（须断连接）。
+// 返回帧类型、流 ID 与帧体。兼容入口，同上。
 func ReadMuxFrameV4(r io.Reader, key []byte) (typ byte, streamID uint32, body []byte, err error) {
-	lenb, raw, err := readRawFrame(r)
+	c, err := newFrameCodec(key)
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	_ = lenb
-	if len(raw) < 24+5 {
-		return 0, 0, nil, fmt.Errorf("%w: mux v4 frame too short", errFrameCorrupt)
-	}
-	header := raw[24 : 24+5]
-	pt, err := aeadDecryptAAD(key, raw[:24], raw[24+5:], header)
-	if err != nil {
-		return 0, 0, nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
-	}
-	payload, err := unpadPlaintext(pt)
-	if err != nil {
-		zeroBytes(pt)
-		return 0, 0, nil, fmt.Errorf("%w: %v", errFrameCorrupt, err)
-	}
-	// L-3（v4.12）：解密明文用完即清（payload 是 pt 的子切片，先拷贝再清零）。
-	out := append([]byte(nil), payload...)
-	zeroBytes(pt)
-	return header[0], binary.BigEndian.Uint32(header[1:5]), out, nil
+	return c.readMuxV4(r)
 }
 
 // readFirstFrame 读握手后的第一帧（READY 或 ERROR）：

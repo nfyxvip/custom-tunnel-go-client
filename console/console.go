@@ -34,11 +34,14 @@ type Server struct {
 	addr     string
 	start    time.Time
 	shutdown func() // main 传入的优雅退出函数（恢复系统代理后退出进程）
-	// token 本进程随机生成的控制台 token（CON-1）：所有改状态的 POST
-	// 都要带 X-Console-Token 头；打开页面要带启动日志里打印的
-	// ?token= 参数（H-4，v4.11：token 不再内嵌进页面，未鉴权的
-	// GET / 拿不到它）。启动时 main 会把含 token 的链接打印一次到日志。
-	// H-14：GET /api/status、/api/test 也要带 token（见 requireAuth）。
+	// token 本进程随机生成的控制台 token（CON-1）：所有 /api/* 都要
+	// 带 X-Console-Token 头（H-14）。Batch 4：token 不再走 ?token=
+	// 查询参数（会进浏览器历史/Referer/服务端日志），也不打印进启动
+	// 日志（旧日志行还有格式串 bug 把 token 以 EXTRA 形式漏出）；
+	// 改走 URL fragment（#token=…，浏览器不发给服务端），main 把含
+	// fragment 的链接写进配置文件同目录的 .tunnel-console-url.txt
+	// （0600），日志只打文件路径。页面 JS 从 fragment 读 token 存
+	// sessionStorage 后立刻抹掉地址栏 fragment。
 	token string
 	// testMu/testHits：/api/test 的速率限制状态（L-24），按客户端 IP 计。
 	testMu   sync.Mutex
@@ -54,7 +57,7 @@ func New(cfg *tunnel.Config, pm *proxy.Manager, addr string, shutdown func()) *S
 	return &Server{cfg: cfg, pm: pm, addr: addr, start: time.Now(), shutdown: shutdown, token: hex.EncodeToString(b[:])}
 }
 
-// Token 返回本进程的控制台 token（main 启动时打印一次到日志）。
+// Token 返回本进程的控制台 token（main 写进控制台链接文件，不进日志）。
 func (s *Server) Token() string { return s.token }
 
 // Serve 启动控制台 HTTP 服务（阻塞到出错）。
@@ -146,32 +149,17 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// H-4（v4.11）：GET / 也要鉴权——旧页面未鉴权且把 token 内嵌在 HTML 里，
-	// 本机任意进程（console_listen 配成 0.0.0.0 时局域网任意主机）取一次
-	// 页面就拿到 token，/api/* 的鉴权形同虚设。现在 token 不再注入页面：
-	// 打开页面须带启动日志里打印的 ?token= 参数（或 X-Console-Token 头），
-	// 页面 JS 从 URL 里读 token 再调接口；未带/带错一律 403，且响应里
-	// 不含 token。
-	if !s.checkIndexToken(r) {
-		http.Error(w, "forbidden: bad console token", http.StatusForbidden)
-		return
-	}
+	// Batch 4：GET / 不再鉴权——页面本身不含 token 与任何状态数据
+	// （状态/操作全走带 X-Console-Token 的 /api/*），token 经 URL
+	// fragment 传递、服务端根本看不到，无从在这一层校验。未带
+	// fragment 打开页面只能看到空壳，JS 会提示用链接文件里的地址。
+	// 旧 ?token= 查询参数不再被服务端接受（JS 会迁移并抹掉，兼容
+	// 旧书签）；响应加 no-store/no-referrer，防缓存与 Referer 泄漏。
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(indexHTML)
-}
-
-// checkIndexToken 校验 GET / 的 token：?token= 查询参数或
-// X-Console-Token 头，任一与本进程 token 常量时间比对通过即可。
-// 不校验 Origin：浏览器首次导航不带 Origin/Referer，token 本身就是鉴权。
-func (s *Server) checkIndexToken(r *http.Request) bool {
-	got := r.URL.Query().Get("token")
-	if got == "" {
-		got = r.Header.Get("X-Console-Token")
-	}
-	if len(got) != len(s.token) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
 }
 
 type statusResp struct {
@@ -181,12 +169,17 @@ type statusResp struct {
 	ProxySupported bool     `json:"proxySupported"`
 	Uptime         string   `json:"uptime"`
 	ConsoleAddr    string   `json:"consoleAddr"`
+	// Batch 4：拨号计数器（日志匿名化后的可观测性）与 geo 数据版本。
+	DialStats      tunnel.DialStatsSnapshot `json:"dialStats"`
+	GeoIPVersion   string                   `json:"geoipVersion"`
+	GeositeVersion string                   `json:"geositeVersion"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) {
 		return
 	}
+	geoipVer, geositeVer := tunnel.GeoDataVersions()
 	writeJSON(w, statusResp{
 		Active:         s.cfg.ActiveServerName(),
 		Servers:        s.cfg.ServerNames(),
@@ -194,6 +187,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ProxySupported: s.pm.IsSupported(),
 		Uptime:         time.Since(s.start).Round(time.Second).String(),
 		ConsoleAddr:    s.addr,
+		DialStats:      tunnel.DialStats(),
+		GeoIPVersion:   geoipVer,
+		GeositeVersion: geositeVer,
 	})
 }
 

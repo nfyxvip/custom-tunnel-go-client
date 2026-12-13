@@ -14,6 +14,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -21,13 +22,18 @@ import (
 
 // TunnelConn 一条已建立的隧道连接。
 type TunnelConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	keyMu   sync.RWMutex // 保护 keyC2S/keyS2C：Close 清零时与读写帧并发（M-24）
-	keyC2S  []byte       // 客户端->服务端
-	keyS2C  []byte       // 服务端->客户端
-	proto   int          // 帧协议版本：单连接回落恒 0（v2 无 AAD 帧）；复用连接的 tc 记 READY 的 3/4，帧格式以 MuxConn.proto 为准
-	pending []byte       // 上一帧解密后还没读完的载荷
+	conn   net.Conn
+	br     *bufio.Reader
+	keyMu  sync.RWMutex // 保护 keyC2S/keyS2C：Close 清零时与读写帧并发（M-24）
+	keyC2S []byte       // 客户端->服务端
+	keyS2C []byte       // 服务端->客户端
+	// Batch 4：AEAD codec 缓存（每方向一个，懒建）。旧实现每帧拷贝
+	// 密钥 + 新建 AEAD；现在帧热路径零拷贝。Close 时摘除引用，
+	// 在途帧持有自己的引用正常完成，不与密钥清零竞态。
+	codecC2S atomic.Pointer[frameCodec]
+	codecS2C atomic.Pointer[frameCodec]
+	proto    int    // 帧协议版本：单连接回落恒 0（v2 无 AAD 帧）；复用连接的 tc 记 READY 的 3/4，帧格式以 MuxConn.proto 为准
+	pending  []byte // 上一帧解密后还没读完的载荷
 	// 坏帧降级计数（只由 Read 的调用方 goroutine 访问，与 pending 同理）：
 	// 连续坏帧数与上次坏帧日志时刻，好帧清零。
 	badFrames  int
@@ -49,6 +55,14 @@ var ErrTargetConnectFailed = errors.New("server: target connect failed")
 // Read 返回解密后的载荷。背压靠阻塞写天然实现：对端慢，写就堵住，
 // 快的一方随即停下来，内存不会无限增长（PHP 版曾因此爆内存）。
 func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
+	host = NormalizeTargetHost(host)
+	if err := validateTargetPort(port); err != nil {
+		return nil, err
+	}
+	if IsIPv6Literal(host) {
+		stats.ipv6Rejected.Add(1)
+		return nil, ErrIPv6TargetUnsupported
+	}
 	servers := cfg.ServersSnapshot()
 	// L-22：取首节点前判空（Config 被绕开 LoadConfig 手工构造且列表为空时
 	// 直接取 [0] 会 panic），返回明确错误。
@@ -165,23 +179,48 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: 0, Host: host, Port: port}, nil
 }
 
-// keyC2SCopy/keyS2CCopy 返回会话密钥的一份副本（每帧加密/解密前取一份）：
-// Close 清零的是存储的那份，与在途帧用的副本不共享底层数组，
-// 读写与 Close 并发时不产生数据竞争（M-24 的清零不能反过来制造竞态）。
-func (t *TunnelConn) keyC2SCopy() []byte {
-	t.keyMu.RLock()
-	defer t.keyMu.RUnlock()
-	out := make([]byte, len(t.keyC2S))
-	copy(out, t.keyC2S)
-	return out
+// c2sCodec/s2cCodec 返回本连接缓存的帧 codec（懒建，Batch 4）。
+// 手工构造的 TunnelConn（测试只填 keyC2S/keyS2C）同样可用；
+// Close 已清零密钥时返回错误。建 codec 与 Close 清零同持 keyMu 写锁，
+// 不会读到清了一半的密钥。
+func (t *TunnelConn) c2sCodec() (*frameCodec, error) {
+	if c := t.codecC2S.Load(); c != nil {
+		return c, nil
+	}
+	t.keyMu.Lock()
+	defer t.keyMu.Unlock()
+	if c := t.codecC2S.Load(); c != nil {
+		return c, nil
+	}
+	if len(t.keyC2S) == 0 {
+		return nil, errors.New("tunnel: connection closed")
+	}
+	c, err := newFrameCodec(t.keyC2S)
+	if err != nil {
+		return nil, err
+	}
+	t.codecC2S.Store(c)
+	return c, nil
 }
 
-func (t *TunnelConn) keyS2CCopy() []byte {
-	t.keyMu.RLock()
-	defer t.keyMu.RUnlock()
-	out := make([]byte, len(t.keyS2C))
-	copy(out, t.keyS2C)
-	return out
+func (t *TunnelConn) s2cCodec() (*frameCodec, error) {
+	if c := t.codecS2C.Load(); c != nil {
+		return c, nil
+	}
+	t.keyMu.Lock()
+	defer t.keyMu.Unlock()
+	if c := t.codecS2C.Load(); c != nil {
+		return c, nil
+	}
+	if len(t.keyS2C) == 0 {
+		return nil, errors.New("tunnel: connection closed")
+	}
+	c, err := newFrameCodec(t.keyS2C)
+	if err != nil {
+		return nil, err
+	}
+	t.codecS2C.Store(c)
+	return c, nil
 }
 
 // Read 返回解密后的载荷。上一帧没读完时先返回剩余部分。
@@ -191,16 +230,11 @@ func (t *TunnelConn) keyS2CCopy() []byte {
 // 错误时帧边界已丢，仍直接报错。
 func (t *TunnelConn) Read(p []byte) (int, error) {
 	for len(t.pending) == 0 {
-		var payload []byte
-		var err error
-		// L-3（v4.12）：每帧用的会话密钥副本读完即清，不留在内存里。
-		key := t.keyS2CCopy()
-		if t.proto == 4 {
-			payload, err = ReadDataFrameV4(t.br, key)
-		} else {
-			payload, err = ReadDataFrame(t.br, key)
+		codec, cerr := t.s2cCodec()
+		if cerr != nil {
+			return 0, cerr
 		}
-		zeroBytes(key)
+		payload, err := codec.readData(t.br, t.proto == 4)
 		if err != nil {
 			if errors.Is(err, errFrameCorrupt) {
 				t.badFrames++
@@ -236,16 +270,17 @@ func (t *TunnelConn) Write(p []byte) (int, error) {
 		if n > RelayChunk {
 			n = RelayChunk
 		}
+		codec, cerr := t.c2sCodec()
+		if cerr != nil {
+			return total, cerr
+		}
 		var fr []byte
 		var err error
-		// L-3（v4.12）：每帧用的会话密钥副本写完即清，不留在内存里。
-		key := t.keyC2SCopy()
 		if t.proto == 4 {
-			fr, err = BuildDataFrameV4(key, p[:n])
+			fr, err = codec.buildDataV4(p[:n])
 		} else {
-			fr, err = BuildDataFrame(key, p[:n])
+			fr, err = codec.buildData(p[:n])
 		}
-		zeroBytes(key)
 		if err != nil {
 			return total, err
 		}
@@ -264,6 +299,10 @@ func (t *TunnelConn) Write(p []byte) (int, error) {
 // Close 关闭连接。M-24：先 zeroBytes 两把会话密钥（持写锁，只清存储的那份，
 // 在途帧用的副本不受影响、不产生竞态）再关连接。
 func (t *TunnelConn) Close() error {
+	// Batch 4：先摘 codec 引用（在途帧持有引用自行完成，AEAD 内部
+	// 密钥副本随 codec 被 GC 回收），再清零存储的会话密钥。
+	t.codecC2S.Store(nil)
+	t.codecS2C.Store(nil)
 	t.keyMu.Lock()
 	zeroBytes(t.keyC2S)
 	zeroBytes(t.keyS2C)
@@ -290,6 +329,10 @@ var directDialSem = make(chan struct{}, DefaultDirectDialConcurrency)
 
 // DialDirect 直连目标（走本机系统 DNS 解析域名）。
 func DialDirect(host string, port int, timeout time.Duration) (net.Conn, error) {
+	host = NormalizeTargetHost(host) // 尾随点/映射形式归一；纯 IPv6 直连照常支持
+	if err := validateTargetPort(port); err != nil {
+		return nil, err
+	}
 	select {
 	case directDialSem <- struct{}{}:
 		defer func() { <-directDialSem }()
@@ -307,8 +350,15 @@ func DialDirect(host string, port int, timeout time.Duration) (net.Conn, error) 
 	return c, nil
 }
 
+// relayBufPool Relay 转发缓冲池（Batch 4）：16KB 与 RelayChunk 对齐，
+// 一次 Read 恰好一帧，不再 32KB 切两帧串行等写完；池化复用免反复分配。
+var relayBufPool = sync.Pool{New: func() any {
+	b := make([]byte, RelayChunk)
+	return &b
+}}
+
 // Relay 双向转发 a <-> b（任意一侧是原始连接或隧道连接）。
-// 每方向一个 goroutine + 32KB 缓冲；写阻塞即背压，内存有界。
+// 每方向一个 goroutine + 16KB 池化缓冲；写阻塞即背压，内存有界。
 // 一方向结束就关闭两端，另一方向随即退出。
 func Relay(a, b io.ReadWriteCloser) {
 	done := make(chan struct{}, 2)
@@ -322,7 +372,9 @@ func Relay(a, b io.ReadWriteCloser) {
 			}
 			done <- struct{}{}
 		}()
-		_, _ = io.Copy(dst, src)
+		bufp := relayBufPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(dst, src, *bufp)
+		relayBufPool.Put(bufp)
 	}
 	go copyOne(a, b)
 	go copyOne(b, a)

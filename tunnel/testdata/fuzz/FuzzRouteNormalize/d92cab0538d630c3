@@ -1,0 +1,2 @@
+go test fuzz v1
+string("wxa.abaaaa\xa7\xdab\xe9\x83a.aa .")

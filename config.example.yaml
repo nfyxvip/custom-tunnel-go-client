@@ -13,7 +13,7 @@
 # 例如：tunnel-client.exe -config client.yaml -server friend-vps
 servers:
   - name: "sgun"                   # 节点名（自己起，唯一）
-    host: "sgun.655343.xyz"        # 最快节点（原生 v2.8.4，:8443）
+    host: "sgun.655343.xyz"        # 最快节点（native，:8443）
     port: 8443
     # 预共享密钥：32 字节随机数，hex 编码（64 个 hex 字符）。
     # 生成方法：openssl rand -hex 32
@@ -23,18 +23,18 @@ servers:
     key_id: "main2"
     # ca_file: "cacert.pem"         # 本节点用的 CA 包；为空时用下面的全局 ca_file
   - name: "sanfo"                   # 节点名（自己起，唯一）
-    host: "sanfo.655343.xyz"        # 隧道域名（朋友 VPS，Docker 部署的 v3.0.6，2026-12-01）
+    host: "sanfo.655343.xyz"        # 隧道域名（朋友 VPS，Docker 线，勿与 native 混淆）
     port: 443                       # 隧道端口（Docker 的 Nginx 在 443 终止 TLS）
     psk_hex: "PASTE_SANFO_64_HEX_CHARS_HERE"
     key_id: "main2"
   - name: "sanfo-native"
-    host: "sanfo.655343.xyz"        # 同一台 VPS 的原生 v2.8.4（:8443）
+    host: "sanfo.655343.xyz"        # 同一台 VPS 的 native（:8443）
     port: 8443
     psk_hex: "PASTE_SANFO_NATIVE_64_HEX_CHARS_HERE"
     key_id: "main2"
   - name: "cloudcone"
     host: "cca2.655343.xyz"         # 隧道域名（cca1 现为 decoy，不要用）
-    port: 8443                      # 隧道端口（原生 v2.8.4，:8443；旧的 443/Nginx 已拆除）
+    port: 8443                      # 隧道端口（native，:8443；旧的 443/Nginx 已拆除）
     psk_hex: "PASTE_CLOUDCONE_64_HEX_CHARS_HERE"
     key_id: "main2"
   - name: "lsj33"
@@ -59,6 +59,7 @@ http_listen: "127.0.0.1:10809"
 # ---- TLS 验证 ----
 # true：验证服务端证书。ca_file 指定时用该 CA 包（随客户端附带的 cacert.pem），
 # 为空时用系统根证书。false：不验证（仅本地自签证书测试用）。
+# ca_file 相对路径按本配置文件所在目录解析（v4.19），与启动工作目录无关。
 verify_peer: true
 ca_file: "cacert.pem"
 
@@ -199,9 +200,10 @@ system_proxy: false
 # proxy_auth: "user:pass"
 
 # ---- 本地控制台（Web 界面）----
-# 浏览器打开 http://127.0.0.1:10810，就能点按钮切换线路、开关系统代理、
-# 测试当前线路连通性，不用重启客户端。只监听本机，不对外暴露。
-# 设为 "off" 可关闭控制台。
+# 启动后打开本配置文件同目录的 .tunnel-console-url.txt，复制里面的
+# 链接（含 #token=，v4.19 起 token 不进日志/查询参数）到浏览器，
+# 就能点按钮切换线路、开关系统代理、测试当前线路连通性，不用重启
+# 客户端。只监听本机，不对外暴露。设为 "off" 可关闭控制台。
 console_listen: "127.0.0.1:10810"
 
 # ---- 超时（秒）----

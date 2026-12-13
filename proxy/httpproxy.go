@@ -76,6 +76,12 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 		return
 	}
 	method, target, version := parts[0], parts[1], parts[2]
+	// Batch 4：请求行基本校验（方法 token、HTTP 版本），畸形直接断开，
+	// 不把垃圾转发给上游。
+	if !isValidMethodToken(method) || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+		_, _ = fmt.Fprintf(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
+		return
+	}
 
 	timeout := time.Duration(cfg.DialTimeoutSec) * time.Second
 
@@ -97,6 +103,12 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 		if l == "" {
 			break
 		}
+		// Batch 4：拒绝 obs-fold 续行（行首空白）与无冒号的畸形头行，
+		// 防请求走私式的头解析分歧。
+		if l[0] == ' ' || l[0] == '\t' || !strings.Contains(l, ":") {
+			_, _ = fmt.Fprintf(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
+			return
+		}
 		headerTotal += len(l)
 		headers = append(headers, l)
 		if name, val, ok := strings.Cut(l, ":"); ok && strings.EqualFold(strings.TrimSpace(name), "Proxy-Authorization") {
@@ -117,17 +129,19 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 			return
 		}
 		port, err := strconv.Atoi(portStr)
-		if err != nil {
+		if err != nil || port < 1 || port > 65535 {
+			_, _ = fmt.Fprintf(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
 			return
 		}
 		up, route, err := dialByRoute(cfg, host, port, timeout)
+		tunnel.NoteDialResult(route, err == nil)
 		if err != nil {
-			log.Printf("[http] CONNECT %s:%d via %s failed: %v", host, port, route, err)
+			log.Printf("[http] CONNECT %s via %s failed: %s", tunnel.TargetTag(host, port), route, tunnel.DialErrorCategory(err))
 			_, _ = fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 			return
 		}
 		defer up.Close()
-		log.Printf("[http] CONNECT %s:%d via %s", host, port, route)
+		log.Printf("[http] CONNECT %s via %s", tunnel.TargetTag(host, port), route)
 		if _, err := fmt.Fprintf(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
@@ -138,28 +152,32 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 
 	// ---- 明文 HTTP：TARGET 是绝对 URI，如 http://example.com:8080/path?q=1 ----
 	u, err := url.Parse(target)
-	if err != nil || u.Host == "" {
+	// Batch 4：明文分支只接受 http:// 绝对 URI；https:// 绝对形式
+	// （无 CONNECT）会把明文发到 443，必须拒绝而不是照常转发。
+	if err != nil || u.Host == "" || !strings.EqualFold(u.Scheme, "http") {
 		_, _ = fmt.Fprintf(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
 		return
 	}
 	host := u.Hostname()
 	port := 80
 	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err == nil {
-			port = n
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			_, _ = fmt.Fprintf(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
+			return
 		}
-	} else if strings.EqualFold(u.Scheme, "https") {
-		port = 443
+		port = n
 	}
 	up, route, err := dialByRoute(cfg, host, port, timeout)
+	tunnel.NoteDialResult(route, err == nil)
 	if err != nil {
-		log.Printf("[http] %s %s:%d via %s failed: %v", method, host, port, route, err)
+		log.Printf("[http] %s %s via %s failed: %s", method, tunnel.TargetTag(host, port), route, tunnel.DialErrorCategory(err))
 		_, _ = fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return
 	}
 	defer up.Close()
-	// M-7（v4.12）：日志只记方法与 host:port，不记完整请求目标（含查询串）。
-	log.Printf("[http] %s %s:%d via %s", method, host, port, route)
+	// Batch 4：日志不记 host:port（浏览历史），只记方法+匿名标签+路由。
+	log.Printf("[http] %s %s via %s", method, tunnel.TargetTag(host, port), route)
 
 	// 改写请求行：绝对 URI -> origin-form（path + query），其余头原样转发。
 	path := u.RequestURI()
@@ -168,15 +186,7 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	}
 	var sb strings.Builder
 	sb.WriteString(method + " " + path + " " + version + "\r\n")
-	for _, h := range headers {
-		// Proxy-Connection 不是标准头，去掉；Proxy-Authorization 也去掉（L-21）：
-		// 明文 HTTP 分支不能把浏览器填的代理凭据原样发给目标站。
-		if strings.HasPrefix(strings.ToLower(h), "proxy-connection:") {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(h), "proxy-authorization:") {
-			continue
-		}
+	for _, h := range stripHopByHopHeaders(headers) {
 		sb.WriteString(h + "\r\n")
 	}
 	sb.WriteString("\r\n")
@@ -186,6 +196,82 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 	// 之后双向转发：请求体（br 里可能已缓冲一部分）-> 上游；响应 -> 浏览器
 	_ = c.SetReadDeadline(time.Time{})
 	tunnel.Relay(&bufConn{Conn: c, br: br}, up)
+}
+
+// hopByHopHeaders 逐跳头（RFC 9110 §7.6.1）：只对本跳连接有意义，
+// 代理转发时必须剥离。Transfer-Encoding 不在此列：本代理是原始字节
+// 转发、不解 chunk，剥掉会让源站无法解析请求体分块；TE 只声明
+// trailers 接受能力，剥离无害。Upgrade 同理保留——剥掉会破坏
+// WebSocket 等协议升级（且 Connection: Upgrade 一并保留时才成立，
+// 见 stripHopByHopHeaders 的例外）。
+var hopByHopHeaders = map[string]bool{
+	"connection":          true,
+	"proxy-connection":    true,
+	"keep-alive":          true,
+	"proxy-authorization": true, // L-21：代理凭据不能发给目标站
+	"proxy-authenticate":  true,
+	"te":                  true,
+	"trailer":             true,
+}
+
+// stripHopByHopHeaders 剥离逐跳头，包括 Connection 头里点名的头
+// （如 "Connection: X-Foo" 时 X-Foo 一并剥离）。例外：Connection
+// 点名 Upgrade 且请求带 Upgrade 头时（WebSocket 握手），两者保留，
+// 否则升级被破坏；其余 Connection 点名头照常剥离。
+func stripHopByHopHeaders(headers []string) []string {
+	named := map[string]bool{}
+	hasUpgrade := false
+	for _, h := range headers {
+		name, val, ok := strings.Cut(h, ":")
+		if !ok {
+			continue
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "upgrade" {
+			hasUpgrade = true
+		}
+		if name == "connection" || name == "proxy-connection" {
+			for _, tok := range strings.Split(val, ",") {
+				if tok = strings.ToLower(strings.TrimSpace(tok)); tok != "" {
+					named[tok] = true
+				}
+			}
+		}
+	}
+	keepUpgrade := hasUpgrade && named["upgrade"]
+	out := headers[:0:0]
+	for _, h := range headers {
+		name, _, ok := strings.Cut(h, ":")
+		if !ok {
+			continue
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if keepUpgrade && (name == "upgrade" || name == "connection") {
+			out = append(out, h)
+			continue
+		}
+		if hopByHopHeaders[name] || named[name] {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// isValidMethodToken 方法须为 RFC 9110 token（大写字母为主，容忍
+// 常见扩展方法的连字符等字符）。
+func isValidMethodToken(m string) bool {
+	if m == "" || len(m) > 32 {
+		return false
+	}
+	for i := 0; i < len(m); i++ {
+		c := m[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))) {
+			return false
+		}
+	}
+	return true
 }
 
 // dialByRoute 按分流规则拨号，返回上游连接与路由动作。

@@ -616,7 +616,11 @@ func TestOpenStreamSlowLog(t *testing.T) {
 		t.Fatalf("openStream: %v", err)
 	}
 	defer s.Close()
-	if !strings.Contains(buf.String(), "slow.example.com") || !strings.Contains(buf.String(), "slow") {
-		t.Fatalf("slow-open log = %q, want target + slow", buf.String())
+	// Batch 4：日志不再记目标 host（浏览历史），只记匿名标签 + slow。
+	if strings.Contains(buf.String(), "slow.example.com") {
+		t.Fatalf("slow-open log leaks target host: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), TargetTag("slow.example.com", 443)) || !strings.Contains(buf.String(), "slow") {
+		t.Fatalf("slow-open log = %q, want anonymized target tag + slow", buf.String())
 	}
 }

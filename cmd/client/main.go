@@ -43,6 +43,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -103,10 +104,14 @@ func main() {
 	// 注意：shutdown 只在正常 Go 线程里执行（main goroutine、
 	// 信号 goroutine、控制台处理 goroutine）。
 	var shutdownOnce sync.Once
+	var consoleURLPath string // 控制台链接文件（Batch 4），退出时删除
 	shutdown := func() {
 		shutdownOnce.Do(func() {
 			start := time.Now()
 			log.Printf("shutting down...")
+			if consoleURLPath != "" {
+				_ = os.Remove(consoleURLPath) // os.Exit 不跑 defer，显式删
+			}
 			pm.Disable()
 			log.Printf("shutdown complete in %v", time.Since(start).Round(time.Millisecond))
 			os.Exit(0)
@@ -157,10 +162,20 @@ func main() {
 				log.Printf("console: %v", err)
 			}
 		}()
-		// H-4（v4.11）：控制台 token 不再内嵌进页面，打开页面须带它——
-		// 启动日志里只打印这一次含 token 的完整链接（浏览器打开直接可用；
-		// curl 等外部调用也可从这里取）。不带 token 的 GET / 直接 403。
-		log.Printf("console: open http://%s/?token=%s in your browser to switch servers and toggle the system proxy", cfg.ConsoleListen, cs.Token())
+		// Batch 4：token 不进日志、不走 ?token= 查询参数。含
+		// #token= fragment 的链接写进配置文件同目录的
+		// .tunnel-console-url.txt（0600，退出时删除，token 每进程
+		// 随机、旧文件随即失效），日志只打路径。用户打开该文件
+		// 复制链接到浏览器即可切线路/开关系统代理。
+		urlPath := filepath.Join(filepath.Dir(*cfgPath), ".tunnel-console-url.txt")
+		consoleURLPath = urlPath
+		link := "http://" + cfg.ConsoleListen + "/#token=" + cs.Token() + "\n"
+		if err := os.WriteFile(urlPath, []byte(link), 0o600); err != nil {
+			log.Printf("console: write console url file failed: %v (console at http://%s/, token unavailable)", err, cfg.ConsoleListen)
+		} else {
+			_ = os.Chmod(urlPath, 0o600) // 文件已存在时 WriteFile 不改权限，显式收紧
+			log.Printf("console: open the link in %s to switch servers and toggle the system proxy (token is in that file, not in this log)", urlPath)
+		}
 	}
 
 	// 代理服务：跑在 goroutine 里，出错时把错误发给 main goroutine，

@@ -1,7 +1,15 @@
 # 自定义加密隧道 - Go 客户端（协议 v2）-muse
 
-Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
+Go 版隧道客户端（Windows + Linux）。当前版本 **v4.19**（2026-12-13，
+审计第四批，配服务端 v2.9.0）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
 **协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
+
+> **v4.19 控制台打开方式变了（重要）**：控制台 token 不再打印进启动
+> 日志，也不再走 `?token=` 查询参数。启动后，含 `#token=` fragment 的
+> 完整链接写在配置文件同目录的 **`.tunnel-console-url.txt`**（权限
+> 0600，退出时自动删除，token 每进程随机）。打开该文件、复制链接到
+> 浏览器即可切线路/开关系统代理。旧的 `?token=` 书签会自动迁移到
+> 新方式；直接打开 `http://127.0.0.1:10810` 不带 token 会被拒。
 
 ## 功能
 
@@ -26,6 +34,17 @@ Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/
   10 秒加 1 条，空闲连续 30 秒每 10 秒减 1 条，服务端压力大时不扩）。
   `pool_size`（起始 8）、`pool_min_size`（4）、`pool_max_size`（16）、
   `pool_max_age_sec`（300，0 关闭轮换）都可在 client.yaml 里改。
+- **v4.19 审计第四批**：域名尾点规范化（`example.com.` 与
+  `example.com` 同等处理）；IPv6 目标被 RESET 时改走 DoH 查 A 记录
+  重试、纯 IPv6 快速失败不再干等；配置校验收紧，`ca_file` 相对
+  路径按**配置文件所在目录**解析（不再依赖启动时的工作目录）；
+  日志目标匿名化为 `t#<hash>:port`（不记域名/IP 明文），拨号计数
+  可在控制台 `/api/status` 查看；HTTP 代理剥离 hop-by-hop 头并
+  校验请求头；流 ID 回绕处理；上行分片 32768→16000 字节（与
+  服务端下行帧对齐）；codec/AEAD/tlsConfig 缓存；
+  `golang.org/x/crypto` 升 v0.48.0（Go 1.24 可用最高版）；新增
+  benchmark/fuzz/集成测试。每流接收队列维持 64 帧（评估后决定
+  不改：配合 16000 字节帧已足够，再大只加缓冲延迟）。
 
 ## 协议 v2（与服务端逐字节一致）
 
@@ -49,7 +68,9 @@ Go 版隧道客户端（Windows + Linux）。配合 Go 服务端（`~/workspace/
 4. Firefox：设置 -> 网络设置 -> 手动配置代理，SOCKS 主机 `127.0.0.1` 端口 `10808`，
    选 SOCKS v5，并勾选“代理 DNS”（这样 DNS 也走隧道）。
    或者直接把 `system_proxy` 设 true，启动时自动设好系统代理。
-5. 只清系统代理（客户端崩溃后恢复用）：`tunnel-client.exe -config client.yaml -unproxy`
+5. 控制台：打开 client.yaml 同目录的 `.tunnel-console-url.txt`，
+   复制里面的链接到浏览器（token 在链接的 `#token=` 里，不在日志里）。
+6. 只清系统代理（客户端崩溃后恢复用）：`tunnel-client.exe -config client.yaml -unproxy`
 
 Linux 同理：`./tunnel-client -config client.yaml`（系统代理在 Linux 上无效，会记一条日志）。
 
@@ -99,6 +120,13 @@ suffix/full 查二分搜索，regexp 只有 3 条直接匹配。
 - **和 geoip:CN 的分工**：geosite 管“域名在清单里”的国内站（快），
   geoip 管“域名不在清单里、但解析出的 IP 在中国”的兜底（慢一次 DoH）。
   两个都配上，国内直连最全。
+- **数据更新（手动，v4.19）**：geo 数据是内嵌静态快照，没有自动
+  更新通道（自动拉取需要签名校验与回滚设计）。启动日志会打印数据
+  版本（geoip 2026-11-19 / geosite release 20261118141523）；数据
+  超过 180 天未更新会打过期警告。更新流程见 `tunnel/geo_version.go`
+  头注释：下载新版 v2fly 数据、重编 `.bin`、改版本常量、跑 geo
+  测试、随新版客户端发布（Android 内核同步重编）。数据过期只影响
+  分流命中率，不影响连通性。
 
 ## GeoIP 分流（`geoip:CN`）
 
@@ -140,6 +168,8 @@ geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 
   `0.0.0.0` 允许局域网；空字符串表示不启用该代理。
 - `verify_peer`：是否验证服务端证书。正式用保持 `true`。
 - `ca_file`：CA 包路径（随客户端附带的 `cacert.pem`）。为空时用系统根证书。
+  相对路径按**配置文件所在目录**解析（v4.19），从任何工作目录启动
+  都能找到与 client.yaml 同目录的 `cacert.pem`；改 CA 内容需重启生效。
 - `system_proxy`：Windows 系统代理开关（默认关）。
 - `geoip_doh`：GeoIP 分流查域名用的 DoH 端点（默认 Cloudflare）。
 - `dial_timeout_sec` / `setup_timeout_sec`：建连超时（秒）。
