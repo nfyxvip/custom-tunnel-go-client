@@ -119,13 +119,14 @@ func TestConsoleStatusOrigin(t *testing.T) {
 		t.Fatalf("no-token status: %d, want 403", rec.Code)
 	}
 
-	// 无 Origin 又无 Referer 的请求被拒（H-14 空头收紧）。
+	// 无 Origin 又无 Referer + 有效 token 放行（v4.20：no-referrer
+	// 下控制台同源 GET 的正常形态，token 才是鉴权防线）。
 	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
 	req.Header.Set("X-Console-Token", s.token)
 	rec = httptest.NewRecorder()
 	s.handleStatus(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("empty-headers status: %d, want 403", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty-headers status: %d, want 200", rec.Code)
 	}
 }
 

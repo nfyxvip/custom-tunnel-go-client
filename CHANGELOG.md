@@ -2,6 +2,21 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.20 — 2026-12-13 — 修复 v4.19 控制台回归
+
+- **控制台状态刷不出来（forbidden origin）**：v4.19 给控制台页面加
+  `Referrer-Policy: no-referrer` 后，浏览器同源 GET /api/status 的
+  Origin/Referer 双空，被旧「双空拒绝」误杀，页面报原始
+  SyntaxError。修复：来源头全空时放行到 token 校验
+  （X-Console-Token 自定义头才是鉴权/CSRF 防线，跨域网页带不上）；
+  带了外站 Origin/Referer 或 Sec-Fetch-Site: cross-site/same-site
+  仍拒绝，哪怕 token 对。新增 no-referrer 浏览器形态回归测试。
+- **前端错误提示**：非 JSON / 错误响应统一转中文友好提示（token
+  无效时提示用 .tunnel-console-url.txt 链接打开或重启客户端），
+  不再把 SyntaxError 原样显示。无 token 打开页面仍明确提示用
+  链接文件。
+- 服务端不变（配 v2.9.0）；控制台为桌面端功能，安卓不受影响。
+
 ## v4.19 — 2026-12-13 — 审计第四批修复（配服务端 v2.9.0）
 
 - **控制台 token 不再进日志/URL 查询参数**：含 `#token=` fragment

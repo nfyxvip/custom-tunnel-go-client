@@ -82,8 +82,8 @@ func authedGET(t *testing.T, s *Server, path string) (*httptest.ResponseRecorder
 	return httptest.NewRecorder(), req
 }
 
-// H-14：/api/test 无 token 被拒；有 token 但无 Origin/Referer 也被拒；
-// 两者都有才放行（节点不通时返回 ok:false 的 200，而不是 403）。
+// /api/test 无 token 被拒；有 token 无 Origin/Referer 放行（v4.20
+// no-referrer 形态）；节点不通时返回 ok:false 的 200，而不是 403。
 func TestConsoleTestRequiresToken(t *testing.T) {
 	cfg := testConfig(t)
 	s := New(cfg, &proxy.Manager{}, "127.0.0.1:10810", func() {})
@@ -97,13 +97,13 @@ func TestConsoleTestRequiresToken(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("no-token /api/test: code = %d, want 403", rec.Code)
 	}
-	// 有 token 但无 Origin 又无 Referer。
+	// 有 token 但无 Origin 又无 Referer：放行（v4.20）。
 	req = httptest.NewRequest(http.MethodGet, "/api/test", nil)
 	req.Header.Set("X-Console-Token", s.token)
 	rec = httptest.NewRecorder()
 	s.handleTest(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("empty-headers /api/test: code = %d, want 403", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty-headers /api/test: code = %d, want 200", rec.Code)
 	}
 	// 有 token + 同源 Origin：通过鉴权（节点 127.0.0.1:1 不通，返回 ok:false 的 200）。
 	rec, req = authedGET(t, s, "/api/test")

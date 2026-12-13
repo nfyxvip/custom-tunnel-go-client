@@ -1,7 +1,7 @@
 # 自定义加密隧道 - Go 客户端（协议 v2）-muse
 
-Go 版隧道客户端（Windows + Linux）。当前版本 **v4.19**（2026-12-13，
-审计第四批，配服务端 v2.9.0）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
+Go 版隧道客户端（Windows + Linux）。当前版本 **v4.20**（2026-12-13，
+修复 v4.19 控制台 forbidden origin 回归，配服务端 v2.9.0）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
 **协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
 
 > **v4.19 控制台打开方式变了（重要）**：控制台 token 不再打印进启动

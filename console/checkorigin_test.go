@@ -2,6 +2,11 @@
 // 带 path 的 Referer（如 http://127.0.0.1:10810/）。v4.1 直接字符串
 // 比对，等于把所有同源 GET（/api/status、/api/test）都拒了，控制台
 // 在浏览器里状态刷不出来，报 "forbidden origin"。
+//
+// v4.20 修复 v4.19 回归：handleIndex 加 Referrer-Policy: no-referrer
+// 后，同源 GET 的 Origin/Referer 双空，旧「双空拒绝」把控制台自己
+// 拒了。来源头全空必须放行到 token 校验（token 才是鉴权防线）；
+// 带了外站来源头仍拒绝。
 package console
 
 import (
@@ -29,7 +34,11 @@ func TestCheckOrigin(t *testing.T) {
 		{"referer with path and query", "Referer", "http://127.0.0.1:10810/api/status?x=1", true},
 		{"localhost origin", "Origin", "http://localhost:10810", true},
 		{"https same port", "Origin", "https://127.0.0.1:10810", true},
-		{"empty headers", "", "", false},
+		{"empty headers (no-referrer same-origin GET)", "", "", true},
+		{"sec-fetch same-origin, no origin/referer", "Sec-Fetch-Site", "same-origin", true},
+		{"sec-fetch none, no origin/referer", "Sec-Fetch-Site", "none", true},
+		{"sec-fetch cross-site", "Sec-Fetch-Site", "cross-site", false},
+		{"sec-fetch same-site", "Sec-Fetch-Site", "same-site", false},
 		{"evil origin", "Origin", "http://evil.example.com/", false},
 		{"evil origin same-looking host", "Origin", "http://127.0.0.1:10810.evil.com/", false},
 		{"wrong port referer", "Referer", "http://127.0.0.1:9999/", false},
@@ -80,5 +89,47 @@ func TestStatusWithBrowserReferer(t *testing.T) {
 	s.handleStatus(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status with evil Origin: code = %d, want 403", rec.Code)
+	}
+}
+
+// TestStatusNoReferrerBrowser：复现用户 v4.19 故障——页面带
+// Referrer-Policy: no-referrer，浏览器同源 GET /api/status 只带
+// X-Console-Token，Origin/Referer 双空，必须返回 200 JSON。
+// token 错/缺失仍 403；外站 Origin 带对 token 也 403。
+func TestStatusNoReferrerBrowser(t *testing.T) {
+	cfg := testConfig(t)
+	s := New(cfg, &proxy.Manager{}, "127.0.0.1:10810", func() {})
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{"token only, no origin/referer", map[string]string{"X-Console-Token": s.token}, http.StatusOK},
+		{"token + sec-fetch same-origin", map[string]string{"X-Console-Token": s.token, "Sec-Fetch-Site": "same-origin"}, http.StatusOK},
+		{"bad token, no origin/referer", map[string]string{"X-Console-Token": "wrong"}, http.StatusForbidden},
+		{"missing token, no origin/referer", map[string]string{}, http.StatusForbidden},
+		{"evil origin + valid token", map[string]string{"X-Console-Token": s.token, "Origin": "http://evil.example.com/"}, http.StatusForbidden},
+		{"evil referer + valid token", map[string]string{"X-Console-Token": s.token, "Referer": "http://evil.example.com/"}, http.StatusForbidden},
+		{"sec-fetch cross-site + valid token", map[string]string{"X-Console-Token": s.token, "Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+			for k, v := range c.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			s.handleStatus(rec, req)
+			if rec.Code != c.want {
+				t.Fatalf("code = %d, want %d (body %q)", rec.Code, c.want, rec.Body.String())
+			}
+			if c.want == http.StatusOK {
+				var body map[string]interface{}
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("body is not JSON: %v (body %q)", err, rec.Body.String())
+				}
+			}
+		})
 	}
 }

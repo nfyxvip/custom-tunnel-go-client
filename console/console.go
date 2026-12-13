@@ -80,23 +80,38 @@ func (s *Server) Serve() error {
 }
 
 // checkOrigin 校验 Origin/Referer 是否来自本控制台（CON-1）：
-// 同源请求放行；其他来源的浏览器请求拒绝。
-// H-14：无 Origin 又无 Referer 的 /api/* 请求不再放行——token 是鉴权，
-// Origin 校验保留作第二层；curl/本地脚本调接口须带 Origin 或 Referer 头
-// （如 -H "Origin: http://127.0.0.1:10810"）。
-// 这样任意网页的跨域 POST 到不了改状态的接口。
+// 只拒绝「带了来源头且是外站」的请求；来源头全空时放行，鉴权交给
+// requireAuth 的 X-Console-Token。
 //
-// 只比 scheme + host + 端口，忽略 path/query/fragment：浏览器对同源 GET
-// 不发 Origin，只发 Referer，而 Referer 总是带 path（如
-// http://127.0.0.1:10810/）。v4.1 直接字符串比对，等于把所有同源 GET
-// （/api/status、/api/test）都拒了，控制台在浏览器里状态刷不出来。
+// 为什么空来源必须放行（v4.20 修复 v4.19 回归）：handleIndex 响应带
+// Referrer-Policy: no-referrer（防 token 经 Referer 泄漏），浏览器对
+// 同源 GET 本来就不发 Origin，Referer 又被 no-referrer 抑制，于是
+// 控制台自己的 /api/status 请求 Origin/Referer 双空。v4.19 沿用
+// H-14 的「双空拒绝」，等于把控制台自己拒了（403 forbidden origin）。
+//
+// 安全性不靠来源头、靠 token：X-Console-Token 是自定义头，跨域网页
+// 设置它必须先过 CORS 预检，而本服务从不发 CORS 头，预检必然失败，
+// 任意网页的跨域请求带不上 token。来源校验保留作第二层：带了
+// Origin/Referer 且不是本控制台，一律拒绝（哪怕 token 对）。
+// Sec-Fetch-Site（浏览器禁改头）为 cross-site/same-site 时同样拒绝；
+// same-origin/none 视为可信信号。
+//
+// 只比 scheme + host + 端口，忽略 path/query/fragment：Referer 总是
+// 带 path（如 http://127.0.0.1:10810/）。v4.1 直接字符串比对，等于
+// 把所有同源 GET（/api/status、/api/test）都拒了。
 func (s *Server) checkOrigin(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "cross-site", "same-site":
+		return false
+	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		origin = r.Header.Get("Referer")
 	}
 	if origin == "" {
-		return false
+		// 双空：no-referrer 下控制台同源 GET 的正常形态（见上），
+		// 放行到 token 校验。
+		return true
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
@@ -127,10 +142,11 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 	return false
 }
 
-// requireAuth 校验改状态 POST 的 token 与来源（CON-1）：
-// token 错或缺失、来源不是本控制台，一律 403。
-// H-14：所有 /api/* 端点（含 GET /api/status、/api/test）都经它鉴权，
-// 光有同源 Referer 不够，还须带 X-Console-Token。
+// requireAuth 校验 /api/* 的 token 与来源（CON-1）：
+// token 错或缺失、来源头表明是外站，一律 403。所有 /api/* 端点
+// （含 GET /api/status、/api/test）都经它鉴权；X-Console-Token
+// 是真正的鉴权/CSRF 防线（跨域网页带不上自定义头，见 checkOrigin），
+// 来源头全空时只验 token。
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
 	if !s.checkOrigin(r) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)

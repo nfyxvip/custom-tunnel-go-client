@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.19
+自定义加密隧道 - Go 客户端（Windows 版）v4.20
 
 client.yaml 已填好你的真实配置（sgun / sanfo / sanfo-native /
 cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
@@ -13,6 +13,12 @@ cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.20 改了什么：
+- 修复 v4.19 控制台打开后状态刷不出来、报 forbidden origin /
+  SyntaxError 的问题。覆盖 exe 即可，client.yaml 不用改
+  （覆盖前先退出旧客户端）。控制台仍用 .tunnel-console-url.txt
+  里的链接打开（见下）。
 
 v4.19 改了什么（重要：控制台打开方式变了）：
 - 控制台 token 不再打印进启动日志，也不再用 ?token= 参数。

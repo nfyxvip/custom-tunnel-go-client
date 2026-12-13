@@ -92,6 +92,27 @@ function readConsoleToken() {
 }
 const CONSOLE_TOKEN = readConsoleToken();
 
+// v4.20：统一处理非 JSON / 错误响应。v4.19 服务端 403 回纯文本，
+// 前端直接 r.json() 把 SyntaxError 原样显示给用户。改走 apiJSON：
+// 解析失败或非 2xx 都转成可读的中文提示，不暴露原始异常。
+async function apiJSON(url, opts) {
+  let r;
+  try {
+    r = await fetch(url, opts);
+  } catch (e) {
+    throw new Error('无法连接本地控制台服务，请确认客户端正在运行后重试。');
+  }
+  let d = null;
+  try { d = await r.json(); } catch (e) { /* 非 JSON 响应，下面统一报错 */ }
+  if (!r.ok || !d) {
+    if (r.status === 403) {
+      throw new Error('控制台 token 无效或已过期：请用客户端目录下 .tunnel-console-url.txt 文件里的链接打开，或重启客户端后重试。');
+    }
+    throw new Error('控制台服务返回异常（HTTP ' + r.status + '），请重启客户端后重试。');
+  }
+  return d;
+}
+
 async function refresh() {
   if (!CONSOLE_TOKEN) {
     document.getElementById('nodeMsg').textContent = '未带控制台 token：请用客户端目录下 .tunnel-console-url.txt 文件里的链接打开本页。';
@@ -99,8 +120,7 @@ async function refresh() {
     return;
   }
   try {
-    const r = await fetch('/api/status', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
-    state = await r.json();
+    state = await apiJSON('/api/status', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     document.getElementById('active').textContent = state.active || '—';
     document.getElementById('proxy').innerHTML = state.proxySupported
       ? (state.proxyEnabled ? '<span class="ok">已开启</span>' : '<span class="bad">已关闭</span>')
@@ -121,7 +141,7 @@ async function refresh() {
       box.appendChild(b);
     });
   } catch (e) {
-    document.getElementById('nodeMsg').textContent = '控制台连接失败：' + e;
+    document.getElementById('nodeMsg').textContent = '控制台连接失败：' + e.message;
     document.getElementById('nodeMsg').className = 'msg err';
   }
 }
@@ -132,11 +152,10 @@ async function switchNode(name) {
   msg.className = 'msg';
   document.querySelectorAll('.node-btn').forEach(b => b.disabled = true);
   try {
-    const r = await fetch('/api/server', {
+    const d = await apiJSON('/api/server', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Console-Token': CONSOLE_TOKEN },
       body: JSON.stringify({ name })
     });
-    const d = await r.json();
     if (d.ok) {
       msg.textContent = '已切换到 ' + name + '，新连接将走这条线路。';
     } else {
@@ -144,7 +163,7 @@ async function switchNode(name) {
       msg.className = 'msg err';
     }
   } catch (e) {
-    msg.textContent = '切换失败：' + e;
+    msg.textContent = '切换失败：' + e.message;
     msg.className = 'msg err';
   }
   await refresh();
@@ -157,11 +176,10 @@ async function toggleProxy() {
   msg.className = 'msg';
   document.getElementById('proxyBtn').disabled = true;
   try {
-    const r = await fetch('/api/proxy', {
+    const d = await apiJSON('/api/proxy', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Console-Token': CONSOLE_TOKEN },
       body: JSON.stringify({ enabled: want })
     });
-    const d = await r.json();
     if (d.ok) {
       msg.textContent = want ? '系统代理已开启。' : '系统代理已关闭，已恢复之前的状态。';
     } else {
@@ -169,7 +187,7 @@ async function toggleProxy() {
       msg.className = 'msg err';
     }
   } catch (e) {
-    msg.textContent = '操作失败：' + e;
+    msg.textContent = '操作失败：' + e.message;
     msg.className = 'msg err';
   }
   await refresh();
@@ -181,8 +199,7 @@ async function testNode() {
   btn.disabled = true;
   out.innerHTML = '<span class="muted">正在测试 ' + (state.active || '') + '…</span>';
   try {
-    const r = await fetch('/api/test', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
-    const d = await r.json();
+    const d = await apiJSON('/api/test', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     if (d.ok) {
       out.innerHTML = '出口 IP：<b class="ok">' + d.exitIP + '</b>　耗时 ' + d.ms + ' ms';
     } else {
@@ -214,8 +231,7 @@ async function cleanupBrowser() {
   msg.textContent = '正在清理…';
   msg.className = 'msg';
   try {
-    const r = await fetch('/api/cleanup-browser', { method: 'POST', headers: { 'X-Console-Token': CONSOLE_TOKEN } });
-    const d = await r.json();
+    const d = await apiJSON('/api/cleanup-browser', { method: 'POST', headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     if (d.ok) {
       msg.textContent = '清理完成：' + (d.detail || '') + '。现在可以重开浏览器了。';
     } else {
@@ -223,7 +239,7 @@ async function cleanupBrowser() {
       msg.className = 'msg err';
     }
   } catch (e) {
-    msg.textContent = '清理失败：' + e;
+    msg.textContent = '清理失败：' + e.message;
     msg.className = 'msg err';
   }
   btn.disabled = false;
