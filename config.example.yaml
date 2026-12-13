@@ -12,6 +12,11 @@
 # 换节点不用改文件里的 active_server 也可以：启动时加 -server <名字> 临时覆盖，
 # 例如：tunnel-client.exe -config client.yaml -server friend-vps
 servers:
+  - name: "lax1"
+    host: "lsjop.655343.xyz"       # 洛杉矶节点（native，:8444）
+    port: 8444
+    psk_hex: "PASTE_LAX1_64_HEX_CHARS_HERE"
+    key_id: "lax1"
   - name: "sgun"                   # 节点名（自己起，唯一）
     host: "sgun.655343.xyz"        # 最快节点（native，:8443）
     port: 8443
@@ -44,7 +49,7 @@ servers:
     key_id: "main2"  # 2026-11-20 轮换：旧 main PSK 在压测时见光，已换 main2
 
 # 当前用的节点名；为空时用 servers[0]。
-active_server: "sgun"
+active_server: "lax1"
 
 # 旧版单服务器配置（只有 server_host / server_port / psk_hex / key_id，
 # 没有 servers）仍然能用，行为和原来一样；新配置建议用上面的 servers 列表。
@@ -70,9 +75,24 @@ ca_file: "cacert.pem"
 #   ".example.com"     同上（后缀匹配）
 #   "192.168.0.0/16"   CIDR，只对 IP 目标生效
 # action: "direct"（直连，不走隧道）或 "proxy"（走隧道）。
+# Batch A（v4.21）：proxy 规则可加 server 指定走哪个节点（servers
+# 里的名字），与当前节点并行维护各自连接池；指定节点连不上时
+# 自动故障转移到当前节点及其余节点。例：YouTube 固定走 sgun、
+# 其余走当前节点（lax1）。不写 server = 走当前节点，旧配置不变。
 # DNS 策略：直连的目标用本机系统 DNS 解析；走隧道的目标把域名原样发进隧道，
 # 由服务端解析，本地不解析（不泄漏、不污染）。
 rules:
+  # YouTube 固定走 sgun（视频边缘在新加坡出口更近）；删掉 server
+  # 一行或整段规则即恢复走当前节点。
+  - pattern: "*.youtube.com"
+    action: "proxy"
+    server: "sgun"
+  - pattern: "*.googlevideo.com"
+    action: "proxy"
+    server: "sgun"
+  - pattern: "*.ytimg.com"
+    action: "proxy"
+    server: "sgun"
   # 国内网站直连（速度快、不用走隧道）；其余默认走隧道。
   # 按你的需要增删：加一行 - pattern / action 即可，改完重启客户端生效。
   - pattern: "*.cn"
@@ -181,6 +201,21 @@ default_action: "proxy"
 # 直连时再用本机系统 DNS 解析一次做实际连接。
 # DoH 失败/超时时 geoip 规则视为不匹配，落到默认动作，绝不阻塞连接。
 geoip_doh: "https://cloudflare-dns.com/dns-query"
+# Batch A：备用 DoH 端点。不写时 Cloudflare/Google 自动互为备用，
+# 直连时主/备并行竞速；端点域名被本机 DNS 干扰时还有 bootstrap
+# IP（1.1.1.1 / 8.8.8.8）兜底。写了就按写的来：
+# geoip_doh_fallbacks: ["https://dns.google/dns-query"]
+# Batch A：DoH 查询路径。auto（默认）= 直连多端点优先，全部失败
+# 后改走隧道查（当前节点出站），直连被墙熔断时 geoip:CN 不再
+# 整段失效；direct = 只直连（旧行为）；tunnel = 隧道优先、直连兜底。
+geoip_doh_mode: "auto"
+
+# ---- 死边缘负缓存（Batch A）----
+# 目标连接失败（服务端连不上/解析不到）或直连 DNS 查无此域时，
+# 记住该 host:port 一小段时间，期间立即快速失败——逼播放器换
+# 下一个 CDN 边缘节点，而不是对着死边缘反复等超时。不续期、
+# 成功即清、到期自动重试，永不永久封禁。默认 45 秒，0 关闭。
+negative_cache_ttl_sec: 45
 
 # ---- 系统代理（仅 Windows）----
 # true：启动时自动把 Windows 系统代理指向本客户端，退出时恢复旧值。

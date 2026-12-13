@@ -1,18 +1,29 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.20
+自定义加密隧道 - Go 客户端（Windows 版）v4.21
 
-client.yaml 已填好你的真实配置（sgun / sanfo / sanfo-native /
-cloudcone / lsj33，当前节点 sgun，system_proxy 已开），
+client.yaml 已填好你的真实配置（lax1 / sgtx / sgun / sanfo /
+sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
+固定走 sgun，system_proxy 已开），
 解压即用，不要外传。
 不要删除 cacert.pem（验证服务端证书要用，删了连不上）。
 
 
 - tunnel-client.exe Go 客户端（Windows 64 位）
 - client.yaml 配置文件（已填好：服务器地址按当前部署，
-  sgun / sanfo / sanfo-native / cloudcone / lsj33，
+  lax1 / sgtx / sgun / sanfo / sanfo-native / cloudcone / lsj33，
   psk_hex 是你的真实密钥，system_proxy: true）
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.21 改了什么（Batch A）：
+- 规则指定节点：client.yaml 里 YouTube / googlevideo 已固定走
+  sgun，其余走当前节点 lax1；sgun 连不上自动切回 lax1，不用管。
+  控制台新增「分流与节点」卡片，能看到规则→节点和各节点状态。
+- 死边缘负缓存：某个视频边缘节点连不上时 45 秒内快速失败，
+  播放器会立刻换下一个边缘，少转圈。
+- DoH 容错：直连 DoH 被干扰时自动改走隧道查，国内直连分流
+  （geoip:CN）不再整段失效。
+- 覆盖 exe + 用新 client.yaml（覆盖前先退出旧客户端）。
 
 v4.20 改了什么：
 - 修复 v4.19 控制台打开后状态刷不出来、报 forbidden origin /

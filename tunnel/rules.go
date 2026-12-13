@@ -4,6 +4,11 @@
 //
 //	走隧道（proxy）的目标：域名原样发进隧道，由服务端解析，本地不解析，不泄漏；
 //	走直连（direct）的目标：用本机系统 DNS 解析（net.Dialer 默认行为）。
+//
+// Batch A（v4.21）：proxy 规则可指定节点（server: "sgun"），命中后
+// 经该节点的独立连接池出站，与当前节点（active_server）互不影响；
+// 指定节点连不上时故障转移到当前节点及其余节点。未指定 server 的
+// 规则与旧版行为完全一致（走当前节点）。
 package tunnel
 
 import (
@@ -11,34 +16,68 @@ import (
 	"strings"
 )
 
-// Route 返回目标 host 的路由动作："proxy" 或 "direct"。
+// RouteDecision 一次分流决策：动作 + 指定节点 + 命中来源。
+type RouteDecision struct {
+	Action  string // "proxy" 或 "direct"
+	Server  string // 规则指定的节点名；空 = 当前节点（仅 proxy 有意义）
+	Pattern string // 命中的规则 pattern；默认动作时为空
+	// Source 命中来源："rule"（显式域名/CIDR 规则）、"geosite"、
+	// "geoip" 或 "default"。安卓 TUN 靠它区分：IP 目标反查出域名时
+	// 只采信显式规则的决策，geo/default 仍按 IP 判（见安卓 netstack）。
+	Source string
+}
+
+// Route 返回目标 host 的路由动作："proxy" 或 "direct"（兼容旧调用方）。
+func (c *Config) Route(host string) string {
+	return c.RouteDecision(host).Action
+}
+
+// RouteDecision 返回目标 host 的完整分流决策。
 // host 可能是域名或 IP 字面量（不带方括号）。
 // geosite:CN 规则：直接按域名查内置中国域名清单，不解析、不走 DoH，
 // 不命中就落到下一条规则；geoip:CN 规则：IP 目标直接查内置 CN 段；域名目标
 // 先用 DoH 解析（有缓存），DoH 失败/超时时该规则视为不匹配，落到下一条
 // 规则/默认动作，绝不阻塞连接。
-func (c *Config) Route(host string) string {
+func (c *Config) RouteDecision(host string) RouteDecision {
 	// Batch 4：尾随点归一化——example.com. 与 example.com 是同一目标，
 	// 不归一则绕过 *.example.com / geosite / geoip 全部规则落默认动作。
 	h := NormalizeTargetHost(host)
 	for _, r := range c.Rules {
 		if cc, ok := parseGeoSitePattern(r.Pattern); ok {
 			if c.matchGeoSite(cc, h) {
-				return r.Action
+				return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "geosite"}
 			}
 			continue
 		}
 		if cc, ok := parseGeoIPPattern(r.Pattern); ok {
 			if c.matchGeoIP(cc, h) {
-				return r.Action
+				return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "geoip"}
 			}
 			continue
 		}
 		if matchPattern(r.Pattern, h) {
-			return r.Action
+			return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "rule"}
 		}
 	}
-	return c.DefaultAction
+	return RouteDecision{Action: c.DefaultAction, Source: "default"}
+}
+
+// RuleNodeMapping 一条指定了节点的规则（控制台展示用）。
+type RuleNodeMapping struct {
+	Pattern string `json:"pattern"`
+	Action  string `json:"action"`
+	Server  string `json:"server"`
+}
+
+// RuleNodeMappings 返回全部指定了节点的规则（按配置顺序）。
+func (c *Config) RuleNodeMappings() []RuleNodeMapping {
+	out := []RuleNodeMapping{}
+	for _, r := range c.Rules {
+		if r.Server != "" {
+			out = append(out, RuleNodeMapping{Pattern: r.Pattern, Action: r.Action, Server: r.Server})
+		}
+	}
+	return out
 }
 
 // parseGeoSitePattern 解析 "geosite:CN" 形式的规则，返回国家代码（大写）。

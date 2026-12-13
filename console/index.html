@@ -53,6 +53,13 @@
   </div>
 
   <div class="card">
+    <h2>分流与节点</h2>
+    <div id="ruleNodes" class="note">…</div>
+    <div id="nodeStats" class="note" style="margin-top:6px"></div>
+    <div id="negDoh" class="note" style="margin-top:6px"></div>
+  </div>
+
+  <div class="card">
     <h2>系统代理</h2>
     <button class="big-btn off" id="proxyBtn" onclick="toggleProxy()">开启系统代理</button>
     <div class="msg" id="proxyMsg">开启后全系统流量按分流规则走隧道；关闭后恢复之前的状态。</div>
@@ -131,6 +138,28 @@ async function refresh() {
     btn.textContent = state.proxyEnabled ? '关闭系统代理' : '开启系统代理';
     btn.className = 'big-btn ' + (state.proxyEnabled ? 'on' : 'off');
     btn.disabled = !state.proxySupported;
+    // Batch A：规则→节点映射与各节点状态（textContent 拼接，
+    // 配置内容不进 innerHTML，防注入）。
+    const rn = document.getElementById('ruleNodes');
+    if (state.ruleNodes && state.ruleNodes.length) {
+      rn.textContent = '规则指定节点：' + state.ruleNodes.map(r => r.pattern + ' → ' + r.server).join('；');
+    } else {
+      rn.textContent = '规则指定节点：无（全部走当前线路）';
+    }
+    const ns = document.getElementById('nodeStats');
+    if (state.nodeStats && state.nodeStats.length) {
+      ns.textContent = state.nodeStats.map(n =>
+        n.name + (n.active ? '(当前)' : '') + ' 池 ' + n.live + '/' + n.size +
+        ' 成功 ' + n.dials + ' 转移/失败 ' + n.fails + (n.down ? ' [down，转移中]' : '')
+      ).join('；');
+    }
+    const nd = document.getElementById('negDoh');
+    if (state.negCache && state.doh) {
+      nd.textContent = '死边缘负缓存：' + state.negCache.size + ' 条，快速失败 ' + state.negCache.hits +
+        ' 次（TTL ' + state.negCache.ttlSec + 's）；DoH ' + state.doh.mode +
+        (state.doh.directBreakerOpen ? '，直连熔断中' : '') +
+        (state.doh.tunnelBreakerOpen ? '，隧道熔断中' : '');
+    }
     const box = document.getElementById('nodes');
     box.innerHTML = '';
     state.servers.forEach(name => {

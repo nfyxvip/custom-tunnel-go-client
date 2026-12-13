@@ -107,37 +107,54 @@ type dialStats struct {
 	ipv6Rejected atomic.Int64
 	dohRetry     atomic.Int64
 	dohRetryOK   atomic.Int64
+	// Batch A：DoH 双路计数 + 负缓存快速失败计数。
+	dohDirectOK    atomic.Int64
+	dohDirectFail  atomic.Int64
+	dohTunnelOK    atomic.Int64
+	dohTunnelFail  atomic.Int64
+	dohBootstrapOK atomic.Int64
+	negCacheHits   atomic.Int64
 }
 
 var stats dialStats
 
 // DialStatsSnapshot 计数器快照（控制台状态页用）。
 type DialStatsSnapshot struct {
-	ProxyOK      int64 `json:"proxyOk"`
-	ProxyFail    int64 `json:"proxyFail"`
-	DirectOK     int64 `json:"directOk"`
-	DirectFail   int64 `json:"directFail"`
-	Fallback     int64 `json:"fallback"`
-	BusyRetry    int64 `json:"busyRetry"`
-	OpenSlow     int64 `json:"openSlow"`
-	IPv6Rejected int64 `json:"ipv6Rejected"`
-	DoHRetry     int64 `json:"dohRetry"`
-	DoHRetryOK   int64 `json:"dohRetryOk"`
+	ProxyOK        int64 `json:"proxyOk"`
+	ProxyFail      int64 `json:"proxyFail"`
+	DirectOK       int64 `json:"directOk"`
+	DirectFail     int64 `json:"directFail"`
+	Fallback       int64 `json:"fallback"`
+	BusyRetry      int64 `json:"busyRetry"`
+	OpenSlow       int64 `json:"openSlow"`
+	IPv6Rejected   int64 `json:"ipv6Rejected"`
+	DoHRetry       int64 `json:"dohRetry"`
+	DoHRetryOK     int64 `json:"dohRetryOk"`
+	DoHDirectOK    int64 `json:"dohDirectOk"`
+	DoHDirectFail  int64 `json:"dohDirectFail"`
+	DoHTunnelOK    int64 `json:"dohTunnelOk"`
+	DoHTunnelFail  int64 `json:"dohTunnelFail"`
+	DoHBootstrapOK int64 `json:"dohBootstrapOk"`
 }
 
 // DialStats 返回当前拨号计数器快照。
 func DialStats() DialStatsSnapshot {
 	return DialStatsSnapshot{
-		ProxyOK:      stats.proxyOK.Load(),
-		ProxyFail:    stats.proxyFail.Load(),
-		DirectOK:     stats.directOK.Load(),
-		DirectFail:   stats.directFail.Load(),
-		Fallback:     stats.fallback.Load(),
-		BusyRetry:    stats.busyRetry.Load(),
-		OpenSlow:     stats.openSlow.Load(),
-		IPv6Rejected: stats.ipv6Rejected.Load(),
-		DoHRetry:     stats.dohRetry.Load(),
-		DoHRetryOK:   stats.dohRetryOK.Load(),
+		ProxyOK:        stats.proxyOK.Load(),
+		ProxyFail:      stats.proxyFail.Load(),
+		DirectOK:       stats.directOK.Load(),
+		DirectFail:     stats.directFail.Load(),
+		Fallback:       stats.fallback.Load(),
+		BusyRetry:      stats.busyRetry.Load(),
+		OpenSlow:       stats.openSlow.Load(),
+		IPv6Rejected:   stats.ipv6Rejected.Load(),
+		DoHRetry:       stats.dohRetry.Load(),
+		DoHRetryOK:     stats.dohRetryOK.Load(),
+		DoHDirectOK:    stats.dohDirectOK.Load(),
+		DoHDirectFail:  stats.dohDirectFail.Load(),
+		DoHTunnelOK:    stats.dohTunnelOK.Load(),
+		DoHTunnelFail:  stats.dohTunnelFail.Load(),
+		DoHBootstrapOK: stats.dohBootstrapOK.Load(),
 	}
 }
 
@@ -170,6 +187,8 @@ func DialErrorCategory(err error) string {
 		return "target-connect-failed"
 	case errors.Is(err, ErrIPv6TargetUnsupported):
 		return "ipv6-unsupported"
+	case errors.Is(err, ErrNegativeCached):
+		return "negative-cached"
 	case errors.Is(err, errOpenBusy):
 		return "server-busy"
 	case errors.Is(err, errOpenProtocol):

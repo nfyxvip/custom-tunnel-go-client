@@ -133,15 +133,15 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 			_, _ = fmt.Fprintf(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
 			return
 		}
-		up, route, err := dialByRoute(cfg, host, port, timeout)
+		up, route, label, err := dialByRoute(cfg, host, port, timeout)
 		tunnel.NoteDialResult(route, err == nil)
 		if err != nil {
-			log.Printf("[http] CONNECT %s via %s failed: %s", tunnel.TargetTag(host, port), route, tunnel.DialErrorCategory(err))
+			log.Printf("[http] CONNECT %s via %s failed: %s", tunnel.TargetTag(host, port), label, tunnel.DialErrorCategory(err))
 			_, _ = fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 			return
 		}
 		defer up.Close()
-		log.Printf("[http] CONNECT %s via %s", tunnel.TargetTag(host, port), route)
+		log.Printf("[http] CONNECT %s via %s", tunnel.TargetTag(host, port), label)
 		if _, err := fmt.Fprintf(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
@@ -168,16 +168,16 @@ func handleHTTPProxy(cfg *tunnel.Config, c net.Conn) {
 		}
 		port = n
 	}
-	up, route, err := dialByRoute(cfg, host, port, timeout)
+	up, route, label, err := dialByRoute(cfg, host, port, timeout)
 	tunnel.NoteDialResult(route, err == nil)
 	if err != nil {
-		log.Printf("[http] %s %s via %s failed: %s", method, tunnel.TargetTag(host, port), route, tunnel.DialErrorCategory(err))
+		log.Printf("[http] %s %s via %s failed: %s", method, tunnel.TargetTag(host, port), label, tunnel.DialErrorCategory(err))
 		_, _ = fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return
 	}
 	defer up.Close()
 	// Batch 4：日志不记 host:port（浏览历史），只记方法+匿名标签+路由。
-	log.Printf("[http] %s %s via %s", method, tunnel.TargetTag(host, port), route)
+	log.Printf("[http] %s %s via %s", method, tunnel.TargetTag(host, port), label)
 
 	// 改写请求行：绝对 URI -> origin-form（path + query），其余头原样转发。
 	path := u.RequestURI()
@@ -274,16 +274,37 @@ func isValidMethodToken(m string) bool {
 	return true
 }
 
-// dialByRoute 按分流规则拨号，返回上游连接与路由动作。
-func dialByRoute(cfg *tunnel.Config, host string, port int, timeout time.Duration) (io.ReadWriteCloser, string, error) {
-	route := cfg.Route(host)
-	if route == "direct" {
-		c, err := tunnel.DialDirect(host, port, timeout)
-		return c, route, err
+// dialByRoute 按分流规则拨号，返回上游连接与路由标签（Batch A：
+// 标签含实际走的节点，如 "proxy node=sgun"；规则指定节点故障
+// 转移时标注）。route 动作本身（proxy/direct）供计数用，另行返回。
+func dialByRoute(cfg *tunnel.Config, host string, port int, timeout time.Duration) (io.ReadWriteCloser, string, string, error) {
+	dec := cfg.RouteDecision(host)
+	if dec.Action == "direct" {
+		c, err := cfg.DialDirect(host, port, timeout)
+		return c, dec.Action, "direct", err
 	}
-	tun, err := tunnel.DialStream(cfg, host, port)
+	tun, err := tunnel.DialStreamVia(cfg, dec.Server, host, port)
 	if err != nil {
-		return nil, route, err
+		return nil, dec.Action, routeLabel(dec, nil), err
 	}
-	return tun, route, nil
+	return tun, dec.Action, routeLabel(dec, tun), nil
+}
+
+// routeLabel 生成日志用的路由标签：实际节点 + 规则指定节点
+// （两者不同 = 发生了故障转移，明确标注）。
+func routeLabel(dec tunnel.RouteDecision, conn io.ReadWriteCloser) string {
+	if dec.Action == "direct" {
+		return "direct"
+	}
+	node := tunnel.NodeNameOf(conn)
+	label := "proxy"
+	if node != "" {
+		label += " node=" + node
+	}
+	if dec.Server != "" && node != "" && dec.Server != node {
+		label += " (rule node " + dec.Server + ", failed over)"
+	} else if dec.Server != "" && node == "" {
+		label += " (rule node " + dec.Server + ")"
+	}
+	return label
 }

@@ -1,7 +1,8 @@
 # 自定义加密隧道 - Go 客户端（协议 v2）-muse
 
-Go 版隧道客户端（Windows + Linux）。当前版本 **v4.20**（2026-12-13，
-修复 v4.19 控制台 forbidden origin 回归，配服务端 v2.9.0）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
+Go 版隧道客户端（Windows + Linux）。当前版本 **v4.21**（2026-12-14，
+Batch A：规则指定节点、死边缘负缓存、DoH 容错，配服务端 v2.9.0，
+服务端无需升级）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
 **协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
 
 > **v4.19 控制台打开方式变了（重要）**：控制台 token 不再打印进启动
@@ -16,6 +17,15 @@ Go 版隧道客户端（Windows + Linux）。当前版本 **v4.20**（2026-12-13
 - **SOCKS5 代理**（默认 `127.0.0.1:10808`）：Firefox 填这个。支持域名、IPv4、IPv6。
 - **HTTP/HTTPS 代理**（默认 `127.0.0.1:10809`）：明文 HTTP 转发 + CONNECT（HTTPS）。
 - **分流**：按域名/IP 段决定走隧道还是直连，写在配置文件里。
+- **规则指定节点（v4.21）**：proxy 规则可加 `server: "sgun"` 固定走
+  某节点（独立连接池，与当前节点并行），如 YouTube 走 sgun、其余
+  走当前节点 lax1；指定节点连不上自动故障转移，控制台可见
+  规则→节点映射与各节点计数。旧配置不写 `server` 行为不变。
+- **死边缘负缓存（v4.21）**：目标连接失败后 45 秒内同目标立即
+  快速失败，逼播放器换 CDN 边缘节点，不再反复等超时。
+- **DoH 容错（v4.21）**：geoip 的 DoH 直连多端点竞速（Cloudflare/
+  Google 互备）+ bootstrap IP + 隧道回落，双路独立熔断；直连
+  DoH 被干扰时 geoip:CN 不再整段失效。
 - **DNS 策略**：直连的目标用本机系统 DNS 解析；走隧道的目标把域名原样发进隧道，
   由服务端解析，本地不解析（不泄漏、不污染）。
 - **系统代理**（仅 Windows，可开关）：启动时自动设 Windows 系统代理，退出时恢复。
@@ -100,6 +110,25 @@ pattern 写法：
 
 action：`direct`（直连，不走隧道）或 `proxy`（走隧道）。
 
+proxy 规则可加 `server` 指定节点（v4.21，`node` 是别名）：
+
+```yaml
+rules:
+  - pattern: "*.youtube.com"
+    action: "proxy"
+    server: "sgun"        # 固定走 sgun，其余走当前节点
+  - pattern: "*.googlevideo.com"
+    action: "proxy"
+    server: "sgun"
+```
+
+指定节点有独立连接池，与当前节点互不影响（控制台切线路不影响
+规则流量）；它连不上时自动故障转移到当前节点及其余节点，30 秒内
+后续连接直接走当前节点不再等超时，到期自动重试。日志标注实际
+节点（`via proxy node=sgun`，转移时标注 rule node）；控制台
+「分流与节点」卡片显示规则→节点映射与各节点池/计数/down 状态。
+节点名写错启动即报错。
+
 ## GeoSite 分流（`geosite:CN`）
 
 直接按域名匹配，不用解析、不用 DoH，比 `geoip:CN` 快。数据是 v2fly
@@ -140,8 +169,16 @@ geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 
   把域名解析成 IP 再判断。查询是加密的，本地 ISP 看不到域名；结果缓存 5 分钟。
 - **隐私**：DoH 查到的 IP 只用于路由决策。走隧道时，域名仍原样发进隧道，
   本地不解析（不泄漏）；直连时，再用本机系统 DNS 解析一次做实际连接。
-- **失败时不阻塞**：DoH 失败或超时（3 秒），该规则视为不匹配，落到下一条
+- **失败时不阻塞**：DoH 失败或超时，该规则视为不匹配，落到下一条
   规则/默认动作，连接照常进行。
+- **容错（v4.21）**：`geoip_doh_mode: "auto"`（默认）直连多端点
+  并行竞速（`geoip_doh` + `geoip_doh_fallbacks`，不写备用时
+  Cloudflare/Google 自动互备），端点域名被本机 DNS 干扰时试
+  bootstrap IP（1.1.1.1 / 8.8.8.8，SNI 仍用域名），直连全灭后
+  改走隧道查 DoH。直连/隧道独立熔断（连续 3 次失败熔断 30 秒）：
+  直连熔断时直接走隧道，geoip:CN 不再整段失效。`direct` 只直连
+  （旧行为），`tunnel` 隧道优先。节点主机名解析始终走系统 DNS，
+  不依赖隧道 DoH，无循环依赖。
 - **放最后**：把 `geoip:CN` 放在域名规则后面——域名规则命中了就不用查 DNS，
   快；GeoIP 是兜底的国内直连。注意全球 CDN 的域名解析结果因地而异，
   DoH 返回哪个 IP 就按哪个 IP 判。
@@ -171,7 +208,10 @@ geoip.dat 的 CN 条目（IPv4 8161 条 + IPv6 7028 条 CIDR，合并后 5314 + 
   相对路径按**配置文件所在目录**解析（v4.19），从任何工作目录启动
   都能找到与 client.yaml 同目录的 `cacert.pem`；改 CA 内容需重启生效。
 - `system_proxy`：Windows 系统代理开关（默认关）。
-- `geoip_doh`：GeoIP 分流查域名用的 DoH 端点（默认 Cloudflare）。
+- `geoip_doh`：GeoIP 分流查域名用的 DoH 端点（默认 Cloudflare）；
+  `geoip_doh_fallbacks` 备用端点，`geoip_doh_mode` 查询路径
+  （auto/direct/tunnel，见上）。
+- `negative_cache_ttl_sec`：死边缘负缓存时长（默认 45，0 关闭）。
 - `dial_timeout_sec` / `setup_timeout_sec`：建连超时（秒）。
 
 ## 多服务器（v3.2 起）

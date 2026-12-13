@@ -36,9 +36,23 @@ var knownCountryCodes = map[string]bool{"CN": true}
 //	"geoip:CN"          目标 IP 在中国分配的地址段内（域名目标先用 DoH 解析）
 //
 // action: "direct"（直连）或 "proxy"（走隧道）。
+//
+// Batch A（v4.21）：action=proxy 的规则可加 server 指定走哪个节点
+// （servers 里的节点名），例如 YouTube 固定走 sgun、其余走当前节点：
+//
+//   - pattern: "*.googlevideo.com"
+//     action: "proxy"
+//     server: "sgun"
+//
+// server 为空（旧配置）= 走当前节点（active_server），行为不变。
+// node 是 server 的别名，两个都写且不一致时加载报错。指定节点连不上
+// 时自动故障转移到当前节点及其余节点（见 DialStreamVia），不会因为
+// 一条规则把连接卡死在坏节点上。
 type Rule struct {
 	Pattern string `yaml:"pattern"`
 	Action  string `yaml:"action"`
+	Server  string `yaml:"server"` // 可选：指定节点名（仅 action=proxy）
+	Node    string `yaml:"node"`   // server 的别名
 }
 
 // Server 一个隧道服务端节点（多服务器配置里的一项）。
@@ -99,6 +113,34 @@ type Config struct {
 	// 可改成 https://dns.google/dns-query。空表示用默认值。
 	GeoIPDoH string `yaml:"geoip_doh"`
 
+	// GeoIPDoHFallbacks：备用 DoH 端点（Batch A）。不写时默认在
+	// Cloudflare 与 Google 之间互为备用（主端点是哪个，另一个自动
+	// 成为备用）；写了就按写的来。直连查询时主/备并行竞速、任一
+	// 成功即用，另有已知端点的 bootstrap IP（1.1.1.1 / 8.8.8.8，
+	// SNI 仍用域名）兜底本机 DNS 污染/拦截端点域名的情况。
+	GeoIPDoHFallbacks []string `yaml:"geoip_doh_fallbacks"`
+
+	// GeoIPDoHMode：DoH 查询路径（Batch A），默认 "auto"。
+	//   auto   直连多端点优先，全部失败后改走隧道查（当前节点出站）；
+	//   direct 只直连（旧行为，隧道永不参与 DoH）；
+	//   tunnel 隧道优先，失败后直连兜底。
+	// 直连与隧道两条路各有独立熔断：直连被墙/被干扰熔断时，auto
+	// 直接走隧道，geoip:CN 规则不再整段失效（此前直连熔断 30 秒内
+	// geoip 一律不匹配，国内流量被误送进隧道）。隧道 DoH 只查
+	// DoH 端点域名本身、由服务端解析，不依赖本机 DNS；节点主机名
+	// 的解析始终走系统 DNS，不经过隧道 DoH，无循环依赖。
+	GeoIPDoHMode string `yaml:"geoip_doh_mode"`
+
+	// NegativeCacheTTLSec：死边缘负缓存时长（秒，Batch A）。
+	// 目标连接失败（服务端 RESET target-failed，含服务端 DNS 解析
+	// 不到）或直连 DNS 查无此域/连接被拒时，记住该 host:port 一小
+	// 段时间，期间同目标立即快速失败——逼播放器/浏览器换下一个
+	// CDN 边缘节点，而不是对着死边缘反复等超时。不写默认 45；
+	// 设 0 关闭；范围 0-600。快速失败不续期，到期自动重试，
+	// 永不永久封禁。缓存有界（1024 条，见 negcache.go）。
+	// 用指针：不填（nil，默认 45）和填 0（关闭）要区分开。
+	NegativeCacheTTLSec *int `yaml:"negative_cache_ttl_sec"`
+
 	SystemProxy     bool `yaml:"system_proxy"` // Windows 才有效：设系统代理（默认关）
 	DialTimeoutSec  int  `yaml:"dial_timeout_sec"`
 	SetupTimeoutSec int  `yaml:"setup_timeout_sec"` // 建隧道总时限（TLS+认证+READY），默认 30 秒
@@ -127,9 +169,19 @@ type Config struct {
 	PoolMinSize int `yaml:"pool_min_size"`
 	PoolMaxSize int `yaml:"pool_max_size"`
 
-	// pool：v3 复用连接池（懒创建，切节点时丢弃重建）。
-	pool   *Pool       `yaml:"-"`
-	poolMu *sync.Mutex `yaml:"-"`
+	// pools：每节点一个 v3 复用连接池（懒创建，Batch A）。
+	// 当前节点与被规则指定的节点各有自己的池并行维护；切当前节点
+	// 时只关掉既非当前、又不被任何规则引用的池。poolMu 保护 pools。
+	// 用指针+map：browserConfig() 复制 Config 时两份共享同一组池。
+	pools  map[string]*Pool `yaml:"-"`
+	poolMu *sync.Mutex      `yaml:"-"`
+
+	// neg：死边缘负缓存（Batch A，见 negcache.go）。指针，复制共享。
+	neg *negCache `yaml:"-"`
+
+	// health：节点 down 标记（Batch A）：规则指定节点拨号失败后
+	// 短时间内直接故障转移到当前节点，不再每条连接都先等它超时。
+	health *nodeHealth `yaml:"-"`
 
 	psk   []byte         `yaml:"-"`
 	geoip *geoIPResolver `yaml:"-"`
@@ -179,46 +231,106 @@ func (c *Config) PoolMaxAge() time.Duration {
 	return time.Duration(v) * time.Second
 }
 
-// Pool 返回当前节点的 v3 复用连接池（懒创建）。切节点时 SetActiveServer
-// 会丢弃旧池，下次调用按新节点重建。
+// Pool 返回当前节点的 v3 复用连接池（懒创建）。
 func (c *Config) Pool() *Pool {
-	c.poolMu.Lock()
-	defer c.poolMu.Unlock()
-	if c.pool == nil {
-		size := c.PoolSize
-		if size <= 0 {
-			size = DefaultPoolSize
+	c.mu.RLock()
+	active := c.active
+	c.mu.RUnlock()
+	if active == nil {
+		// 手工构造的 Config（测试）：退回候选列表第一位。
+		if servers := c.ServersSnapshot(); len(servers) > 0 {
+			active = servers[0]
 		}
-		c.pool = newPool(c, size)
 	}
-	return c.pool
+	return c.poolForServer(active)
 }
 
-// takePool 丢弃连接池并返回旧池（切节点时调用）：
-// 只换指针、不关闭——关闭要等 refillLoop 退出，而 refill 可能在等 c.mu
-// 的读锁，调用方必须先放 c.mu 再关旧池，否则死锁（MUX-6）。
-func (c *Config) takePool() *Pool {
+// poolForServer 返回指定节点的连接池（懒创建，Batch A）：
+// 当前节点与规则指定节点各有独立池，互不干扰。srv 为 nil 时
+// 返回一个无节点池（手工构造 Config 的兜底，拨号时取候选首位）。
+func (c *Config) poolForServer(srv *Server) *Pool {
+	name := ""
+	if srv != nil {
+		name = srv.Name
+	}
 	c.poolMu.Lock()
-	p := c.pool
-	c.pool = nil
-	c.poolMu.Unlock()
+	defer c.poolMu.Unlock()
+	if c.pools == nil {
+		c.pools = make(map[string]*Pool)
+	}
+	if p, ok := c.pools[name]; ok {
+		// 已关闭的池也原样返回：DialStream 对它快速返回
+		// ErrClosedPipe（切节点/ClosePool 会先把池移出 map，
+		// 之后才按需重建；直接 Close 池的调用方预期它保持关闭）。
+		return p
+	}
+	size := c.PoolSize
+	if size <= 0 {
+		size = DefaultPoolSize
+	}
+	p := newPoolForServer(c, size, srv)
+	c.pools[name] = p
 	return p
 }
 
-// ClosePool 关闭当前连接池并丢弃它（安卓断开时调用）：释放全部服务端
-// 名额。下次 Pool() 按需重建。多次调用安全；池不存在时是空操作。
+// serverByName 按名找节点（规则指定节点用）；不存在返回 nil。
+func (c *Config) serverByName(name string) *Server {
+	for i := range c.Servers {
+		if c.Servers[i].Name == name {
+			return &c.Servers[i]
+		}
+	}
+	return nil
+}
+
+// ruleServerNames 返回被规则指定的节点名集合（切节点时保留其池）。
+func (c *Config) ruleServerNames() map[string]bool {
+	out := make(map[string]bool)
+	for _, r := range c.Rules {
+		if r.Server != "" {
+			out[r.Server] = true
+		}
+	}
+	return out
+}
+
+// prunePools 关闭并丢弃 keep 集合之外的全部池（切节点时调用）。
+// 只换 map、不在持锁时关闭——关闭要等 refillLoop 退出，而 refill
+// 可能在等 c.mu 的读锁，调用方必须先放 c.mu 再关（MUX-6）。
+func (c *Config) prunePools(keep map[string]bool) []*Pool {
+	c.poolMu.Lock()
+	var dropped []*Pool
+	for name, p := range c.pools {
+		if !keep[name] {
+			dropped = append(dropped, p)
+			delete(c.pools, name)
+		}
+	}
+	c.poolMu.Unlock()
+	return dropped
+}
+
+// ClosePool 关闭全部节点的连接池并丢弃（安卓断开时调用）：释放全部
+// 服务端名额。下次 Pool()/规则拨号按需重建。多次调用安全。
 // 注意：只关池，不动配置本身，之后可照常用同一个 Config 重连。
 func (c *Config) ClosePool() {
-	if p := c.takePool(); p != nil {
+	for _, p := range c.prunePools(nil) {
 		p.Close()
 	}
 }
 
-// PoolStats 返回池的实时状态（安卓状态页诊断用）：live 为健康连接数，
-// size 为当前目标池大小，closed 表示池已关闭。池不存在时全为 0/false。
+// PoolStats 返回当前节点池的实时状态（安卓状态页诊断用）：live 为
+// 健康连接数，size 为当前目标池大小，closed 表示池已关闭。
+// 池不存在时全为 0/false。
 func (c *Config) PoolStats() (live, size int, closed bool) {
+	c.mu.RLock()
+	name := ""
+	if c.active != nil {
+		name = c.active.Name
+	}
+	c.mu.RUnlock()
 	c.poolMu.Lock()
-	p := c.pool
+	p := c.pools[name]
 	c.poolMu.Unlock()
 	if p == nil {
 		return 0, 0, false
@@ -226,6 +338,43 @@ func (c *Config) PoolStats() (live, size int, closed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.healthyCountLocked(), p.size, p.closed
+}
+
+// NodePoolStat 一个节点的池与健康状态（控制台状态页用，Batch A）。
+type NodePoolStat struct {
+	Name   string `json:"name"`
+	Active bool   `json:"active"`
+	Live   int    `json:"live"`  // 池中健康连接数（池未建时 0）
+	Size   int    `json:"size"`  // 目标池大小（池未建时 0）
+	Down   bool   `json:"down"`  // 近期拨号失败、故障转移跳过中
+	Dials  int64  `json:"dials"` // 经本节点成功建连次数（进程内累计）
+	Fails  int64  `json:"fails"` // 指定本节点但最终失败/转移走的次数
+}
+
+// NodePoolStats 返回全部节点的池状态（按配置顺序）。
+func (c *Config) NodePoolStats() []NodePoolStat {
+	active := c.ActiveServerName()
+	out := make([]NodePoolStat, 0, len(c.Servers))
+	c.poolMu.Lock()
+	pools := make(map[string]*Pool, len(c.pools))
+	for k, v := range c.pools {
+		pools[k] = v
+	}
+	c.poolMu.Unlock()
+	for i := range c.Servers {
+		name := c.Servers[i].Name
+		st := NodePoolStat{Name: name, Active: name == active, Down: c.nodeDown(name)}
+		if p := pools[name]; p != nil {
+			p.mu.Lock()
+			st.Live, st.Size = p.healthyCountLocked(), p.size
+			p.mu.Unlock()
+		}
+		if c.health != nil {
+			st.Dials, st.Fails = c.health.counts(name)
+		}
+		out = append(out, st)
+	}
+	return out
 }
 
 // ActiveServerName 返回当前节点的名。
@@ -295,13 +444,16 @@ func (c *Config) SetActiveServer(name string) error {
 	if c.CAFile == "" {
 		c.CAFile = target.CAFile
 	}
-	// 切节点：丢弃旧连接池，下次按新节点重建。先放 c.mu 再关旧池：
-	// Pool.Close() 会等 refillLoop 退出，而 refill 可能在等 c.mu 的读锁，
-	// 持有 c.mu 时关池会死锁（MUX-6）。
-	oldPool := c.takePool()
+	// 切节点（Batch A）：新当前节点与被规则指定的节点保留各自的池
+	// （规则流量不受切线路影响，如 YouTube 固定 sgun）；其余池关掉，
+	// 不留闲置连接。先放 c.mu 再关池：Pool.Close() 会等 refillLoop
+	// 退出，而 refill 可能在等 c.mu 的读锁，持锁关池会死锁（MUX-6）。
+	keep := c.ruleServerNames()
+	keep[target.Name] = true
+	dropped := c.prunePools(keep)
 	c.mu.Unlock()
-	if oldPool != nil {
-		oldPool.Close()
+	for _, p := range dropped {
+		p.Close()
 	}
 	return nil
 }
@@ -396,6 +548,18 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		if r.Action != "proxy" && r.Action != "direct" {
 			return nil, errors.New("rule action must be proxy or direct")
 		}
+		// Batch A：server/node 别名归一；指定节点只对 proxy 有意义。
+		if r.Node != "" {
+			if r.Server != "" && r.Server != r.Node {
+				return nil, fmt.Errorf("rule %q: server and node disagree (%q vs %q)", r.Pattern, r.Server, r.Node)
+			}
+			cfg.Rules[i].Server = r.Node
+			cfg.Rules[i].Node = ""
+			r.Server = r.Node
+		}
+		if r.Server != "" && r.Action != "proxy" {
+			return nil, fmt.Errorf("rule %q: server is only valid with action proxy", r.Pattern)
+		}
 		if r.Pattern == "" {
 			return nil, errors.New("rule pattern must not be empty")
 		}
@@ -418,11 +582,31 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		cfg.GeoIPDoH = defaultGeoIPDoH
 	}
 	// M-27：geoip_doh 须为 https://，否则启动报错——明文 DoH 可被中间人操纵，
-	// 进而把 geoip:CN 路由判为直连。
+	// 进而把 geoip:CN 路由判为直连。备用端点同口径（Batch A）。
 	if !strings.HasPrefix(cfg.GeoIPDoH, "https://") {
 		return nil, errors.New("geoip_doh must use https://")
 	}
-	cfg.geoip = newGeoIPResolver(cfg.GeoIPDoH)
+	for _, fb := range cfg.GeoIPDoHFallbacks {
+		if !strings.HasPrefix(strings.TrimSpace(fb), "https://") {
+			return nil, errors.New("geoip_doh_fallbacks must use https://")
+		}
+	}
+	if cfg.GeoIPDoHMode == "" {
+		cfg.GeoIPDoHMode = "auto"
+	}
+	if cfg.GeoIPDoHMode != "auto" && cfg.GeoIPDoHMode != "direct" && cfg.GeoIPDoHMode != "tunnel" {
+		return nil, errors.New("geoip_doh_mode must be auto, direct or tunnel")
+	}
+	// Batch A 负缓存时长校验：不填默认 45 秒，0 关闭，上限 600。
+	negTTL := defaultNegCacheTTL
+	if cfg.NegativeCacheTTLSec != nil {
+		if *cfg.NegativeCacheTTLSec < 0 || *cfg.NegativeCacheTTLSec > 600 {
+			return nil, errors.New("negative_cache_ttl_sec must be 0 (off) or 1-600")
+		}
+		negTTL = time.Duration(*cfg.NegativeCacheTTLSec) * time.Second
+	}
+	cfg.neg = newNegCache(negTTL)
+	cfg.health = newNodeHealth()
 	// Batch 4 配置校验：时限负数/离谱大值直接报错（拼写错误不再静默
 	// 变成默认或挂死拨号）；0 仍表示用默认值。
 	if cfg.DialTimeoutSec < 0 || cfg.DialTimeoutSec > 600 {
@@ -475,6 +659,15 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err
 	}
+	// Batch A：规则指定节点必须存在于 servers（拼错节点名启动即报错，
+	// 不静默落到当前节点——那会让 YouTube 悄悄走错线路还看不出来）。
+	for _, r := range cfg.Rules {
+		if r.Server != "" && cfg.serverByName(r.Server) == nil {
+			return nil, fmt.Errorf("rule %q: server %q not found in servers", r.Pattern, r.Server)
+		}
+	}
+	// DoH 解析器在节点解析后建：隧道回落路径需要 cfg 拨当前节点。
+	cfg.geoip = newGeoIPResolverWithOptions(cfg.GeoIPDoH, cfg.GeoIPDoHFallbacks, cfg.GeoIPDoHMode, &cfg)
 	// 中-21：proxy_auth 格式校验（"user:pass"，两段都非空）。
 	if cfg.ProxyAuth != "" {
 		user, pass, ok := strings.Cut(cfg.ProxyAuth, ":")

@@ -112,11 +112,12 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 	}
 	port := int(binary.BigEndian.Uint16(portb[:]))
 
-	route := cfg.Route(host)
+	dec := cfg.RouteDecision(host)
+	route := dec.Action
 	timeout := time.Duration(cfg.DialTimeoutSec) * time.Second
 	var target io.ReadWriteCloser
 	if route == "direct" {
-		tc, err := tunnel.DialDirect(host, port, timeout)
+		tc, err := cfg.DialDirect(host, port, timeout)
 		tunnel.NoteDialResult(route, err == nil)
 		if err != nil {
 			log.Printf("[socks] %s direct failed: %s", tunnel.TargetTag(host, port), tunnel.DialErrorCategory(err))
@@ -125,7 +126,7 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 		}
 		target = tc
 	} else {
-		tun, err := tunnel.DialStream(cfg, host, port)
+		tun, err := tunnel.DialStreamVia(cfg, dec.Server, host, port)
 		tunnel.NoteDialResult(route, err == nil)
 		if err != nil {
 			log.Printf("[socks] %s proxy failed: %s", tunnel.TargetTag(host, port), tunnel.DialErrorCategory(err))
@@ -134,7 +135,7 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 		}
 		target = tun
 	}
-	log.Printf("[socks] %s via %s", tunnel.TargetTag(host, port), route) // Batch 4：不记 host:port
+	log.Printf("[socks] %s via %s", tunnel.TargetTag(host, port), routeLabel(dec, target)) // Batch 4：不记 host:port；Batch A：标注实际节点
 	// 成功回复：VER REP RSV ATYP BND.ADDR BND.PORT
 	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		_ = target.Close()

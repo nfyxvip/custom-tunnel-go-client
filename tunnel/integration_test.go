@@ -97,6 +97,37 @@ func writeSelfSignedCert(t *testing.T, dir string) (certFile, keyFile string) {
 // extraYAML 追加服务端配置（如 max_streams_per_ip）。
 func startRealServer(t *testing.T, extraYAML string) *Config {
 	t.Helper()
+	portStr := startRealServerPort(t, extraYAML)
+	dir := t.TempDir()
+	clientYAML := fmt.Sprintf(`servers:
+  - name: "itest"
+    host: "127.0.0.1"
+    port: %s
+    psk_hex: %q
+    key_id: "main"
+socks_listen: "127.0.0.1:18080"
+verify_peer: false
+pool_size: 2
+pool_min_size: 1
+pool_max_size: 4
+console_listen: "off"
+`, portStr, testPSKHex)
+	clientCfg := filepath.Join(dir, "client.yaml")
+	if err := os.WriteFile(clientCfg, []byte(clientYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(clientCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cfg.ClosePool)
+	return cfg
+}
+
+// startRealServerPort 启动一个真实服务端实例，返回其监听端口
+// （Batch A 双节点集成测试用：起两个实例当两个节点）。
+func startRealServerPort(t *testing.T, extraYAML string) string {
+	t.Helper()
 	bin := os.Getenv("TUNNEL_SERVER_BIN")
 	if bin == "" {
 		t.Skip("TUNNEL_SERVER_BIN not set; see integration_test.go header for how to run")
@@ -148,29 +179,7 @@ max_conns_per_ip: 64
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	clientYAML := fmt.Sprintf(`servers:
-  - name: "itest"
-    host: "127.0.0.1"
-    port: %s
-    psk_hex: %q
-    key_id: "main"
-socks_listen: "127.0.0.1:18080"
-verify_peer: false
-pool_size: 2
-pool_min_size: 1
-pool_max_size: 4
-console_listen: "off"
-`, portStr, testPSKHex)
-	clientCfg := filepath.Join(dir, "client.yaml")
-	if err := os.WriteFile(clientCfg, []byte(clientYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := LoadConfig(clientCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(cfg.ClosePool)
-	return cfg
+	return portStr
 }
 
 func echoRoundTrip(t *testing.T, conn io.ReadWriteCloser, msg string) {

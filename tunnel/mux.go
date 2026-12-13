@@ -246,6 +246,15 @@ type Stream struct {
 	deadline time.Time   // 最近一次 SetDeadline 设的值，零值表示未设
 }
 
+// NodeName 返回本流实际走的节点名（Batch A：控制台/日志展示
+// 规则流量到底落到了哪个节点，含故障转移后的实际节点）。
+func (s *Stream) NodeName() string {
+	if s.mc == nil {
+		return ""
+	}
+	return s.mc.serverName
+}
+
 // touchActivity 刷新流的最近活动时刻（严-3）。
 func (s *Stream) touchActivity() {
 	s.lastActivity.Store(time.Now().UnixNano())
@@ -971,6 +980,13 @@ var fallbackDialSem = make(chan struct{}, fallbackDialMaxConcurrency)
 // 底层错误、v2only/池满时可为 nil）：回落是慢路径/异常路径，没有
 // 日志时用户只看到“慢”，无从分辨是池满、退避还是节点不支持复用。
 func dialTunnelFallback(cfg *Config, host string, port int, deadline time.Time, reason string, cause error) (*TunnelConn, error) {
+	return dialTunnelFallbackOrder(cfg, nil, host, port, deadline, reason, cause)
+}
+
+// dialTunnelFallbackOrder 同 dialTunnelFallback，但 v2 拨号按 order
+// 顺序试节点（Batch A 规则节点故障转移）；order 为 nil 时用默认
+// 候选顺序（当前节点优先，见 DialTunnel）。
+func dialTunnelFallbackOrder(cfg *Config, order []*Server, host string, port int, deadline time.Time, reason string, cause error) (*TunnelConn, error) {
 	stats.fallback.Add(1)
 	// Batch 4：日志不记目标 host:port（浏览历史），用匿名标签关联。
 	if cause != nil {
@@ -996,7 +1012,13 @@ func dialTunnelFallback(cfg *Config, host string, port int, deadline time.Time, 
 	// 缓冲保证发送永不丢；超时后迟到的连接由 cleanup goroutine 关掉。
 	res := make(chan result, 1)
 	go func() {
-		tun, err := DialTunnel(cfg, host, port)
+		var tun *TunnelConn
+		var err error
+		if order != nil {
+			tun, err = dialTunnelOrder(cfg, order, host, port)
+		} else {
+			tun, err = DialTunnel(cfg, host, port)
+		}
 		res <- result{tun, err}
 	}()
 	timeout := time.Until(deadline)
@@ -1396,7 +1418,10 @@ func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) 
 // 服务端不支持 v3 时 v2only 置位，DialStream 回落到 DialTunnel（v2 单连接）。
 // v2only 10 分钟后自动清除，再试一次复用（以便服务端升级后能切回 v3）。
 type Pool struct {
-	cfg     *Config
+	cfg *Config
+	// server 本池绑定的节点（Batch A：每节点独立池）。为 nil 时
+	// 拨号取候选列表第一位（手工构造 Pool 的测试兜底）。
+	server  *Server
 	size    int
 	minSize int           // v4.5 自适应下限（默认 4）
 	maxSize int           // v4.5 自适应上限（默认 16）
@@ -1443,8 +1468,21 @@ type Pool struct {
 // v2RetryInterval v2only 标记多久后重试图复用（服务端可能已升级）。
 const v2RetryInterval = 10 * time.Minute
 
-// newPool 新建池并启动后台补连接 goroutine。
+// newPool 新建当前节点池（兼容旧调用/测试）。
 func newPool(cfg *Config, size int) *Pool {
+	return newPoolForServer(cfg, size, nil)
+}
+
+// serverName 本池节点名（日志用）；未绑定时取当前节点名。
+func (p *Pool) serverName() string {
+	if p.server != nil {
+		return p.server.Name
+	}
+	return p.cfg.ActiveServerName()
+}
+
+// newPoolForServer 新建绑定指定节点的池并启动后台补连接 goroutine。
+func newPoolForServer(cfg *Config, size int, srv *Server) *Pool {
 	if size < 1 {
 		size = 1
 	}
@@ -1464,7 +1502,7 @@ func newPool(cfg *Config, size int) *Pool {
 	if maxSize < size {
 		maxSize = size
 	}
-	p := &Pool{cfg: cfg, size: size, minSize: minSize, maxSize: maxSize, maxAge: cfg.PoolMaxAge(), stop: make(chan struct{}), refillDone: make(chan struct{}), closedCh: make(chan struct{})}
+	p := &Pool{cfg: cfg, server: srv, size: size, minSize: minSize, maxSize: maxSize, maxAge: cfg.PoolMaxAge(), stop: make(chan struct{}), refillDone: make(chan struct{}), closedCh: make(chan struct{})}
 	go p.refillLoop()
 	return p
 }
@@ -1767,10 +1805,10 @@ func (p *Pool) markV2Only(err error) {
 func (p *Pool) logV2Only(err error, failures, healthy int) {
 	if err != nil {
 		log.Printf("pool: server %s does not support mux (v3/v4), falling back to v2 single-conn (retry mux in 10m, consecutive mux grow failures=%d, healthy conns=%d): %v",
-			p.cfg.ActiveServerName(), failures, healthy, err)
+			p.serverName(), failures, healthy, err)
 	} else {
 		log.Printf("pool: server %s does not support mux (v3/v4), falling back to v2 single-conn (retry mux in 10m)",
-			p.cfg.ActiveServerName())
+			p.serverName())
 	}
 }
 
@@ -1803,7 +1841,7 @@ func (p *Pool) noteMuxNotSupported(err error) bool {
 		p.logV2Only(err, failures, healthy)
 	} else {
 		log.Printf("pool: mux grow failed on server %s but pool still has %d healthy conn(s), not marking v2only yet (consecutive mux grow failures=%d/%d): %v",
-			p.cfg.ActiveServerName(), healthy, failures, v2OnlyMarkFailureThreshold, err)
+			p.serverName(), healthy, failures, v2OnlyMarkFailureThreshold, err)
 	}
 	return mark
 }
@@ -1824,7 +1862,7 @@ func (p *Pool) clearV2OnlyLocked() {
 	}
 	p.v2only = false
 	p.muxGrowFailures = 0
-	log.Printf("pool: server %s v2only expired, retrying mux", p.cfg.ActiveServerName())
+	log.Printf("pool: server %s v2only expired, retrying mux", p.serverName())
 }
 
 // isV2Only 当前节点是否已知不支持 v3/v4 且重试期未到（MUX-5：
@@ -1843,24 +1881,35 @@ func (p *Pool) isV2Only() bool {
 	return true
 }
 
-// dialOne 对当前节点拨一条复用连接。
-// 只拨活动节点（候选列表第一位），不做跨节点故障转移：池是按活动节点建的，
-// 活动节点不通或不支持 v3 时，DialStream 会回落到 DialTunnel（v2），
-// 由 DialTunnel 做跨节点故障转移。跨节点复用会违背用户显式切的节点。
+// dialOne 对本池绑定的节点拨一条复用连接（Batch A：规则指定节点
+// 有自己的池；未绑定时拨当前节点）。
+// 只拨本池节点，不做跨节点故障转移：本节点不通或不支持 v3 时，
+// DialStream 会回落到 DialTunnel（v2）按故障转移顺序试其余节点。
 func (p *Pool) dialOne() (*MuxConn, int, error) {
-	servers := p.cfg.ServersSnapshot()
-	// L-22：取首节点前判空（Config 被绕开 LoadConfig 手工构造且列表为空时
-	// 直接取 [0] 会 panic），返回明确错误。
-	if len(servers) == 0 {
-		return nil, 0, errors.New("mux: no servers configured")
+	srv := p.server
+	if srv == nil {
+		servers := p.cfg.ServersSnapshot()
+		// L-22：取首节点前判空（Config 被绕开 LoadConfig 手工构造且列表为空时
+		// 直接取 [0] 会 panic），返回明确错误。
+		if len(servers) == 0 {
+			return nil, 0, errors.New("mux: no servers configured")
+		}
+		srv = servers[0]
 	}
 	start := time.Now()
-	mc, proto, err := dialMuxServer(p.cfg, servers[0])
+	mc, proto, err := dialMuxServer(p.cfg, srv)
 	if err != nil {
 		// v4.5：拨号失败是服务端压力信号，30 秒内不扩池。
 		p.noteDialFail()
+		// Batch A：节点级失败（TCP/TLS/认证）标记 down，规则流量
+		// 短期内直接故障转移，不再每条连接先等它超时。不支持复用
+		// （v2 服务端）不是节点坏，不标记——v2 回落照常走它。
+		if !errors.Is(err, ErrMuxNotSupported) && !errors.Is(err, ErrTargetConnectFailed) {
+			p.cfg.markNodeDown(srv.Name, err)
+		}
 		return nil, 0, err
 	}
+	p.cfg.markNodeUp(srv.Name)
 	// v4.5：拨号延迟进 EMA，超 2 秒不扩池。
 	p.noteLatency(time.Since(start))
 	// 拨通即证明节点支持复用：清零 ErrMuxNotSupported 连续失败计数，
@@ -2158,6 +2207,28 @@ func busyBackoffDelay(failures int, jitter float64) time.Duration {
 // 故障有限次重试。全部受 dialStreamTotalTimeout 总预算约束，
 // OPEN 与扩容等待都以总时限为界。
 func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
+	return dialStreamRouted(cfg, "", host, port, dialOpts{negCache: true, dohRetry: true})
+}
+
+// DialStreamVia 同 DialStream，但优先经规则指定的节点出站
+// （Batch A：server 为 servers 里的节点名，空 = 当前节点）。
+// 指定节点有独立连接池；它连不上（或近期已标记 down）时自动
+// 故障转移到当前节点及其余节点，日志与计数可见（见 nodehealth.go）。
+func DialStreamVia(cfg *Config, server, host string, port int) (io.ReadWriteCloser, error) {
+	return dialStreamRouted(cfg, server, host, port, dialOpts{negCache: true, dohRetry: true})
+}
+
+// dialOpts dialStreamRouted 的开关。DoH 隧道回落拨端点域名时
+// 两者都关：负缓存不能把 DoH 端点本身挡住，DoH IPv4 重试更不能
+// 反过来查 DoH 解析端点域名（与在飞查询 singleflight 死锁）。
+type dialOpts struct {
+	negCache bool
+	dohRetry bool
+}
+
+// dialStreamRouted DialStream/DialStreamVia 的共同实现。
+func dialStreamRouted(cfg *Config, server, host string, port int, opts dialOpts) (io.ReadWriteCloser, error) {
+	useNegCache := opts.negCache
 	host = NormalizeTargetHost(host)
 	if err := validateTargetPort(port); err != nil {
 		return nil, err
@@ -2166,12 +2237,18 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 		stats.ipv6Rejected.Add(1)
 		return nil, ErrIPv6TargetUnsupported
 	}
+	// Batch A 死边缘负缓存：近期失败过的目标立即快速失败，
+	// 逼播放器换边缘节点，不再反复等服务端拨号超时。
+	if useNegCache && cfg.NegCacheHit(host, port) {
+		return nil, ErrNegativeCached
+	}
 	start := time.Now()
-	conn, err := dialStreamOnce(cfg, host, port)
+	conn, err := dialStreamOnce(cfg, server, host, port)
 	// 首试耗时已很长（服务端拨号超时类）说明目标大概率真不可达，
 	// 不再叠加一轮 DoH+OPEN 把失败拖到分钟级；快速 RESET 才重试。
-	if err == nil || !errors.Is(err, ErrTargetConnectFailed) || !IsDomainHost(host) ||
+	if err == nil || !opts.dohRetry || !errors.Is(err, ErrTargetConnectFailed) || !IsDomainHost(host) ||
 		time.Since(start) > 5*time.Second {
+		noteRoutedResult(cfg, server, host, port, conn, err, useNegCache)
 		return conn, err
 	}
 	// Batch 4 IPv6/RESET 回落：域名目标被服务端 RESET（目标连不上）时，
@@ -2182,10 +2259,12 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 	// 纯 IPv6 字面量无域名可查，上面已快速失败（不静默直连，见
 	// ErrIPv6TargetUnsupported 注释）。
 	if cfg.geoip == nil {
+		noteRoutedResult(cfg, server, host, port, nil, err, useNegCache)
 		return nil, err
 	}
 	ips, derr := cfg.geoip.resolveIPs(host)
 	if derr != nil {
+		noteRoutedResult(cfg, server, host, port, nil, err, useNegCache)
 		return nil, err
 	}
 	for _, ip := range ips {
@@ -2195,25 +2274,106 @@ func DialStream(cfg *Config, host string, port int) (io.ReadWriteCloser, error) 
 		}
 		stats.dohRetry.Add(1)
 		log.Printf("mux: open %s reset by server, retrying via DoH-resolved IPv4 %s", TargetTag(host, port), TargetTag(ip4.String(), port))
-		conn, rerr := dialStreamOnce(cfg, ip4.String(), port)
+		conn, rerr := dialStreamOnce(cfg, server, ip4.String(), port)
 		if rerr == nil {
 			stats.dohRetryOK.Add(1)
+			noteRoutedResult(cfg, server, host, port, conn, nil, useNegCache)
 			return conn, nil
 		}
+		noteRoutedResult(cfg, server, host, port, nil, err, useNegCache)
 		return nil, err // 重试失败：报原始 RESET，不掩盖首因
 	}
+	noteRoutedResult(cfg, server, host, port, nil, err, useNegCache)
 	return nil, err
 }
 
+// noteRoutedResult 记录一次路由拨号的结果（Batch A）：
+// 成功清负缓存并按实际节点计数（含故障转移识别）；目标连接失败
+// 记负缓存；指定节点最终失败记节点 fail 计数。
+func noteRoutedResult(cfg *Config, server, host string, port int, conn io.ReadWriteCloser, err error, useNegCache bool) {
+	if err == nil && conn != nil {
+		if useNegCache {
+			cfg.ClearNegCache(host, port)
+		}
+		cfg.noteNodeDial(server, NodeNameOf(conn))
+		return
+	}
+	if err != nil && errors.Is(err, ErrTargetConnectFailed) && useNegCache {
+		cfg.RecordNegCache(host, port, "target-connect-failed")
+	}
+	if err != nil && server != "" && !errors.Is(err, ErrTargetConnectFailed) {
+		cfg.noteNodeFail(server)
+	}
+}
+
+// fallbackOrder 计算 v2 回落的节点尝试顺序（Batch A）：
+// 指定节点优先（若 includePreferred），其后当前节点，再其余节点
+// 按配置顺序去重。故障转移关掉时只试指定节点（bench 语义不变）。
+func (c *Config) fallbackOrder(preferred string, includePreferred bool) []*Server {
+	snapshot := c.ServersSnapshot()
+	if preferred == "" {
+		return snapshot
+	}
+	pref := c.serverByName(preferred)
+	if pref == nil {
+		return snapshot
+	}
+	if !c.FailoverEnabled() {
+		return []*Server{pref}
+	}
+	var order []*Server
+	seen := make(map[string]bool)
+	add := func(srv *Server) {
+		if srv != nil && !seen[srv.Name] {
+			seen[srv.Name] = true
+			order = append(order, srv)
+		}
+	}
+	if includePreferred {
+		add(pref)
+	}
+	for _, srv := range snapshot {
+		add(srv)
+	}
+	if !includePreferred {
+		// 指定节点刚拨号失败：本轮不再重试它（down 标记已记），
+		// 但仍留在顺序末尾兜底——其余节点全挂时再试它一次。
+		add(pref)
+	}
+	return order
+}
+
 // dialStreamOnce DialStream 的单次实现（不含 DoH IPv4 重试）。
-func dialStreamOnce(cfg *Config, host string, port int) (io.ReadWriteCloser, error) {
-	pool := cfg.Pool()
-	// MUX-5：已知当前节点不支持 v3 且重试期未到，直接走 v2，
+// server 为规则指定节点（空 = 当前节点，Batch A）：指定节点用它
+// 自己的池；它近期 down 时直接用当前节点池（快速故障转移，不等
+// 超时）；池拨号失败回落 v2 时按 fallbackOrder 试其余节点。
+func dialStreamOnce(cfg *Config, server, host string, port int) (io.ReadWriteCloser, error) {
+	activeName := cfg.ActiveServerName()
+	preferred := server
+	orderPreferred := preferred
+	if preferred != "" && preferred != activeName && cfg.nodeDown(preferred) {
+		// 指定节点近期拨号失败：本条直接走当前节点（计数在
+		// noteRoutedResult 里按 preferred != 实际节点识别转移），
+		// v2 回落顺序里也不再把它排前面（排末尾兜底）。
+		server = ""
+		orderPreferred = ""
+	}
+	var pool *Pool
+	if server != "" && server != activeName {
+		if srv := cfg.serverByName(server); srv != nil {
+			pool = cfg.poolForServer(srv)
+		}
+	}
+	if pool == nil {
+		pool = cfg.Pool()
+		server = ""
+	}
+	// MUX-5：已知本节点不支持 v3 且重试期未到，直接走 v2，
 	// 不再每次先拨一次复用连接（TCP+uTLS+认证）再回落。
 	start := time.Now()
 	overallDeadline := start.Add(dialStreamTotalTimeout)
 	if pool.isV2Only() {
-		return dialTunnelFallback(cfg, host, port, overallDeadline, fallbackReasonV2Only, nil)
+		return dialTunnelFallbackOrder(cfg, cfg.fallbackOrder(orderPreferred, true), host, port, overallDeadline, fallbackReasonV2Only, nil)
 	}
 	deadline := start.Add(poolDialWaitTimeout)
 	if deadline.After(overallDeadline) {
@@ -2308,12 +2468,18 @@ func dialStreamOnce(cfg *Config, host string, port int) (io.ReadWriteCloser, err
 					pool.noteMuxNotSupported(err)
 				}
 				// 复用连接拨不通（或补连接退避期内不拨号）：回落 v2
-				// 单连接（DialTunnel 自带故障转移），不紧重试 mux 拨号。
+				// 单连接按故障转移顺序试节点，不紧重试 mux 拨号。
+				// Batch A：指定节点刚节点级失败（或在退避期）时，
+				// 本轮顺序把它排到末尾，先试当前节点——不再在坏
+				// 节点上叠加一轮 v2 拨号超时；只是不支持复用
+				// （ErrMuxNotSupported）时仍先试它自己的 v2。
 				reason := fallbackReasonGrowError
+				includePreferred := errors.Is(err, ErrMuxNotSupported)
 				if errors.Is(err, errPoolRefillBackoff) {
 					reason = fallbackReasonBackoff
+					includePreferred = false
 				}
-				return dialTunnelFallback(cfg, host, port, overallDeadline, reason, err)
+				return dialTunnelFallbackOrder(cfg, cfg.fallbackOrder(orderPreferred, includePreferred), host, port, overallDeadline, reason, err)
 			}
 			_ = grew // 无论是否由本次调用扩容，都重拾 pick() 再试
 			// C-1：扩容未果且池里仍无可用连接时睡一小会再重拾，
@@ -2327,7 +2493,7 @@ func dialStreamOnce(cfg *Config, host string, port int) (io.ReadWriteCloser, err
 		// 池子已满员：等流位释放，不再现拨新 TLS 连接。
 		if time.Now().After(deadline) {
 			// 等太久仍无空位：回落 v2 单连接兜底，不让调用方无限等下去。
-			return dialTunnelFallback(cfg, host, port, overallDeadline, fallbackReasonPoolFullTimeout, nil)
+			return dialTunnelFallbackOrder(cfg, cfg.fallbackOrder(orderPreferred, true), host, port, overallDeadline, fallbackReasonPoolFullTimeout, nil)
 		}
 		time.Sleep(poolPickRetryInterval)
 	}

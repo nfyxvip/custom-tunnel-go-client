@@ -40,7 +40,12 @@ type TunnelConn struct {
 	lastBadLog time.Time
 	Host       string
 	Port       int
+	// ServerName 本连接实际走的节点名（Batch A，日志/控制台用）。
+	ServerName string
 }
+
+// NodeName 返回本连接实际走的节点名。
+func (t *TunnelConn) NodeName() string { return t.ServerName }
 
 // ErrTargetConnectFailed 服务端回 ERROR：节点通了，但目标连不上。
 // 这是目标的问题，不是节点的问题，DialTunnel 遇到它不做故障转移。
@@ -72,15 +77,27 @@ func DialTunnel(cfg *Config, host string, port int) (*TunnelConn, error) {
 	if !cfg.FailoverEnabled() || len(servers) <= 1 {
 		return dialTunnelServer(cfg, servers[0], host, port)
 	}
+	return dialTunnelOrder(cfg, servers, host, port)
+}
+
+// dialTunnelOrder 按给定顺序逐个节点试 v2 单连接（Batch A 规则
+// 节点故障转移用）：目标连接失败立即返回（节点是通的，换节点
+// 没用）；节点级失败标记 down 并试下一个；成功清 down 标记。
+func dialTunnelOrder(cfg *Config, servers []*Server, host string, port int) (*TunnelConn, error) {
+	if len(servers) == 0 {
+		return nil, errors.New("tunnel: no servers configured")
+	}
 	var lastErr error
 	for i, srv := range servers {
 		tun, err := dialTunnelServer(cfg, srv, host, port)
 		if err == nil {
+			cfg.markNodeUp(srv.Name)
 			return tun, nil
 		}
 		if errors.Is(err, ErrTargetConnectFailed) {
 			return nil, err
 		}
+		cfg.markNodeDown(srv.Name, err)
 		// M-26：跨节点故障转移记一条日志（含节点名）。
 		if i+1 < len(servers) {
 			log.Printf("tunnel: node %s failed (%v), trying next node %s", srv.Name, err, servers[i+1].Name)
@@ -176,7 +193,7 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 	if readyProto == 4 {
 		log.Printf("tunnel: server %s replied READY proto=4 to proto=0 single-conn auth, staying on plain v2 frames", srv.Name)
 	}
-	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: 0, Host: host, Port: port}, nil
+	return &TunnelConn{conn: conn, br: br, keyC2S: c2s, keyS2C: s2c, proto: 0, Host: host, Port: port, ServerName: srv.Name}, nil
 }
 
 // c2sCodec/s2cCodec 返回本连接缓存的帧 codec（懒建，Batch 4）。

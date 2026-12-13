@@ -189,6 +189,11 @@ type statusResp struct {
 	DialStats      tunnel.DialStatsSnapshot `json:"dialStats"`
 	GeoIPVersion   string                   `json:"geoipVersion"`
 	GeositeVersion string                   `json:"geositeVersion"`
+	// Batch A：规则→节点映射、各节点池/健康/计数、负缓存与 DoH 状态。
+	RuleNodes []tunnel.RuleNodeMapping `json:"ruleNodes"`
+	NodeStats []tunnel.NodePoolStat    `json:"nodeStats"`
+	NegCache  tunnel.NegCacheStats     `json:"negCache"`
+	DoH       tunnel.DoHStatus         `json:"doh"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -206,6 +211,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		DialStats:      tunnel.DialStats(),
 		GeoIPVersion:   geoipVer,
 		GeositeVersion: geositeVer,
+		RuleNodes:      s.cfg.RuleNodeMappings(),
+		NodeStats:      s.cfg.NodePoolStats(),
+		NegCache:       s.cfg.NegCacheStats(),
+		DoH:            s.cfg.DoHStatus(),
 	})
 }
 
@@ -318,11 +327,15 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": "unexpected response: " + body})
 		return
 	}
+	server := tunnel.NodeNameOf(tun)
+	if server == "" {
+		server = s.cfg.ActiveServerName()
+	}
 	writeJSON(w, map[string]any{
 		"ok":     true,
 		"exitIP": ip,
 		"ms":     time.Since(start).Milliseconds(),
-		"server": s.cfg.ActiveServerName(),
+		"server": server,
 	})
 }
 
