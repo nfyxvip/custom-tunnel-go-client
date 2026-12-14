@@ -47,6 +47,14 @@ func (c *Config) stripePacingEnabled() bool {
 	return *c.StripePacingEnabled
 }
 
+// stripeBBRCapGain 聚合 cap 系数（v4.29，默认 1.5）。
+func (c *Config) stripeBBRCapGain() float64 {
+	if c != nil && c.StripeBBRCapGain >= 1.0 && c.StripeBBRCapGain <= 2.5 {
+		return c.StripeBBRCapGain
+	}
+	return bbrCapGain
+}
+
 func (c *Config) stripeWidth() int {
 	if c != nil && c.StripeWidth >= 2 {
 		return c.StripeWidth
@@ -209,10 +217,16 @@ func newStripeSession(s *Stream, tok string, width, maxW int, downWin, upWin int
 	}
 	cfg := s.mc.cfgOrNil()
 	bbrOn := cfg.stripeBBREnabled()
+	// v4.29：上行估计器挂本池（每节点）共享聚合，4 会话不再
+	// 各自按 1.75×BDP 灌同一瓶颈。无池（测试手工构造）自建。
+	var shared *bbrShared
+	if s.mc.pool != nil {
+		shared = s.mc.pool.bbrSharedUp(cfg.stripeBBRCapGain())
+	}
 	return &stripeSession{
 		stream: s, tok: tok, width: width, maxW: maxW, downWin: downWin, upWin: upWin,
 		bbrOn:          bbrOn,
-		upEst:          newBBREstimator(bbrOn, cfg.stripePacingEnabled(), upWin, time.Now()),
+		upEst:          newBBREstimatorIn(shared, bbrOn, cfg.stripePacingEnabled(), upWin, time.Now()),
 		notify:         make(chan struct{}),
 		members:        make(map[*MuxConn]*stripeMember),
 		downBuf:        make(map[uint32][]byte),
@@ -742,6 +756,7 @@ func (sess *stripeSession) abortLocal() {
 		return
 	}
 	sess.closed = true
+	sess.upEst.close() // v4.29：退出共享聚合，份额立即释放
 	slotProbe, slotHeld := sess.slotProbe, sess.slotHeld
 	sess.slotHeld = false
 	members := make([]*stripeMember, 0, len(sess.members))

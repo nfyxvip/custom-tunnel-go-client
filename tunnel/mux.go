@@ -1842,6 +1842,21 @@ type Pool struct {
 	// v4.28 名额拒绝日志聚合（按原因分别计数，mu 保护）。
 	stripeDenyLogAt      map[string]time.Time
 	stripeDenySuppressed map[string]int64
+	// v4.29 上行共享 BBR 估计器（每池/每节点一份，懒创建，
+	// bbrSharedMu 保护指针本身；估计状态由 bbrShared.mu 保护）。
+	bbrSharedMu sync.Mutex
+	bbrUp       *bbrShared
+}
+
+// bbrSharedUp 取本池上行共享估计器（懒创建）。capGain 仅首次
+// 创建时生效（配置热改不追溯，重启客户端生效）。
+func (p *Pool) bbrSharedUp(capGain float64) *bbrShared {
+	p.bbrSharedMu.Lock()
+	defer p.bbrSharedMu.Unlock()
+	if p.bbrUp == nil {
+		p.bbrUp = newBBRShared(capGain, time.Now())
+	}
+	return p.bbrUp
 }
 
 // v2RetryInterval v2only 标记多久后重试图复用（服务端可能已升级）。

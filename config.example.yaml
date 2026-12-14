@@ -314,5 +314,6 @@ pool_max_age_sec: 300
 # stripe_uplink_window_kb: 2048 # 上行窗口 KiB（512-16384）
 # stripe_max_sessions: 4        # 每节点同时条带化流数上限（v4.26，1-16；超限走单连接，防测速多流全员扩宽）
 # server_conn_cap_per_ip: 16    # 服务端每 IP 连接上限认知（v4.26，4-64；池上限不超过它）
-# stripe_bbr_enabled: true      # BBR 自适应流控（v4.27，默认开）：inflight 上限钳到约 1.75×BDP，治固定窗口排队/满载延迟；false 回固定窗口
+# stripe_bbr_enabled: true      # BBR 自适应流控（v4.27，默认开；v4.29 每节点共享估计器）：聚合 inflight 钳到约 1.5×聚合 BDP 并按会话分配，治固定窗口排队/满载延迟；false 回固定窗口
+# stripe_bbr_cap_gain: 1.5      # 聚合 cap 系数（v4.29，默认 1.5，范围 1.0-2.5）：调小降满载延迟、可能降峰值吞吐
 # stripe_pacing_enabled: true   # 分片 pacing（v4.27，默认开）：令牌桶 1.15×BtlBw 整形上行分片；false 只关整形

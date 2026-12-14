@@ -256,6 +256,10 @@ type Config struct {
 	// 按 1.15×BtlBw 整形上行分片发送（下行由服务端同开关整形），
 	// 突发额度 128KiB。false 只关整形、保留 BBR cap。
 	StripePacingEnabled *bool `yaml:"stripe_pacing_enabled"`
+	// StripeBBRCapGain 聚合 inflight 上限系数（v4.29 共享估计器）：
+	// 聚合 cap = gain × 聚合 BDP，默认 1.5，范围 1.0-2.5。
+	// 调小降满载延迟、可能降峰值吞吐；调大反之。
+	StripeBBRCapGain float64 `yaml:"stripe_bbr_cap_gain"`
 
 	// pools：每节点一个 v3 复用连接池（懒创建，Batch A）。
 	// 当前节点与被规则指定的节点各有自己的池并行维护；切当前节点
@@ -778,6 +782,9 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	if cfg.StripeMaxSessions < 0 || cfg.StripeMaxSessions > 16 {
 		return nil, fmt.Errorf("stripe_max_sessions %d out of range 1-16 (0 = default 4)", cfg.StripeMaxSessions)
+	}
+	if cfg.StripeBBRCapGain != 0 && (cfg.StripeBBRCapGain < 1.0 || cfg.StripeBBRCapGain > 2.5) {
+		return nil, fmt.Errorf("stripe_bbr_cap_gain %v out of range 1.0-2.5 (0 = default 1.5)", cfg.StripeBBRCapGain)
 	}
 	if cfg.ServerConnCapPerIP < 0 || cfg.ServerConnCapPerIP > 64 || (cfg.ServerConnCapPerIP > 0 && cfg.ServerConnCapPerIP < 4) {
 		return nil, fmt.Errorf("server_conn_cap_per_ip %d out of range 4-64 (0 = default 16)", cfg.ServerConnCapPerIP)

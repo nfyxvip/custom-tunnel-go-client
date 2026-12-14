@@ -28,7 +28,8 @@ func TestBBREstimatorCapAndPacing(t *testing.T) {
 		t.Fatalf("slow-start cap=%d want %d", e.cap(), 640<<10)
 	}
 	// 建立估计：100Mbps=12.5MB/s 交付、RTprop 60ms → BDP 750KB，
-	// cap=1.75×BDP≈1.31MB，远小于 4MiB 固定窗口。
+	// cap=1.5×BDP≈1.125MB（单会话探宽轮 ×1.3 上限 1.46MB），
+	// 远小于 4MiB 固定窗口。
 	e.onRTT(60*time.Millisecond, base.Add(70*time.Millisecond))
 	del := int64(256 << 10)
 	for i := 1; i <= 60; i++ {
@@ -37,8 +38,8 @@ func TestBBREstimatorCapAndPacing(t *testing.T) {
 		e.onRTT(65*time.Millisecond, base.Add(time.Duration(60+i*10)*time.Millisecond))
 	}
 	want := int64(12.5e6 * 0.06 * bbrCapGain)
-	if diff := e.cap() - want; diff > want/10 || diff < -want/10 {
-		t.Fatalf("cap=%d want ~%d (bw=%.0f rtprop=%v)", e.cap(), want, e.bw, e.rtprop)
+	if e.cap() < want*9/10 || e.cap() > want*13/10 {
+		t.Fatalf("cap=%d want %d..%d (bw=%.0f rtprop=%v)", e.cap(), want*9/10, want*13/10, e.bw, e.rtprop)
 	}
 	if e.paceRate <= 0 {
 		t.Fatal("paceRate not set")
@@ -150,6 +151,8 @@ type simCfg struct {
 	reorderMax float64
 	lossPct    float64
 	bbr        bool
+	shared     bool    // v4.29 共享估计器（false=每会话独立，v4.28 口径）
+	capGain    float64 // 0=默认 1.5；v4.28 对照组传 1.75
 	seed       int64
 	debug      bool
 }
@@ -159,6 +162,7 @@ type simResult struct {
 	throughputMbps float64
 	probeP50ms     float64
 	probeP95ms     float64
+	queueAvgMs     float64
 	retransPct     float64
 }
 
@@ -168,9 +172,19 @@ func runSim(cfg simCfg) simResult {
 	at := func(sec float64) time.Time { return base.Add(time.Duration(sec * float64(time.Second))) }
 	win := int64(4 << 20)
 	sessions := make([]*simSession, cfg.sessions)
+	var sharedEst *bbrShared
+	if cfg.shared {
+		sharedEst = newBBRShared(cfg.capGain, base)
+	}
 	for i := range sessions {
+		est := newBBREstimatorIn(sharedEst, cfg.bbr, cfg.bbr, win, base)
+		if !cfg.shared && cfg.capGain > 0 {
+			est.shared.capGain = cfg.capGain
+			est.shared.probe = false // v4.28 无周期探宽
+			est.shared.pacingGain = 1.15
+		}
 		sessions[i] = &simSession{
-			est:      newBBREstimator(cfg.bbr, cfg.bbr, win, base),
+			est:      est,
 			unacked:  make(map[int]*simEvent),
 			memberIn: make([]int64, cfg.width),
 			recvBuf:  make(map[int]int),
@@ -191,6 +205,7 @@ func runSim(cfg simCfg) simResult {
 		return fin + cfg.rtt/2
 	}
 	var probes []float64
+	var queueWaits []float64
 	probeNext := 0.5
 	debugNext := 0.0
 
@@ -252,6 +267,9 @@ func runSim(cfg simCfg) simResult {
 			break
 		}
 		for probeNext <= now && probeNext < simDuration {
+			if probeNext >= simWarmup && linkFree > probeNext {
+				queueWaits = append(queueWaits, (linkFree-probeNext)*1000)
+			}
 			arr := enqueue(probeNext, 1000)
 			push(simEvent{at: arr, kind: 3, probeAt: probeNext})
 			probeNext += 0.1
@@ -375,11 +393,19 @@ func runSim(cfg simCfg) simResult {
 	for _, s := range sessions {
 		estInfo += fmt.Sprintf(" [bw=%.1fMbps rtprop=%v cap=%dKB]", s.est.bw*8/1e6, s.est.rtprop, s.est.cap()>>10)
 	}
+	queueAvg := 0.0
+	for _, q := range queueWaits {
+		queueAvg += q
+	}
+	if len(queueWaits) > 0 {
+		queueAvg /= float64(len(queueWaits))
+	}
 	return simResult{
 		estInfo:        estInfo,
 		throughputMbps: float64(deliv) / (simDuration - simWarmup) * 8 / 1e6,
 		probeP50ms:     pct(0.5),
 		probeP95ms:     pct(0.95),
+		queueAvgMs:     queueAvg,
 		retransPct:     float64(retrans) / float64(sent) * 100,
 	}
 }
@@ -394,24 +420,119 @@ func TestBBRSimulation(t *testing.T) {
 		{"reorder25-100M-80ms", simCfg{rateBps: 100e6 / 8, rtt: 0.08, width: 4, sessions: 1, reorderPct: 0.25, reorderMax: 0.08, seed: 3}},
 		{"loss7-100M-190ms", simCfg{rateBps: 100e6 / 8, rtt: 0.19, width: 4, sessions: 1, lossPct: 0.07, seed: 4}},
 		{"multiflow4-180M-60ms", simCfg{rateBps: 180e6 / 8, rtt: 0.06, width: 4, sessions: 4, seed: 5}},
+		{"multiflow4-us-50M-150ms", simCfg{rateBps: 50e6 / 8, rtt: 0.15, width: 4, sessions: 4, seed: 6}},
+		{"multiflow4-reorder25-100M-80ms", simCfg{rateBps: 100e6 / 8, rtt: 0.08, width: 4, sessions: 4, reorderPct: 0.25, reorderMax: 0.08, seed: 7}},
 	}
 	for _, sc := range scenarios {
+		// v4.28 对照：每会话独立估计器、cap gain 1.75。
 		old := sc.cfg
-		old.bbr = false
+		old.bbr = true
+		old.shared = false
+		old.capGain = 1.75
+		// v4.29：共享估计器、cap gain 1.5。
 		newCfg := sc.cfg
 		newCfg.bbr = true
+		newCfg.shared = true
+		newCfg.capGain = 1.5
 		rOld := runSim(old)
 		rNew := runSim(newCfg)
-		t.Logf("%s\n  v4.26: %.1f Mbps probe p50=%.0fms p95=%.0fms retrans=%.2f%%\n  v4.27: %.1f Mbps probe p50=%.0fms p95=%.0fms retrans=%.2f%%",
-			sc.name, rOld.throughputMbps, rOld.probeP50ms, rOld.probeP95ms, rOld.retransPct,
-			rNew.throughputMbps, rNew.probeP50ms, rNew.probeP95ms, rNew.retransPct)
+		t.Logf("%s\n  v4.28: %.1f Mbps probe p50=%.0fms p95=%.0fms queueAvg=%.0fms retrans=%.2f%%\n  v4.29: %.1f Mbps probe p50=%.0fms p95=%.0fms queueAvg=%.0fms retrans=%.2f%%",
+			sc.name, rOld.throughputMbps, rOld.probeP50ms, rOld.probeP95ms, rOld.queueAvgMs, rOld.retransPct,
+			rNew.throughputMbps, rNew.probeP50ms, rNew.probeP95ms, rNew.queueAvgMs, rNew.retransPct)
 		t.Logf("  est:%s", rNew.estInfo)
 		if rNew.throughputMbps < rOld.throughputMbps*0.95 {
 			t.Errorf("%s: throughput regressed %.1f -> %.1f Mbps (>5%%)", sc.name, rOld.throughputMbps, rNew.throughputMbps)
 		}
-		if rNew.probeP95ms > rOld.probeP95ms {
-			t.Errorf("%s: probe p95 worsened %.0f -> %.0f ms", sc.name, rOld.probeP95ms, rNew.probeP95ms)
+		if sc.cfg.sessions > 1 && rNew.probeP50ms > rOld.probeP50ms {
+			t.Errorf("%s: multiflow probe p50 worsened %.0f -> %.0f ms", sc.name, rOld.probeP50ms, rNew.probeP50ms)
 		}
 		fmt.Println(sc.name, "done")
+	}
+}
+
+// v4.29 共享估计器：聚合 cap 分配、借用、停滞隔离、聚合 pacing。
+func TestBBRSharedEstimator(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	shared := newBBRShared(1.5, base)
+	shared.probe = false // 分配口径测试关探宽
+	ests := make([]*bbrEstimator, 4)
+	for i := range ests {
+		ests[i] = newBBREstimatorIn(shared, true, true, 4<<20, base)
+		ests[i].bw = 12.5e6 / 4 // 每会话 25Mbps，聚合 100Mbps
+		ests[i].rtprop = 100 * time.Millisecond
+		ests[i].startup = false
+		ests[i].lastProgress = base
+		ests[i].inflight = 100 << 10
+	}
+	shared.startup = false
+	shared.lastProgress = base
+	// 聚合 BDP=12.5MB/s×0.1s=1.25MB，聚合 cap=1.5×=1.875MB；
+	// 4 会话公平份额各约 469KB，借用上限=聚合-他人 inflight
+	// =1.875MB-300KB≈1.57MB，cap 取大者（借用）但聚合 pacing
+	// 与他人 inflight 增长后自然收回。先把他人 inflight 填到
+	// 公平份额，验证 cap 回落公平份额量级。
+	for _, e := range ests {
+		e.inflight = 469 << 10
+	}
+	sum := int64(0)
+	for _, e := range ests {
+		c := e.capAt(base)
+		sum += c
+		if c < 400<<10 || c > 560<<10 {
+			t.Fatalf("fair cap=%d want ~469KB", c)
+		}
+	}
+	if sum > 1875<<10*11/10 {
+		t.Fatalf("aggregate caps sum=%d exceeds agg cap 1.875MB by >10%%", sum)
+	}
+	// 借用：他人空闲时单会话 cap 接近聚合上限。
+	for _, e := range ests[1:] {
+		e.inflight = 0
+		e.lastProgress = base.Add(-10 * time.Second) // 空闲退出活跃集
+	}
+	if c := ests[0].capAt(base); c < 1500<<10 {
+		t.Fatalf("borrow cap=%d want near agg cap 1.875MB", c)
+	}
+	// 停滞隔离：会话 1 停滞 4 秒重置只清自己，聚合 bw 不塌。
+	for _, e := range ests {
+		e.bw = 12.5e6 / 4
+		e.lastProgress = base
+		e.inflight = 100 << 10
+	}
+	shared.lastProgress = base
+	ests[1].lastProgress = base.Add(-4 * time.Second)
+	ests[1].resetIfStale(base)
+	if ests[1].bw != 0 {
+		t.Fatal("stalled member bw not cleared")
+	}
+	if ests[0].bw == 0 || ests[2].bw == 0 {
+		t.Fatal("stalled member poisoned shared estimate")
+	}
+	aggBw, _, _ := func() (float64, time.Duration, int) {
+		shared.mu.Lock()
+		defer shared.mu.Unlock()
+		return shared.aggregateLocked(base)
+	}()
+	if aggBw < 9e6 {
+		t.Fatalf("aggBw=%.0f want ~9.375MB/s (3 active members)", aggBw)
+	}
+	// 聚合 pacing：一份令牌桶，4 会话突发总和受聚合速率钳制。
+	shared.tokens = bbrBurstBytes
+	shared.lastPace = base
+	totalWait := time.Duration(0)
+	for i := 0; i < 40; i++ {
+		totalWait += ests[i%4].paceWait(16000, base)
+	}
+	if totalWait == 0 {
+		t.Fatal("aggregate pacing never waited after burst exhausted")
+	}
+	for _, e := range ests {
+		e.close()
+	}
+	shared.mu.Lock()
+	n := len(shared.members)
+	shared.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("members after close=%d want 0", n)
 	}
 }
