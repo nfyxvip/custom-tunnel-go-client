@@ -127,8 +127,10 @@ var (
 	poolGrowWaitTimeout = 45 * time.Second
 	// poolGrowMaxConcurrency 同时在途的池扩容拨号上限（中-10）：
 	// refill 补多条连接时有限并行（不再串行逐条拨），DialStream
-	// 突发扩容也以它为界、不会各自现拨。
-	poolGrowMaxConcurrency = 3
+	// 突发扩容也以它为界、不会各自现拨。v4.27：3→6，配合启动
+	// 预热把 pool_size 条连接尽快建满（池上限仍受每 IP 上限 16
+	// 钳制，拨号失败有退避，不会打成风暴）。
+	poolGrowMaxConcurrency = 6
 	// dialStreamTotalTimeout DialStream 总时限（H-2，v4.11；严-2
 	// 从 120 秒收紧）：池等待、扩容拨号、OPEN（含 busy 重试）与
 	// 回落 DialTunnel 全部计入。取 35 秒 ≈ openTimeout 30 秒 +
@@ -1979,6 +1981,21 @@ func (p *Pool) refillLoop() {
 	t := time.NewTicker(poolRefillInterval)
 	defer t.Stop()
 	defer close(p.refillDone)
+	// v4.27 池预热：启动立即补满 pool_size（旧行为首个 tick 在
+	// 5 秒后，冷启动/切节点后条带升级常因无辅助连接失败或降宽）。
+	select {
+	case <-p.stop:
+		return
+	default:
+	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("pool: panic in refill: %v", r)
+			}
+		}()
+		p.refill()
+	}()
 	for {
 		select {
 		case <-p.stop:

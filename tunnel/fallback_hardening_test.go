@@ -293,7 +293,28 @@ func TestDialStreamTransientGrowFailureKeepsHealthyPool(t *testing.T) {
 	buf, restore := captureLogSync(t)
 	defer restore()
 
-	// 第一条流：池空扩容成功，走复用。
+	// v4.27 池预热：等预热拨号落定（第一条成功、第二条被断），
+	// 池里留一条健康连接后再走原流程。
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pool.growMu.Lock()
+		inFlight := pool.growInFlight
+		pool.growMu.Unlock()
+		if inFlight == 0 && pool.pick() != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pool prewarm did not settle")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// 预热第二条失败留下的退避清掉，让 s2 的扩容真拨号失败。
+	pool.mu.Lock()
+	pool.refillFailures = 0
+	pool.refillRetryAt = time.Time{}
+	pool.muxGrowFailures = 0
+	pool.mu.Unlock()
+	// 第一条流：走预热建好的复用连接。
 	s1, err := DialStream(cfg, "example.com", 443)
 	if err != nil {
 		t.Fatalf("DialStream #1: %v", err)

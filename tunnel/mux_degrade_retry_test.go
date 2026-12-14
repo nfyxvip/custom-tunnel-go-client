@@ -480,6 +480,29 @@ func TestPoolRefillBackoffGateAndReset(t *testing.T) {
 	pool := cfg.Pool()
 	defer pool.Close()
 
+	// v4.27 池预热会先拨一轮并记退避；等它落定后清零计数，
+	// 再按原流程验证退避门。
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pool.growMu.Lock()
+		inFlight := pool.growInFlight
+		pool.growMu.Unlock()
+		pool.mu.Lock()
+		failures := pool.refillFailures
+		pool.mu.Unlock()
+		if inFlight == 0 && failures > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pool prewarm did not settle")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pool.mu.Lock()
+	pool.refillFailures = 0
+	pool.refillRetryAt = time.Time{}
+	pool.mu.Unlock()
+
 	if _, err := pool.growOne(); err == nil || errors.Is(err, errPoolRefillBackoff) {
 		t.Fatalf("first growOne err = %v, want real dial error", err)
 	}

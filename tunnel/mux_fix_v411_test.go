@@ -78,7 +78,7 @@ func TestGrowOneWaiterWokenByPoolClose(t *testing.T) {
 		}
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
-	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, testPSKHex, port, 4, 2, 8, 300), "")
+	cfg, err := LoadConfigWithServer(writeTestConfigPool(t, testPSKHex, port, 16, 2, 16, 300), "")
 	if err != nil {
 		t.Fatal(err)
 	}

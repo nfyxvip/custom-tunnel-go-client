@@ -31,6 +31,22 @@ func (c *Config) stripeEnabled() bool {
 	return *c.StripeEnabled
 }
 
+// stripeBBREnabled BBR 自适应流控开关（v4.27，默认开）。
+func (c *Config) stripeBBREnabled() bool {
+	if c == nil || c.StripeBBREnabled == nil {
+		return true
+	}
+	return *c.StripeBBREnabled
+}
+
+// stripePacingEnabled 分片 pacing 开关（v4.27，默认开）。
+func (c *Config) stripePacingEnabled() bool {
+	if c == nil || c.StripePacingEnabled == nil {
+		return true
+	}
+	return *c.StripePacingEnabled
+}
+
 func (c *Config) stripeWidth() int {
 	if c != nil && c.StripeWidth >= 2 {
 		return c.StripeWidth
@@ -85,10 +101,15 @@ const (
 	// 常超 75ms，旧值误判丢失发 NACK 引发重传风暴（A/B 实锤）。
 	// 实际等待按观测缺口填补时长自适应（gapNackDelayLocked），
 	// 上限 1.2s；真丢包恢复慢几百 ms，换聚合吞吐不塌。
-	stripeGapNackAfter      = 300 * time.Millisecond
-	stripeGapNackMax        = 1200 * time.Millisecond
-	stripeWindowUpdateBytes = 128 << 10
+	stripeGapNackAfter = 300 * time.Millisecond
+	stripeGapNackMax   = 1200 * time.Millisecond
+	// v4.27：信用批处理 128KiB→32KiB，BBR 交付速率/RTT 采样
+	// 更细，服务端等信用的粒度也更小（WINDOW 帧小、控制优先）。
+	stripeWindowUpdateBytes = 32 << 10
 	stripeCloseDrainTimeout = 10 * time.Second
+	// stripeRecvGateFrames deliveryLoop 投递深度门（v4.27，见
+	// deliveryLoop 注释）：16 帧约 256KB 窗口外缓冲上限。
+	stripeRecvGateFrames = 16
 )
 
 // stripeMember 会话的一条成员连接。
@@ -99,13 +120,18 @@ type stripeMember struct {
 	placeholder *Stream // 辅助成员占位流（主成员为 nil）
 	inflight    int64   // 上行已发送未确认字节（sess.mu 保护）
 	dead        bool
+	// v4.27 成员交付速率（ack 归因 EWMA，成员 cap 权重用）。
+	ackedAccum int64
+	rateEWMA   float64
 }
 
 type cliShard struct {
-	data        []byte // = body[4:]
-	body        []byte // 含序号头的完整帧体，发送零拷贝
-	assigned    []*stripeMember
-	lastRequeue time.Time
+	data            []byte // = body[4:]
+	body            []byte // 含序号头的完整帧体，发送零拷贝
+	assigned        []*stripeMember
+	lastRequeue     time.Time
+	lastSentAt      time.Time // v4.27：最近发送时刻（ack RTT 样本）
+	deliveredAtSend int64     // v4.27：首发时已交付量（BBR 交付速率采样）
 }
 
 type stripeSession struct {
@@ -129,6 +155,12 @@ type stripeSession struct {
 	slotHeld  bool
 	// v4.26 缺口填补时长 EMA（乱序程度），驱动 NACK 等待。
 	gapFillEMA time.Duration
+	// v4.27 BBR：上行发送估计器 + 下行到达速率（扩宽判定）+
+	// 成员速率采样时刻。均 sess.mu 保护（adaptLoop 读经锁）。
+	bbrOn        bool
+	upEst        *bbrEstimator
+	downArrival  arrivalRate
+	lastMemberAt time.Time
 
 	mu      sync.Mutex
 	notify  chan struct{}
@@ -174,8 +206,12 @@ func newStripeSession(s *Stream, tok string, width, maxW int, downWin, upWin int
 	if maxW < width {
 		maxW = width
 	}
+	cfg := s.mc.cfgOrNil()
+	bbrOn := cfg.stripeBBREnabled()
 	return &stripeSession{
 		stream: s, tok: tok, width: width, maxW: maxW, downWin: downWin, upWin: upWin,
+		bbrOn:          bbrOn,
+		upEst:          newBBREstimator(bbrOn, cfg.stripePacingEnabled(), upWin, time.Now()),
 		notify:         make(chan struct{}),
 		members:        make(map[*MuxConn]*stripeMember),
 		downBuf:        make(map[uint32][]byte),
@@ -737,6 +773,7 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 	s.noteBytes(false, len(payload))
 	s.touchActivity()
 	sess.mu.Lock()
+	sess.downArrival.add(len(payload), time.Now())
 	if sess.closed {
 		sess.mu.Unlock()
 		return
@@ -849,6 +886,26 @@ func (sess *stripeSession) deliveryLoop() {
 			}
 			sess.waitTimeoutLocked(100 * time.Millisecond)
 			sess.tickLocked()
+		}
+		// v4.27 信用记账修正：recv 队列深度钳到 16 帧再投递，
+		// downDelivered（信用）不再领先应用读取 64 帧（约 1MB
+		// 窗口外排队）。等待期间照常 tick（NACK/信用 flush）。
+		for len(s.recv) >= stripeRecvGateFrames && !sess.closed {
+			select {
+			case <-s.done:
+				sess.mu.Unlock()
+				return
+			default:
+			}
+			sess.waitTimeoutLocked(5 * time.Millisecond)
+			sess.tickLocked()
+			if len(sess.deliverQ) == 0 || !sess.ackReceived {
+				break
+			}
+		}
+		if sess.closed || len(sess.deliverQ) == 0 || !sess.ackReceived {
+			sess.mu.Unlock()
+			continue
 		}
 		data := sess.deliverQ[0]
 		sess.deliverQ = sess.deliverQ[1:]
@@ -978,25 +1035,44 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 	if ackNext > sess.upNextSeq {
 		ackNext = sess.upNextSeq
 	}
+	now := time.Now()
+	var boundarySent time.Time
+	var boundaryDeliveredAtSend int64
 	if ackNext > sess.upAckNext {
+		var lastSent time.Time
 		for seq := sess.upAckNext; seq < ackNext; seq++ {
 			if sh, ok := sess.upUnacked[seq]; ok {
+				share := int64(0)
+				if len(sh.assigned) > 0 {
+					share = int64(len(sh.data)) / int64(len(sh.assigned))
+				}
 				for _, am := range sh.assigned {
 					am.inflight -= int64(len(sh.data))
 					if am.inflight < 0 {
 						am.inflight = 0
 					}
+					am.ackedAccum += share
+				}
+				if sh.lastSentAt.After(lastSent) {
+					lastSent = sh.lastSentAt
+					boundaryDeliveredAtSend = sh.deliveredAtSend
 				}
 				delete(sess.upUnacked, seq)
 			}
 		}
 		sess.upAckNext = ackNext
-		sess.lastUpProgress = time.Now()
+		sess.lastUpProgress = now
+		boundarySent = lastSent
+		if !lastSent.IsZero() {
+			sess.upEst.onRTT(now.Sub(lastSent), now)
+		}
 	}
 	if int64(delivered) > sess.upDelivered {
 		sess.upDelivered = int64(delivered)
-		sess.lastUpProgress = time.Now()
+		sess.lastUpProgress = now
 	}
+	sess.upEst.onDelivered(sess.upDelivered, now, boundarySent, boundaryDeliveredAtSend, sess.upSentBytes-sess.upDelivered)
+	sess.sampleMemberRatesLocked(now)
 	if nack != stripeNackNone && nack >= sess.upAckNext && nack < sess.upNextSeq {
 		if sh, ok := sess.upUnacked[nack]; ok && !sess.queued[nack] &&
 			time.Since(sh.lastRequeue) >= sess.gapNackDelayLocked() {
@@ -1028,7 +1104,8 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 // 窗口耗尽时阻塞（背压），受 deadline/流关闭约束。
 func (sess *stripeSession) writeChunk(p []byte, deadline time.Time) error {
 	sess.mu.Lock()
-	for sess.upSentBytes-sess.upDelivered+int64(len(p)) > sess.upWin {
+	// v4.27：inflight 上限取 BBR cap（协商窗口为硬上限，cap 已钳）。
+	for sess.upSentBytes-sess.upDelivered+int64(len(p)) > sess.upEst.cap() {
 		if sess.closed || sess.stream.closed.Load() {
 			sess.mu.Unlock()
 			return io.ErrClosedPipe
@@ -1078,10 +1155,7 @@ func (sess *stripeSession) memberSender(m *stripeMember) {
 				sess.mu.Unlock()
 				return
 			}
-			capBytes := sess.upWin / 2
-			if capBytes < 256<<10 {
-				capBytes = 256 << 10
-			}
+			capBytes := sess.memberCapLocked(m)
 			if sess.beginSent {
 				seq, shard = sess.popWorkLocked(m, m.inflight < capBytes)
 				if shard != nil {
@@ -1092,6 +1166,11 @@ func (sess *stripeSession) memberSender(m *stripeMember) {
 		}
 		m.inflight += int64(len(shard.data))
 		shard.assigned = append(shard.assigned, m)
+		if shard.lastSentAt.IsZero() {
+			shard.deliveredAtSend = sess.upDelivered
+		}
+		shard.lastSentAt = time.Now()
+		paceWait := sess.upEst.paceWait(len(shard.data), shard.lastSentAt)
 		body := shard.body
 		if body == nil {
 			body = make([]byte, 4+len(shard.data))
@@ -1103,10 +1182,78 @@ func (sess *stripeSession) memberSender(m *stripeMember) {
 		}
 		sess.mu.Unlock()
 
+		if paceWait > 0 && !sess.paceSleep(m, paceWait) {
+			return
+		}
 		err := m.mc.writeFrameClass(FrameStripeData, m.id, body, time.Time{}, true)
 		if err != nil {
 			sess.detachMember(m.mc, true)
 			return
+		}
+	}
+}
+
+// memberCapLocked 单成员上行 inflight 上限（v4.27，见 bbr.go
+// memberCapBytes）。调用方持锁。
+func (sess *stripeSession) memberCapLocked(m *stripeMember) int64 {
+	alive := sess.aliveCountLocked()
+	var rateSum float64
+	rated := 0
+	for _, am := range sess.members {
+		if !am.dead && am.rateEWMA > 0 {
+			rateSum += am.rateEWMA
+			rated++
+		}
+	}
+	avg := 0.0
+	if rated > 0 {
+		avg = rateSum / float64(rated)
+	}
+	return memberCapBytes(sess.bbrOn, sess.upEst.cap(), sess.upWin, alive, m.rateEWMA, avg, 256<<10)
+}
+
+// sampleMemberRatesLocked 成员交付速率 EWMA 采样（WINDOW 到达时
+// 调，间隔攒到 10ms）。调用方持锁。
+func (sess *stripeSession) sampleMemberRatesLocked(now time.Time) {
+	if sess.lastMemberAt.IsZero() {
+		sess.lastMemberAt = now
+		return
+	}
+	dt := now.Sub(sess.lastMemberAt)
+	if dt < 10*time.Millisecond {
+		return
+	}
+	sess.lastMemberAt = now
+	for _, m := range sess.members {
+		rate := float64(m.ackedAccum) / dt.Seconds()
+		m.ackedAccum = 0
+		if m.rateEWMA == 0 {
+			m.rateEWMA = rate
+		} else {
+			m.rateEWMA = m.rateEWMA*0.7 + rate*0.3
+		}
+	}
+}
+
+// paceSleep pacing 等待（可被会话/成员关闭打断）。返回 false 表示
+// 应退出发送 goroutine。分片已计入 inflight/assigned，退出路径由
+// detachMember 回队，不丢片。
+func (sess *stripeSession) paceSleep(m *stripeMember, wait time.Duration) bool {
+	deadline := time.Now().Add(wait)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return true
+		}
+		if remain > 5*time.Millisecond {
+			remain = 5 * time.Millisecond
+		}
+		time.Sleep(remain)
+		sess.mu.Lock()
+		dead := sess.closed || m.dead
+		sess.mu.Unlock()
+		if dead {
+			return false
 		}
 	}
 }
@@ -1231,6 +1378,21 @@ func (sess *stripeSession) adaptLoop() {
 		alive := sess.aliveCountLocked()
 		downBuf := sess.downBufBytes
 		queued := sess.downBufBytes + sess.deliverBytes
+		// v4.27 扩宽 BDP 门：到达 BtlBw × RTprop（上行估计器同
+		// 路径 RTT，未知按 100ms）估下行 BDP cap，inflight 代理
+		// （重组+交付队列）接近 cap 才算真带宽受限。
+		rtprop := sess.upEst.rtprop
+		if rtprop <= 0 {
+			rtprop = 100 * time.Millisecond
+		}
+		downCapEst := int64(sess.downArrival.bw * rtprop.Seconds() * bbrCapGain)
+		if downCapEst < bbrMinCapBytes {
+			downCapEst = bbrMinCapBytes
+		}
+		if downCapEst > sess.downWin {
+			downCapEst = sess.downWin
+		}
+		bbrOn := sess.bbrOn
 		sess.mu.Unlock()
 		if closed {
 			return
@@ -1276,6 +1438,12 @@ func (sess *stripeSession) adaptLoop() {
 			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 1<<20
 			pressure := sess.downWin > 0 && queued*2 > sess.downWin
 			gap := downBuf > 256<<10
+			if bbrOn {
+				// 队列压力改对 BDP cap 度量（固定窗口下永远
+				// “不满”或排队后果才触发）；扩宽另要求 inflight
+				// 接近 cap 或已有乱序缺口堆积，排队型堆积不扩。
+				pressure = queued*2 > downCapEst
+			}
 			// v4.26：重传不再是扩宽信号——乱序路径越重传越
 			// 扩宽是正反馈风暴（A/B 实锤）。重传率偏高时
 			// gap/pressure 也不扩（那多半是乱序堆积而非
@@ -1286,6 +1454,9 @@ func (sess *stripeSession) adaptLoop() {
 			}
 			_ = retxDelta
 			wantGrow := (gap || pressure || rising) && retxRate < 0.05
+			if bbrOn && !gap && queued*2 < downCapEst {
+				wantGrow = false
+			}
 			if wantGrow {
 				sess.adaptPressureRounds++
 			} else {

@@ -243,6 +243,15 @@ type Config struct {
 	// 池目标大小不超过它，避免扩池拨号撞上限被拒空转；
 	// 服务端调高后这里同步调高。范围 4-64。
 	ServerConnCapPerIP int `yaml:"server_conn_cap_per_ip"`
+	// StripeBBREnabled 条带 BBR 风格自适应流控（v4.27，默认开）：
+	// 按交付速率/RTprop 估 BDP，inflight 上限钳到约 1.5×BDP
+	// （协商窗口仍为硬上限），治固定 4MiB/2MiB 窗口远超 BDP 的
+	// 应用层排队（满载延迟）。false 回 v4.26 固定窗口行为。
+	StripeBBREnabled *bool `yaml:"stripe_bbr_enabled"`
+	// StripePacingEnabled 条带分片 pacing（v4.27，默认开）：令牌桶
+	// 按 1.15×BtlBw 整形上行分片发送（下行由服务端同开关整形），
+	// 突发额度 128KiB。false 只关整形、保留 BBR cap。
+	StripePacingEnabled *bool `yaml:"stripe_pacing_enabled"`
 
 	// pools：每节点一个 v3 复用连接池（懒创建，Batch A）。
 	// 当前节点与被规则指定的节点各有自己的池并行维护；切当前节点
