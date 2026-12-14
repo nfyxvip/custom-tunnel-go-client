@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.25
+自定义加密隧道 - Go 客户端（Windows 版）v4.27
 
 client.yaml 已填好你的真实配置（lax1 / sgtx / sgun / sanfo /
 sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
@@ -14,6 +14,21 @@ sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.27 改了什么（BBR 自适应流控，服务端已升级 v2.10.3）：
+- 条带流控从固定窗口（下行 4MiB/上行 2MiB）改成按路径
+  带宽×延迟（BDP）自适应：窗口不再远超需要，下载/看视频
+  时网页、消息等交互流量的满载延迟应明显下降，吞吐不降。
+- 分片发送加 pacing 整形，不再一口气突发塞满队列。
+- 连接池启动预热：打开客户端即建满连接，首条大流不用等。
+- 回滚开关：client.yaml 加 stripe_bbr_enabled: false 回旧
+  固定窗口；stripe_pacing_enabled: false 只关整形。
+  不写即默认开，旧配置直接覆盖 exe 即可。
+
+v4.26 改了什么（条带重传风暴防护，服务端已升级 v2.10.2）：
+- 乱序路径不再误判分片丢失引发重传风暴；并发条带会话
+  上限 4、重传熔断、交互预留硬保护、池上限对齐服务端
+  单 IP 上限 16。
 
 v4.25 改了什么（预判大流 + 自适应宽度，服务端已升级 v2.10.1）：
 - 看视频/下载/测速一开始就用多连接：YouTube/googlevideo/
