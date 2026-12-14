@@ -1641,6 +1641,39 @@ func (m *MuxConn) allocStreamIDLocked() uint32 {
 	}
 }
 
+// slowOpenLogAgg 慢建流日志聚合（v4.30）：晚高峰目标拨号慢时
+// 每条流一条 slow/timeout 日志刷屏（实测一分钟数十条）。
+// 同类日志全局 10 秒最多一条，带被抑制计数；计数器 stats 不受影响。
+var slowOpenLogAgg = struct {
+	sync.Mutex
+	at         map[string]time.Time
+	suppressed map[string]int64
+}{at: map[string]time.Time{}, suppressed: map[string]int64{}}
+
+func logSlowOpen(kind, host string, port int, d time.Duration) {
+	key := kind + "|" + TargetTag(host, port)
+	slowOpenLogAgg.Lock()
+	now := time.Now()
+	if last, ok := slowOpenLogAgg.at[key]; ok && now.Sub(last) < 10*time.Second {
+		slowOpenLogAgg.suppressed[key]++
+		slowOpenLogAgg.Unlock()
+		return
+	}
+	sup := slowOpenLogAgg.suppressed[key]
+	slowOpenLogAgg.suppressed[key] = 0
+	slowOpenLogAgg.at[key] = now
+	slowOpenLogAgg.Unlock()
+	msg := "mux: open stream " + kind + " to %s after %v"
+	if kind == "no-ack-retry" {
+		msg = "mux: open stream to %s no OPEN-ACK within %v, retrying with new stream id"
+	}
+	if sup > 0 {
+		log.Printf(msg+" (+%d similar suppressed)", TargetTag(host, port), d.Round(time.Millisecond), sup)
+	} else {
+		log.Printf(msg, TargetTag(host, port), d.Round(time.Millisecond))
+	}
+}
+
 // openStream 开一条流：分配流 ID、发 OPEN、等 OPEN-ACK 或 RESET。
 // 总时限 openTimeout（30 秒，与服务端目标拨号时限对齐，严-2）；
 // 首个尝试占 openAckRetryTimeout（20 秒）大头窗口，超时未收到
@@ -1697,7 +1730,7 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 	for attempt := 1; ; attempt++ {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			log.Printf("mux: open stream to %s timed out after %v (slow target holding a stream slot)", TargetTag(host, port), time.Since(openStart).Round(time.Millisecond))
+			logSlowOpen("timeout", host, port, time.Since(openStart))
 			return nil, errOpenTimeout
 		}
 		m.mu.Lock()
@@ -1746,7 +1779,7 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 			}
 			if d := time.Since(openStart); d > slowOpenLogThreshold {
 				stats.openSlow.Add(1)
-				log.Printf("mux: open stream to %s slow: %v (target dial slow, stream slot held)", TargetTag(host, port), d.Round(time.Millisecond))
+				logSlowOpen("slow", host, port, d)
 			}
 			if s.likelyBulk {
 				if m.cfg != nil && m.cfg.FlowAllocationEnabled() {
@@ -1764,10 +1797,10 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 			s.fail(errors.New("mux: open stream attempt timed out"))
 			go func() { _ = m.writeFrame(FrameReset, id, nil) }()
 			if attempt >= openMaxAttempts || time.Until(deadline) <= 0 {
-				log.Printf("mux: open stream to %s timed out after %v (slow target holding a stream slot)", TargetTag(host, port), time.Since(openStart).Round(time.Millisecond))
+				logSlowOpen("timeout", host, port, time.Since(openStart))
 				return nil, errOpenTimeout
 			}
-			log.Printf("mux: open stream to %s no OPEN-ACK within %v, retrying with new stream id (attempt %d/%d, server %s)", TargetTag(host, port), attemptWait.Round(time.Millisecond), attempt+1, openMaxAttempts, m.serverName)
+			logSlowOpen("no-ack-retry", host, port, attemptWait)
 			wait *= 2
 		case <-m.done:
 			timer.Stop()
@@ -1835,6 +1868,7 @@ type Pool struct {
 	stripeActiveSessions int
 	stripeBreakerUntil   time.Time // 熔断冷却截止（期间不新升级）
 	stripeProbeActive    bool      // 冷却后单会话探针进行中
+	stripeBypassActive   int       // v4.30 熔断期预判大流窄宽旁路会话数（上限 2）
 	stripeProbeSince     time.Time
 	stripeWinShards      int64 // 当前评估窗分片数
 	stripeWinRetx        int64 // 当前评估窗重传/重复分片数

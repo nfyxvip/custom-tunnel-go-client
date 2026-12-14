@@ -13,17 +13,17 @@ import (
 func TestStripePriorityReserve(t *testing.T) {
 	p := &Pool{cfg: &Config{}} // cap 4
 	for i := 0; i < 3; i++ {
-		if _, ok, _ := p.acquireStripeSlotPriority(false); !ok {
+		if _, _, ok, _ := p.acquireStripeSlotPriority(false); !ok {
 			t.Fatalf("normal slot %d denied", i)
 		}
 	}
-	if _, ok, reason := p.acquireStripeSlotPriority(false); ok || reason != stripeDenySessionCap {
+	if _, _, ok, reason := p.acquireStripeSlotPriority(false); ok || reason != stripeDenySessionCap {
 		t.Fatalf("4th normal should be denied session-cap, ok=%v reason=%s", ok, reason)
 	}
-	if _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
+	if _, _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
 		t.Fatal("priority bulk should get reserved slot")
 	}
-	if _, ok, _ := p.acquireStripeSlotPriority(true); ok {
+	if _, _, ok, _ := p.acquireStripeSlotPriority(true); ok {
 		t.Fatal("cap 4 hard limit for priority too")
 	}
 }

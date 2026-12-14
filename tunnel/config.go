@@ -200,6 +200,12 @@ type Config struct {
 	// 的后缀表（内置或 bulk_host_suffixes）合并。命中即建流
 	// 立即条带化。下载站/测速站域名往这里加。
 	BulkDomains []string `yaml:"bulk_domains"`
+	// BulkPinDefault：youtube/googlevideo 无规则指定节点时的
+	// 默认指定节点名（v4.30，opt-in，默认空=不指定）。晚高峰
+	// 实测 PC 用了无指定测试配置，YouTube 跟当前美国节点走
+	// 连接速度 <2Mbps；填 sgun 后即使规则漏配也自动走 sgun。
+	// 已有 youtube/googlevideo 指定规则时以规则为准。
+	BulkPinDefault string `yaml:"bulk_pin_default"`
 
 	// Batch B 节点质量（v4.22，见 nodequality.go）：控制台展示
 	// 每节点分数与扣分原因（拨号/建流/坏帧/大流吞吐等）。
@@ -843,6 +849,9 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err
 	}
+	if cfg.BulkPinDefault != "" && cfg.serverByName(cfg.BulkPinDefault) == nil && len(cfg.Servers) > 0 {
+		return nil, fmt.Errorf("bulk_pin_default %q: no such server", cfg.BulkPinDefault)
+	}
 	// Batch A：规则指定节点必须存在于 servers（拼错节点名启动即报错，
 	// 不静默落到当前节点——那会让 YouTube 悄悄走错线路还看不出来）。
 	for _, r := range cfg.Rules {
@@ -883,6 +892,12 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	warnListenAddr("console", cfg.ConsoleListen, " (console still requires its token)")
 	cfg.failover = true
 	logGeoDataVersion() // Batch 4：geo 数据版本/过期提醒（每进程一次）
+	// v4.30：无 youtube/googlevideo 指定规则且未设 bulk_pin_default
+	// 时启动警告——晚高峰实测误用无指定测试配置，视频跟当前
+	// 美国节点走连接速度 <2Mbps 且不易察觉。
+	if cfg.BulkPinDefault == "" && !cfg.hasVideoPin() && len(cfg.Servers) > 1 {
+		log.Printf("WARNING: no per-rule node pin for youtube/googlevideo and bulk_pin_default unset; video will follow the current node (evening US nodes may be <2Mbps). Add server: <node> rules or bulk_pin_default: <node>")
+	}
 	return &cfg, nil
 }
 

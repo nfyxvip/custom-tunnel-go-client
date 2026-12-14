@@ -21,14 +21,14 @@ func TestStripeSessionCap(t *testing.T) {
 	if _, ok := p.acquireStripeSlot(); ok {
 		t.Fatal("4th normal session should hit priority reserve")
 	}
-	if _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
+	if _, _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
 		t.Fatal("priority session should use reserved slot (cap 4)")
 	}
-	if _, ok, _ := p.acquireStripeSlotPriority(true); ok {
+	if _, _, ok, _ := p.acquireStripeSlotPriority(true); ok {
 		t.Fatal("5th session should be denied by default cap 4")
 	}
 	p.releaseStripeSlot(false)
-	if _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
+	if _, _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
 		t.Fatal("slot should be reusable after release")
 	}
 	// 配置可调。
@@ -38,10 +38,10 @@ func TestStripeSessionCap(t *testing.T) {
 	if _, ok := p2.acquireStripeSlot(); ok {
 		t.Fatal("cap 2 normal should stop at reserve")
 	}
-	if _, ok, _ := p2.acquireStripeSlotPriority(true); !ok {
+	if _, _, ok, _ := p2.acquireStripeSlotPriority(true); !ok {
 		t.Fatal("cap 2 priority should take reserved slot")
 	}
-	if _, ok, _ := p2.acquireStripeSlotPriority(true); ok {
+	if _, _, ok, _ := p2.acquireStripeSlotPriority(true); ok {
 		t.Fatal("cap 2 should deny 3rd")
 	}
 }

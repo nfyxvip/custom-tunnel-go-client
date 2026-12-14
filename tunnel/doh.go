@@ -307,6 +307,16 @@ func (r *geoIPResolver) resolveIPs(domain string) ([]net.IP, error) {
 // 哪怕无记录）。
 func (r *geoIPResolver) queryPaths(domain string) (ips []net.IP, queryOK bool) {
 	paths := []string{"direct", "tunnel"}
+	// v4.30：直连连续失败 >=9 次（用户网络直连 DoH 长期不可达，
+	// 实测 35 连败）后 auto 模式改隧道优先，不再每轮先等直连
+	// 800ms 超时拖慢 geoip 决策；直连成功一次即恢复直连优先。
+	if r.mode == "" || r.mode == "auto" {
+		r.mu.Lock()
+		if r.directBreaker.consecFail >= 9 {
+			paths = []string{"tunnel", "direct"}
+		}
+		r.mu.Unlock()
+	}
 	if r.mode == "tunnel" {
 		paths = []string{"tunnel", "direct"}
 	} else if r.mode == "direct" {
@@ -384,8 +394,19 @@ func (r *geoIPResolver) notePathResult(path string, ok bool) {
 	}
 	opened := false
 	if b.consecFail >= threshold {
-		// 试探失败（冷却刚结束、计数未清零）会走到这里立即重新熔断。
-		b.until = now.Add(cooldown)
+		// v4.30 指数冷却：30s→60s→120s→240s→300s 封顶。
+		// 直连长期不可达时不再每 30s 试探+打一条日志（实测
+		// 35 连败刷屏）；恢复后成功即清零。
+		shift := b.consecFail - threshold
+		if shift > 4 {
+			shift = 4
+		}
+		cd := cooldown << shift
+		if cd > 300*time.Second {
+			cd = 300 * time.Second
+		}
+		b.until = now.Add(cd)
+		cooldown = cd
 		opened = true
 	}
 	fails := b.consecFail

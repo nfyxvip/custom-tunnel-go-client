@@ -159,8 +159,9 @@ type stripeSession struct {
 	adaptPressureRounds int
 	adaptLastGrowAt     time.Time
 	// v4.26 会话名额（池级上限/熔断探针，abortLocal 释放）。
-	slotProbe bool
-	slotHeld  bool
+	slotProbe  bool
+	slotBypass bool
+	slotHeld   bool
 	// v4.26 缺口填补时长 EMA（乱序程度），驱动 NACK 等待。
 	gapFillEMA time.Duration
 	// v4.27 BBR：上行发送估计器 + 下行到达速率（扩宽判定）+
@@ -444,7 +445,7 @@ func (s *Stream) upgradeStripe() {
 	}
 	// v4.26：并发会话上限 + 重传熔断。名额满/熔断冷却中不升级，
 	// 流留在单连接 bulk 连接（测速多流不再全员扩宽抢池）。
-	probe, slotOK, denyReason := s.mc.pool.acquireStripeSlotPriority(s.likelyBulk)
+	probe, bypass, slotOK, denyReason := s.mc.pool.acquireStripeSlotPriority(s.likelyBulk)
 	if !slotOK {
 		cfg.ensureFlow().stripeSlotDenied.Add(1)
 		s.noteStripeDenial(denyReason)
@@ -458,7 +459,7 @@ func (s *Stream) upgradeStripe() {
 	releaseSlot := func() {
 		if !slotReleased {
 			slotReleased = true
-			s.mc.pool.releaseStripeSlot(probe)
+			s.mc.pool.releaseStripeSlotMode(probe, bypass)
 		}
 	}
 	defer func() {
@@ -476,6 +477,10 @@ func (s *Stream) upgradeStripe() {
 			width = stripeProbeWidth
 		}
 		maxW = stripeProbeWidth
+	}
+	if bypass {
+		// v4.30 熔断旁路：预判大流窄宽 2，不扩宽。
+		width, maxW = 2, 2
 	}
 	if s.mc.stripeMaxWidth > 0 {
 		if width > s.mc.stripeMaxWidth {
@@ -520,6 +525,7 @@ func (s *Stream) upgradeStripe() {
 	}
 	sess := newStripeSession(s, tok, width, maxW, downWin, upWin)
 	sess.slotProbe = probe
+	sess.slotBypass = bypass
 	sess.slotHeld = true
 	if !s.stripePtr.CompareAndSwap(nil, sess) {
 		return
@@ -757,7 +763,7 @@ func (sess *stripeSession) abortLocal() {
 	}
 	sess.closed = true
 	sess.upEst.close() // v4.29：退出共享聚合，份额立即释放
-	slotProbe, slotHeld := sess.slotProbe, sess.slotHeld
+	slotProbe, slotBypass, slotHeld := sess.slotProbe, sess.slotBypass, sess.slotHeld
 	sess.slotHeld = false
 	members := make([]*stripeMember, 0, len(sess.members))
 	for _, m := range sess.members {
@@ -774,7 +780,7 @@ func (sess *stripeSession) abortLocal() {
 		}
 	}
 	if slotHeld && sess.stream.mc != nil && sess.stream.mc.pool != nil {
-		sess.stream.mc.pool.releaseStripeSlot(slotProbe)
+		sess.stream.mc.pool.releaseStripeSlotMode(slotProbe, slotBypass)
 	}
 }
 
@@ -838,7 +844,7 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 			cfg.ensureFlow().stripeDupShards.Add(1)
 		}
 		if s.mc.pool != nil {
-			s.mc.pool.noteStripeShard(true)
+			s.mc.pool.noteStripeDup()
 		}
 		return
 	}
@@ -848,7 +854,7 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 			cfg.ensureFlow().stripeDupShards.Add(1)
 		}
 		if s.mc.pool != nil {
-			s.mc.pool.noteStripeShard(true)
+			s.mc.pool.noteStripeDup()
 		}
 		return
 	}
@@ -1574,12 +1580,19 @@ func (sess *stripeSession) growBy(step int, reason string) {
 	if joined == 0 {
 		return
 	}
+	sess.mu.Lock()
+	nowAlive := sess.aliveCountLocked()
+	closedNow := sess.closed
+	sess.mu.Unlock()
+	// JOIN 途中流可能刚结束、成员被全部摘除（实测日志
+	// "width grown 4->0"）：此时既没真扩宽也不该计数，
+	// 直接静默返回，免得日志误导排查。
+	if closedNow || nowAlive <= alive {
+		return
+	}
 	if cfg := s.mc.cfgOrNil(); cfg != nil {
 		cfg.ensureFlow().stripeWidthGrow.Add(1)
 	}
-	sess.mu.Lock()
-	nowAlive := sess.aliveCountLocked()
-	sess.mu.Unlock()
 	log.Printf("stripe: width grown %d->%d max=%d reason=%s host=%s server=%s",
 		alive, nowAlive, sess.maxW, reason, TargetTag(s.host, s.port), s.mc.serverName)
 }

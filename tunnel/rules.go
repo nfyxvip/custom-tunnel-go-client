@@ -41,10 +41,30 @@ func (c *Config) Route(host string) string {
 // 不命中就落到下一条规则；geoip:CN 规则：IP 目标直接查内置 CN 段；域名目标
 // 先用 DoH 解析（有缓存），DoH 失败/超时时该规则视为不匹配，落到下一条
 // 规则/默认动作，绝不阻塞连接。
+// hasVideoPin 是否已有 youtube/googlevideo 指定节点规则。
+func (c *Config) hasVideoPin() bool {
+	for _, r := range c.Rules {
+		if r.Server != "" && (containsFold(r.Pattern, "youtube") || containsFold(r.Pattern, "googlevideo")) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFold(s, sub string) bool {
+	return strings.Contains(strings.ToLower(s), sub)
+}
+
 func (c *Config) RouteDecision(host string) RouteDecision {
 	// Batch 4：尾随点归一化——example.com. 与 example.com 是同一目标，
 	// 不归一则绕过 *.example.com / geosite / geoip 全部规则落默认动作。
 	h := NormalizeTargetHost(host)
+	// v4.30 bulk_pin_default（opt-in）：youtube/googlevideo 无
+	// 指定规则时默认指定节点，防误用无指定配置视频走慢节点。
+	if c.BulkPinDefault != "" && !c.hasVideoPin() &&
+		(matchPattern("*.youtube.com", h) || matchPattern("*.googlevideo.com", h) || h == "youtube.com" || h == "googlevideo.com") {
+		return RouteDecision{Action: "proxy", Server: c.BulkPinDefault, Pattern: "bulk_pin_default", Source: "bulk-pin-default", Bulk: true}
+	}
 	for _, r := range c.Rules {
 		if cc, ok := parseGeoSitePattern(r.Pattern); ok {
 			if c.matchGeoSite(cc, h) {
