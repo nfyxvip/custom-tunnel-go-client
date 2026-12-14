@@ -362,6 +362,9 @@ func seedQuality(cfg *Config, name string, q *nodeQuality) {
 	qs := cfg.ensureQuality()
 	qs.mu.Lock()
 	q.lastDecay = time.Now()
+	if q.bulkRateMbpsEWMA > 0 && q.lastThroughputAt.IsZero() {
+		q.lastThroughputAt = time.Now() // v4.24：种子吞吐视为刚测的
+	}
 	qs.nodes[name] = q
 	qs.mu.Unlock()
 }

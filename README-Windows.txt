@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.23
+自定义加密隧道 - Go 客户端（Windows 版）v4.24
 
 client.yaml 已填好你的真实配置（lax1 / sgtx / sgun / sanfo /
 sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
@@ -14,6 +14,15 @@ sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.24 改了什么（节点质量评分重校准）：
+- 节点分数改为速度优先：实测下行吞吐占 55 分，延迟只占
+  10 分。以前慢节点可能 95 分、快节点 77 分，现在分数排名
+  和测速排名一致。逐台跑一次 fast.com（或下个大文件），
+  控制台分数就会按实测速度重排，原因里写明实测下行 Mbps。
+- 还没测过吞吐的节点显示 ~XX 分（估算，无吞吐数据），
+  测过之后变成实测分；15 分钟没新数据自动变回估算。
+- 自动切换仍默认关；覆盖 exe 即可，client.yaml 不用改。
 
 v4.23 改了什么（Batch C，服务端已升级 v2.10.0）：
 - 单流条带化：看视频/下载的大流量自动拆到 4 条连接并行传，

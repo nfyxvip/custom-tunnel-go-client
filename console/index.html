@@ -160,8 +160,8 @@ async function refresh() {
     // 与流分配计数。全部 textContent 拼接防注入。
     const nq = document.getElementById('nodeQuality');
     if (state.nodeQuality && state.nodeQuality.length) {
-      nq.textContent = '节点质量：' + state.nodeQuality.map(q =>
-        q.name + ' ' + (q.score < 0 ? '样本不足' : q.score + ' 分') +
+      nq.textContent = '节点质量（速度优先）：' + state.nodeQuality.map(q =>
+        q.name + ' ' + (q.score < 0 ? '样本不足' : (q.estimate ? '~' : '') + q.score + ' 分' + (q.estimate ? '（估算）' : '')) +
         (q.bad ? ' [质量差]' : '') +
         (q.reasons && q.reasons.length && q.score >= 0 ? '（' + q.reasons.join('；') + '）' : '')
       ).join('；') + (state.autoSwitch && state.autoSwitch.enabled

@@ -501,6 +501,7 @@ func (sess *stripeSession) detachMember(mc *MuxConn, connDied bool) {
 				sess.queued[seq] = true
 				if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
 					cfg.ensureFlow().stripeRetransmit.Add(1)
+					cfg.noteNodeStripe(sess.stream.mc.serverName, true)
 				}
 				break
 			}
@@ -642,6 +643,7 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 	sess.mu.Unlock()
 	if cfg := s.mc.cfgOrNil(); cfg != nil {
 		cfg.ensureFlow().stripeShardsDown.Add(1)
+		cfg.noteNodeStripe(s.mc.serverName, false)
 	}
 }
 
@@ -837,6 +839,7 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 				sess.queued[nack] = true
 				if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
 					cfg.ensureFlow().stripeRetransmit.Add(1)
+					cfg.noteNodeStripe(sess.stream.mc.serverName, true)
 				}
 			}
 		}
@@ -880,6 +883,7 @@ func (sess *stripeSession) writeChunk(p []byte, deadline time.Time) error {
 	sess.mu.Unlock()
 	if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
 		cfg.ensureFlow().stripeShardsUp.Add(1)
+		cfg.noteNodeStripe(sess.stream.mc.serverName, false)
 	}
 	return nil
 }
