@@ -176,15 +176,17 @@ func TestDialStreamDeadPoolNoOrphan(t *testing.T) {
 	pool := cfg.Pool()
 	defer pool.Close()
 
-	// 第一条流现拨一条连接进池，再同步补满到 2 条。
-	// （后台 refill 每 5 秒才跑，测试全程不到 1 秒，不会中途插手。）
+	// v4.27 池预热启动即补满 2 条；等预热落定再走原流程。
+	deadline := time.Now().Add(5 * time.Second)
+	for healthyConns(pool) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("healthy conns after prewarm = %d, want 2", healthyConns(pool))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	s1, err := DialStream(cfg, "example.com", 443)
 	if err != nil {
 		t.Fatalf("DialStream #1: %v", err)
-	}
-	pool.refill()
-	if n := healthyConns(pool); n != 2 {
-		t.Fatalf("healthy conns after refill = %d, want 2", n)
 	}
 	if accepted.Load() != 2 {
 		t.Fatalf("accepted conns = %d, want 2", accepted.Load())
