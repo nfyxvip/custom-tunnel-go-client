@@ -33,11 +33,18 @@ const (
 	// stripeBreakerWindow 评估窗长：窗内累计，超时重置。
 	stripeBreakerWindow = 10 * time.Second
 	// stripeBreakerCooldown 熔断冷却：期间不新升级条带。
-	stripeBreakerCooldown = 60 * time.Second
+	// v4.29 由 60s 降到 30s：2026-12-14 晚高峰实测 lax1 熔断
+	// 后视频流在冷却期只能单连接，丢包/乱序路径单流约
+	// 2Mbps 不够 1440p60（需 >20Mbps）；30s+探针干净 10s
+	// 恢复，风暴复发仍会被重传率再次熔断。
+	stripeBreakerCooldown = 30 * time.Second
 	// stripeProbeCleanFor 探针会话干净运行时长，达到即解除熔断。
 	stripeProbeCleanFor = 10 * time.Second
-	// stripeProbeWidth 探针会话宽度上限（窄宽度试探）。
-	stripeProbeWidth = 2
+	// stripeProbeWidth 探针会话宽度上限。v4.29 由 2 提到 4
+	// （=正常初始宽度）：探针期视频单流宽度 2 在乱序路径
+	// 撑不起 1440p60；探针仍限单会话，风暴风险由重传率
+	// 熔断兜底。
+	stripeProbeWidth = 4
 )
 
 // stripeMaxSessions 每节点并发条带会话上限（默认 4）。
