@@ -457,6 +457,24 @@ type NodePoolStat struct {
 	CleanConns  int `json:"cleanConns"`  // 无大流的干净连接数
 	BulkStreams int `json:"bulkStreams"` // 已确认大流数
 	Streams     int `json:"streams"`     // 活动流总数
+	// v4.32 per-conn 吞吐贡献与聚合吞吐（控制台）：每条池
+	// 连接的帧字节与自建连平均速率，及节点合计。
+	Conns       []ConnStat `json:"conns"`
+	BytesDown   int64      `json:"bytesDown"`
+	BytesUp     int64      `json:"bytesUp"`
+	AggDownMbps float64    `json:"aggDownMbps"`
+	AggUpMbps   float64    `json:"aggUpMbps"`
+}
+
+// ConnStat 单条池连接的吞吐贡献快照。
+type ConnStat struct {
+	BytesDown int64   `json:"bytesDown"`
+	BytesUp   int64   `json:"bytesUp"`
+	AgeSec    int64   `json:"ageSec"`
+	DownMbps  float64 `json:"downMbps"`
+	UpMbps    float64 `json:"upMbps"`
+	Streams   int     `json:"streams"`
+	Bulk      bool    `json:"bulk"`
 }
 
 // NodePoolStats 返回全部节点的池状态（按配置顺序）。
@@ -487,6 +505,25 @@ func (c *Config) NodePoolStats() []NodePoolStat {
 				} else {
 					st.CleanConns++
 				}
+				cs := ConnStat{
+					BytesDown: mc.bytesDownTotal.Load(),
+					BytesUp:   mc.bytesUpTotal.Load(),
+					Streams:   mc.streamCount(),
+					Bulk:      bs > 0,
+				}
+				if !mc.createdAt.IsZero() {
+					age := time.Since(mc.createdAt)
+					cs.AgeSec = int64(age.Seconds())
+					if age > 0 {
+						cs.DownMbps = float64(cs.BytesDown) * 8 / age.Seconds() / 1e6
+						cs.UpMbps = float64(cs.BytesUp) * 8 / age.Seconds() / 1e6
+					}
+				}
+				st.Conns = append(st.Conns, cs)
+				st.BytesDown += cs.BytesDown
+				st.BytesUp += cs.BytesUp
+				st.AggDownMbps += cs.DownMbps
+				st.AggUpMbps += cs.UpMbps
 			}
 			p.mu.Unlock()
 		}

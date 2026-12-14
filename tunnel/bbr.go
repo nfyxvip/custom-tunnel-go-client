@@ -65,11 +65,12 @@ type bbrBwSample struct {
 // mu 保护全部字段；会话估计器的方法持会话锁再取本锁，顺序固定
 // （会话锁 -> shared.mu），shared 内不回调会话，无死锁环。
 type bbrShared struct {
-	mu         sync.Mutex
-	capGain    float64
-	pacingGain float64
-	probe      bool // 单会话周期探宽（仿真对照组可关）
-	members    map[*bbrEstimator]struct{}
+	mu          sync.Mutex
+	capGain     float64
+	pacingGain  float64
+	probe       bool // 单会话周期探宽（仿真对照组可关）
+	paceGateOff bool // 关闭 inflight pacing 门控（仿真对照组用，生产恒 false）
+	members     map[*bbrEstimator]struct{}
 
 	// 聚合 Startup 状态：聚合交付够大且聚合 bw 平台后退出。
 	startup       bool
@@ -89,6 +90,10 @@ type bbrShared struct {
 	lastPace time.Time
 	// lastProgress 最近一次任一会话交付推进（聚合停滞看门狗）。
 	lastProgress time.Time
+	// aggCapBytes/aggInflight 最近一次重算的聚合 cap 与聚合
+	// inflight（pacing 门控用，见 paceWait）。
+	aggCapBytes int64
+	aggInflight int64
 }
 
 func newBBRShared(capGain float64, now time.Time) *bbrShared {
@@ -108,8 +113,17 @@ func newBBRShared(capGain float64, now time.Time) *bbrShared {
 }
 
 // bbrEstimator 单会话单方向的估计句柄：自己的交付速率/RTprop
-// 采样 + 共享聚合的 cap 分配与 pacing。非并发安全：调用方持
-// 会话锁访问（paceWait 同样在会话锁内预留，睡眠在锁外）。
+// 采样 + 共享聚合的 cap 分配与 pacing。
+//
+// 锁纪律（v2.10.8/v4.32 审计 Batch2 修复跨会话数据竞争）：
+// 本结构体全部可变字段只在 shared.mu 内读写——聚合重算
+// （aggregateLocked/recomputeLocked）持 shared.mu 读其他会话
+// 的 bw/rtprop/inflight/lastProgress，若 onDelivered/onRTT 在
+// 锁外写自己的字段即与之竞争（v2.10.5/v4.29 引入共享估计器
+// 时 onDelivered 前半段、onRTT 全段、cap() 都在锁外）。
+// enabled/pacing/maxWin/start/shared 建后不变，可锁外读。
+// 调用方通常先持会话锁再进本锁（顺序固定 会话锁->shared.mu），
+// shared 内不回调会话，无死锁环。paceWait 的睡眠在锁外。
 type bbrEstimator struct {
 	enabled bool
 	pacing  bool
@@ -170,7 +184,12 @@ func (e *bbrEstimator) close() {
 // 即边界分片在途期间的交付速率。乱序缺口填补的信用突发、慢
 // 启动首批突发都不会尖峰误读（分子分母同含缺口/RTT 时长）。
 func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Time, boundaryDeliveredAtSend, inflight int64) {
-	if e == nil || delivered <= e.delivered {
+	if e == nil {
+		return
+	}
+	e.shared.mu.Lock()
+	defer e.shared.mu.Unlock()
+	if delivered <= e.delivered {
 		return
 	}
 	delta := delivered - e.delivered
@@ -193,12 +212,10 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 			}
 		}
 	}
-	e.shared.mu.Lock()
 	e.shared.aggDelivered += delta
 	e.shared.lastProgress = now
 	e.shared.checkStartupExitLocked(now)
 	e.recomputeLocked(now)
-	e.shared.mu.Unlock()
 }
 
 // checkStartupExitLocked 聚合 bw 平台判定：聚合交付够大后每
@@ -245,6 +262,8 @@ func (e *bbrEstimator) onRTT(rtt time.Duration, now time.Time) {
 	if e == nil || rtt <= 0 {
 		return
 	}
+	e.shared.mu.Lock()
+	defer e.shared.mu.Unlock()
 	switch {
 	case e.rtprop == 0 || rtt < e.rtprop:
 		e.rtprop = rtt
@@ -260,9 +279,7 @@ func (e *bbrEstimator) onRTT(rtt time.Duration, now time.Time) {
 		e.rtpropAt = now
 	}
 	e.pruneSamples(now)
-	e.shared.mu.Lock()
 	e.recomputeLocked(now)
-	e.shared.mu.Unlock()
 }
 
 func (e *bbrEstimator) pruneSamples(now time.Time) {
@@ -369,6 +386,7 @@ func (e *bbrEstimator) recomputeLocked(now time.Time) {
 		return
 	}
 	aggCap, aggBw, active := s.aggCapLocked(now)
+	s.aggCapBytes = aggCap
 	e.startup = s.startup || e.bw == 0 // 本会话无估计时仍算 Startup（停滞重置后展示口径）
 	// pacing 聚合速率：Startup 期增益 2.89（BBR Startup），稳态 1.15。
 	if e.pacing && aggBw > 0 {
@@ -386,6 +404,12 @@ func (e *bbrEstimator) recomputeLocked(now time.Time) {
 	}
 	var wSum, wSelf float64
 	var othersInflight int64
+	s.aggInflight = 0
+	for m := range s.members {
+		if m.enabled && !m.closed {
+			s.aggInflight += m.inflight
+		}
+	}
 	for m := range s.members {
 		if !m.enabled || m.closed {
 			continue
@@ -454,7 +478,51 @@ func (e *bbrEstimator) cap() int64 {
 	if e == nil {
 		return 0
 	}
+	e.shared.mu.Lock()
+	defer e.shared.mu.Unlock()
 	return e.capBytes
+}
+
+// rtpropValue 当前 RTprop 估计（锁内读，adaptLoop/队头重复判定用）。
+func (e *bbrEstimator) rtpropValue() time.Duration {
+	if e == nil {
+		return 0
+	}
+	e.shared.mu.Lock()
+	defer e.shared.mu.Unlock()
+	return e.rtprop
+}
+
+// bbrSnapshot 估计器可观测快照（控制台/汇总日志）：本会话
+// bw/rtprop/cap/pacing 速率 + 聚合 cap/inflight。windowLimited
+// 表示 BDP 估计已超协商窗口、cap 被窗口钳住（窗口 vs BDP
+// 协调的直接证据：此时扩窗才有用，加宽成员无用）。
+type bbrSnapshot struct {
+	BwBps         float64
+	RTprop        time.Duration
+	CapBytes      int64
+	PaceRateBps   float64
+	AggCapBytes   int64
+	AggInflight   int64
+	WindowLimited bool
+}
+
+func (e *bbrEstimator) snapshot() bbrSnapshot {
+	if e == nil {
+		return bbrSnapshot{}
+	}
+	e.shared.mu.Lock()
+	defer e.shared.mu.Unlock()
+	snap := bbrSnapshot{
+		BwBps: e.bw, RTprop: e.rtprop, CapBytes: e.capBytes,
+		PaceRateBps: e.paceRate, AggCapBytes: e.shared.aggCapBytes,
+		AggInflight: e.shared.aggInflight,
+	}
+	if e.bw > 0 && e.rtprop > 0 && e.maxWin > 0 &&
+		e.bw*e.rtprop.Seconds()*e.shared.capGain > float64(e.maxWin) {
+		snap.WindowLimited = true
+	}
+	return snap
 }
 
 // paceWait 预留 n 字节的聚合 pacing 额度，返回发送前应等待的
@@ -472,6 +540,22 @@ func (e *bbrEstimator) paceWait(n int, now time.Time) time.Duration {
 	e.recomputeLocked(now)
 	rate := e.paceRate
 	if rate < bbrMinPaceRateBps {
+		return 0
+	}
+	// 两层 BBR 协调（v2.10.8/v4.32）：节点内核每连接 BBR+fq
+	// 已在连接层 pacing，应用层聚合 pacing 的价值只在聚合
+	// inflight 接近 cap 时摊平信用批处理引发的突发；inflight
+	// 不足聚合 cap 一半时（启动爬升/缺口恢复/交互小流）再
+	// pacing 只是叠加延迟、拖慢 ramp（双重限速）。此时不扣
+	// 令牌直接放行，突发量仍被 cap 本身有界约束。
+	if !s.paceGateOff && s.aggCapBytes > 0 && s.aggInflight < s.aggCapBytes/2 {
+		if dt := now.Sub(s.lastPace).Seconds(); dt > 0 {
+			s.tokens += dt * rate
+			if s.tokens > bbrBurstBytes {
+				s.tokens = bbrBurstBytes
+			}
+			s.lastPace = now
+		}
 		return 0
 	}
 	if dt := now.Sub(s.lastPace).Seconds(); dt > 0 {

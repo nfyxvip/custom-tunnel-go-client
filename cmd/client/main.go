@@ -91,6 +91,7 @@ func main() {
 	}
 	// Batch B：节点质量自动切换监控（配置开启时才真正启动）。
 	cfg.StartNodeQualityMonitor()
+	cfg.StartFlowStatsLogger() // v4.32：5 分钟可观测性汇总日志
 
 	// 系统代理管理器：启动时按配置决定是否开启，控制台的按钮可随时开关，
 	// 退出时恢复 Enable() 前保存的旧值。

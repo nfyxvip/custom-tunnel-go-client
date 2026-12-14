@@ -654,10 +654,15 @@ type MuxConn struct {
 	// bytesDownPending 下行字节聚合（Batch B）：攒满 1MiB 才
 	// 上报节点质量，避免每帧抢 quality 锁。
 	bytesDownPending atomic.Int64
-	mu               sync.Mutex
-	streams          map[uint32]*Stream
-	nextID           uint32
-	done             chan struct{}
+	// v4.32 per-conn 吞吐贡献（帧字节，控制台 NodePoolStat）：
+	// 下行在 readLoop 按到达连接计（条带分片归实际成员连接），
+	// 上行在 writerLoop 写出成功后计。
+	bytesDownTotal atomic.Int64
+	bytesUpTotal   atomic.Int64
+	mu             sync.Mutex
+	streams        map[uint32]*Stream
+	nextID         uint32
+	done           chan struct{}
 	// readDone/pingDone 在 readLoop/pingLoop 退出时关闭（非 nil 时），
 	// 供测试 join 后再恢复全局时限变量，避免 -race 误报/真竞态。
 	readDone   chan struct{}
@@ -942,6 +947,9 @@ func (m *MuxConn) writerLoop() {
 		}
 		cur = req
 		err := m.writeRawFrame(req.fr)
+		if err == nil {
+			m.bytesUpTotal.Add(int64(len(req.fr)))
+		}
 		if err != nil && isWriteTimeout(err) {
 			log.Printf("mux: write timeout to server %s, marking conn dead", m.serverName)
 			m.closeAll()
@@ -1347,6 +1355,7 @@ func (m *MuxConn) readLoop() {
 		m.noteInbound()
 		switch typ {
 		case FrameData:
+			m.bytesDownTotal.Add(int64(len(body)))
 			m.mu.Lock()
 			s, ok := m.streams[id]
 			m.mu.Unlock()
@@ -1410,6 +1419,7 @@ func (m *MuxConn) readLoop() {
 			}
 			switch typ {
 			case FrameStripeData:
+				m.bytesDownTotal.Add(int64(len(body)))
 				if len(body) >= 5 {
 					seq := uint32(body[0])<<24 | uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
 					if m.cfg != nil && m.bytesDownPending.Add(int64(len(body)-4)) >= 1<<20 {

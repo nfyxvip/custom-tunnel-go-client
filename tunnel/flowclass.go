@@ -31,6 +31,8 @@
 package tunnel
 
 import (
+	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +76,11 @@ var defaultBulkHostSuffixes = []string{
 type flowState struct {
 	mu        sync.Mutex
 	bulkHosts map[string]time.Time // host -> 过期时刻
+	// sessions 活跃条带会话注册表（v4.32 可观测性：控制台
+	// per-video-flow 实际宽度/单流吞吐）。mu 保护。
+	sessions map[*stripeSession]struct{}
+	// summaryOnce 5 分钟汇总日志 goroutine 只启一次。
+	summaryOnce sync.Once
 
 	classifiedBulk      atomic.Int64 // 运行中被分类为大流的流数
 	likelyBulkPlaced    atomic.Int64 // 预判大流落到 bulk 连接次数
@@ -102,6 +109,195 @@ type flowState struct {
 	stripeBreakerTrips  atomic.Int64 // v4.26 重传熔断触发次数
 	stripeDupShards     atomic.Int64 // v4.26 重复分片到达（乱序误重传证据）
 	stripeSlotDenied    atomic.Int64 // v4.26 会话上限/熔断拒绝升级次数
+	// v4.32 审计 Batch2 可观测性计数（控制台+5 分钟汇总）：
+	// JOIN 成功率、重传拆分、缺口时长分布、pacing 等待、
+	// RTT/loaded RTT、WINDOW 重发、扩宽原因与抑制。
+	stripeJoinOK         atomic.Int64
+	stripeJoinFail       atomic.Int64
+	stripeRetxNack       atomic.Int64 // NACK 触发上行重传
+	stripeRetxMemberLoss atomic.Int64 // 成员死亡回队重传
+	stripeWindowResend   atomic.Int64 // WINDOW 信用周期重发
+	gapCount             atomic.Int64
+	gapNanos             atomic.Int64
+	gapHist              [5]atomic.Int64 // <=100/300/600/1200/>1200ms
+	paceWaitCount        atomic.Int64
+	paceWaitNanos        atomic.Int64
+	paceWaitMaxNanos     atomic.Int64
+	rttCount             atomic.Int64 // ack RTT 样本（loaded RTT）
+	rttNanos             atomic.Int64
+	rtpropNanos          atomic.Int64
+	growReorder          atomic.Int64 // 扩宽原因：乱序队列
+	growPressure         atomic.Int64 // 扩宽原因：网络队列压力
+	growRising           atomic.Int64 // 扩宽原因：速率爬升
+	growSuppressed       atomic.Int64 // 交付积压抑制扩宽次数
+}
+
+// noteGap 记录一次下行缺口填补时长。
+func (f *flowState) noteGap(d time.Duration) {
+	if d < 0 {
+		return
+	}
+	f.gapCount.Add(1)
+	f.gapNanos.Add(int64(d))
+	switch {
+	case d <= 100*time.Millisecond:
+		f.gapHist[0].Add(1)
+	case d <= 300*time.Millisecond:
+		f.gapHist[1].Add(1)
+	case d <= 600*time.Millisecond:
+		f.gapHist[2].Add(1)
+	case d <= 1200*time.Millisecond:
+		f.gapHist[3].Add(1)
+	default:
+		f.gapHist[4].Add(1)
+	}
+}
+
+// notePaceWait 记录一次上行 BBR pacing 等待。
+func (f *flowState) notePaceWait(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	f.paceWaitCount.Add(1)
+	f.paceWaitNanos.Add(int64(d))
+	for {
+		old := f.paceWaitMaxNanos.Load()
+		if int64(d) <= old || f.paceWaitMaxNanos.CompareAndSwap(old, int64(d)) {
+			return
+		}
+	}
+}
+
+// noteRTT 记录 ack RTT 样本（loaded）与同期 RTprop。
+func (f *flowState) noteRTT(rtt, rtprop time.Duration) {
+	if rtt <= 0 {
+		return
+	}
+	f.rttCount.Add(1)
+	f.rttNanos.Add(int64(rtt))
+	if rtprop > 0 {
+		f.rtpropNanos.Add(int64(rtprop))
+	}
+}
+
+// registerStripeSession / unregisterStripeSession 维护活跃
+// 条带会话注册表（控制台 per-flow 宽度/吞吐）。
+func (f *flowState) registerStripeSession(sess *stripeSession) {
+	f.mu.Lock()
+	if f.sessions == nil {
+		f.sessions = make(map[*stripeSession]struct{})
+	}
+	f.sessions[sess] = struct{}{}
+	f.mu.Unlock()
+}
+
+func (f *flowState) unregisterStripeSession(sess *stripeSession) {
+	f.mu.Lock()
+	delete(f.sessions, sess)
+	f.mu.Unlock()
+}
+
+// StripeFlowStat 单条活跃条带流的控制台快照：实际宽度
+// （存活成员数 1/2/4/8）、单流吞吐、队列拆分、熔断状态。
+// HostTag 为匿名哈希标签，不暴露目标。
+type StripeFlowStat struct {
+	HostTag        string  `json:"hostTag"`
+	Server         string  `json:"server"`
+	Width          int     `json:"width"` // 实际存活成员数
+	MaxWidth       int     `json:"maxWidth"`
+	BytesUp        int64   `json:"bytesUp"`
+	BytesDown      int64   `json:"bytesDown"`
+	RateMbps       float64 `json:"rateMbps"` // 单流平均吞吐（自升级起）
+	ReorderBytes   int64   `json:"reorderQueueBytes"`
+	DeliveryBytes  int64   `json:"deliveryQueueBytes"`
+	BreakerTripped bool    `json:"breakerTripped"`
+	Probe          bool    `json:"probe"`
+	Bypass         bool    `json:"bypass"`
+}
+
+// stripeFlowStats 快照全部活跃条带流。
+func (c *Config) stripeFlowStats() []StripeFlowStat {
+	f := c.ensureFlow()
+	f.mu.Lock()
+	sessions := make([]*stripeSession, 0, len(f.sessions))
+	for sess := range f.sessions {
+		sessions = append(sessions, sess)
+	}
+	f.mu.Unlock()
+	out := make([]StripeFlowStat, 0, len(sessions))
+	for _, sess := range sessions {
+		sess.mu.Lock()
+		if sess.closed {
+			sess.mu.Unlock()
+			continue
+		}
+		st := StripeFlowStat{
+			HostTag:       TargetTag(sess.stream.host, sess.stream.port),
+			Server:        sess.stream.mc.serverName,
+			Width:         sess.aliveCountLocked(),
+			MaxWidth:      sess.maxW,
+			ReorderBytes:  sess.downBufBytes,
+			DeliveryBytes: sess.deliverBytes,
+			Probe:         sess.slotProbe,
+			Bypass:        sess.slotBypass,
+		}
+		started := sess.startedAt
+		sess.mu.Unlock()
+		st.BytesUp = sess.stream.bytesUp.Load()
+		st.BytesDown = sess.stream.bytesDown.Load()
+		if !started.IsZero() {
+			if sec := time.Since(started).Seconds(); sec > 0 {
+				st.RateMbps = float64(st.BytesUp+st.BytesDown) * 8 / sec / 1e6
+			}
+		}
+		if sess.stream.mc.pool != nil {
+			st.BreakerTripped = sess.stream.mc.pool.stripeBreakerTripped()
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// StartFlowStatsLogger 启动 5 分钟汇总日志（幂等）：只记计数
+// 与速率，不记目标/IP（host 一律哈希标签口径）。计数无变化
+// 时不打（空闲不刷日志）。
+func (c *Config) StartFlowStatsLogger() {
+	if c == nil {
+		return
+	}
+	f := c.ensureFlow()
+	f.summaryOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(5 * time.Minute)
+			defer ticker.Stop()
+			var last string
+			var lastAt time.Time
+			var lastBytes int64
+			for range ticker.C {
+				st := c.FlowStats()
+				bytes := st.BytesBulk + st.BytesInteractive
+				now := time.Now()
+				agg := 0.0
+				if !lastAt.IsZero() && now.After(lastAt) {
+					agg = float64(bytes-lastBytes) * 8 / now.Sub(lastAt).Seconds() / 1e6
+				}
+				lastAt, lastBytes = now, bytes
+				line := fmt.Sprintf("stats: agg_mbps=%.1f stripe_sessions=%d active_flows=%d join_ok=%d join_fail=%d shards_down=%d shards_up=%d retrans=%d retx_nack=%d retx_mloss=%d dup_shards=%d reorder_rate=%.4f dup_rate=%.4f gap_avg_ms=%.0f gap_hist=%v pace_waits=%d pace_wait_avg_ms=%.1f pace_wait_max_ms=%.1f queue_wait_inter_avg_ms=%.1f queue_wait_bulk_avg_ms=%.1f rtt_loaded_avg_ms=%.0f rtprop_avg_ms=%.0f win_resend=%d breaker_trips=%d grow_reorder=%d grow_pressure=%d grow_rising=%d grow_suppressed=%d reorder_q=%d delivery_q=%d",
+					agg, st.StripeSessions, len(st.StripeFlows), st.StripeJoinOK, st.StripeJoinFail,
+					st.StripeShardsDown, st.StripeShardsUp, st.StripeRetransmit, st.StripeRetxNack,
+					st.StripeRetxMemberLoss, st.StripeDupShards, st.ReorderRate, st.DupShardRate,
+					st.GapAvgMs, st.GapHistMs, st.PaceWaitCount, st.PaceWaitAvgMs, st.PaceWaitMaxMs,
+					st.WriteWaitInterAvgMs, st.WriteWaitBulkAvgMs, st.RTTLoadedAvgMs, st.RTpropAvgMs,
+					st.StripeWindowResend, st.StripeBreakerTrips, st.GrowReorder, st.GrowPressure,
+					st.GrowRising, st.GrowSuppressed, st.ReorderQueueBytes, st.DeliveryQueueBytes)
+				if line == last {
+					continue
+				}
+				last = line
+				log.Print(line)
+			}
+		}()
+	})
 }
 
 // ensureFlow 懒建流分配状态（手工构造 Config 的兜底）。
@@ -305,6 +501,33 @@ type FlowStats struct {
 	StripeShardsUp      int64   `json:"stripeShardsUp"`
 	StripeRetransmit    int64   `json:"stripeRetransmit"`
 	StripeMemberLoss    int64   `json:"stripeMemberLoss"`
+	// v4.32 审计 Batch2 可观测性（控制台 /api/status）。
+	StripeJoinOK         int64            `json:"stripeJoinOk"`
+	StripeJoinFail       int64            `json:"stripeJoinFail"`
+	JoinSuccessRate      float64          `json:"joinSuccessRate"`
+	StripeRetxNack       int64            `json:"stripeRetxNack"`
+	StripeRetxMemberLoss int64            `json:"stripeRetxMemberLoss"`
+	StripeDupShards      int64            `json:"stripeDupShards"`
+	StripeBreakerTrips   int64            `json:"stripeBreakerTrips"`
+	StripeSlotDenied     int64            `json:"stripeSlotDenied"`
+	StripeWindowResend   int64            `json:"stripeWindowResend"`
+	ReorderRate          float64          `json:"reorderRate"`  // 缺口次数/下行分片
+	DupShardRate         float64          `json:"dupShardRate"` // 重复分片/下行分片
+	GapAvgMs             float64          `json:"gapAvgMs"`
+	GapHistMs            [5]int64         `json:"gapHistMs"` // <=100/300/600/1200/>1200
+	PaceWaitCount        int64            `json:"paceWaitCount"`
+	PaceWaitAvgMs        float64          `json:"paceWaitAvgMs"`
+	PaceWaitMaxMs        float64          `json:"paceWaitMaxMs"`
+	RTTLoadedAvgMs       float64          `json:"rttLoadedAvgMs"`
+	RTpropAvgMs          float64          `json:"rtpropAvgMs"`
+	GrowReorder          int64            `json:"growReorder"`
+	GrowPressure         int64            `json:"growPressure"`
+	GrowRising           int64            `json:"growRising"`
+	GrowSuppressed       int64            `json:"growSuppressed"`
+	ReorderQueueBytes    int64            `json:"reorderQueueBytes"`  // 活跃会话合计
+	DeliveryQueueBytes   int64            `json:"deliveryQueueBytes"` // 活跃会话合计
+	StripeFlows          []StripeFlowStat `json:"stripeFlows"`
+	BreakerState         string           `json:"breakerState"` // 当前节点池熔断状态
 }
 
 // FlowStats 返回流分配计数器快照。
@@ -320,29 +543,94 @@ func (c *Config) FlowStats() FlowStats {
 	if c.BulkThresholdKB > 0 {
 		kb = c.BulkThresholdKB
 	}
-	return FlowStats{
-		Enabled:             c.FlowAllocationEnabled(),
-		BulkThresholdKB:     kb,
-		ClassifiedBulk:      f.classifiedBulk.Load(),
-		LikelyBulkPlaced:    f.likelyBulkPlaced.Load(),
-		LikelyBulkNewConn:   f.likelyBulkNewConn.Load(),
-		InteractiveClean:    f.interactiveClean.Load(),
-		InteractiveOnBulk:   f.interactiveOnBulk.Load(),
-		PoolGrewForClean:    f.poolGrewForClean.Load(),
-		BytesBulk:           f.bytesBulk.Load(),
-		BytesInteractive:    f.bytesInteractive.Load(),
-		WriteWaitInterAvgMs: avg(f.writeWaitInterCount.Load(), f.writeWaitInterNanos.Load()),
-		WriteWaitInterMaxMs: float64(f.writeWaitInterMax.Load()) / 1e6,
-		WriteWaitBulkAvgMs:  avg(f.writeWaitBulkCount.Load(), f.writeWaitBulkNanos.Load()),
-		WriteWaitBulkMaxMs:  float64(f.writeWaitBulkMax.Load()) / 1e6,
-		StripeSessions:      f.stripeSessions.Load(),
-		StripePreemptive:    f.stripePreemptive.Load(),
-		StripeWidthGrow:     f.stripeWidthGrow.Load(),
-		StripeWidthShrink:   f.stripeWidthShrink.Load(),
-		StripeUpgradeFailed: f.stripeUpgradeFailed.Load(),
-		StripeShardsDown:    f.stripeShardsDown.Load(),
-		StripeShardsUp:      f.stripeShardsUp.Load(),
-		StripeRetransmit:    f.stripeRetransmit.Load(),
-		StripeMemberLoss:    f.stripeMemberLoss.Load(),
+	st := FlowStats{
+		Enabled:              c.FlowAllocationEnabled(),
+		BulkThresholdKB:      kb,
+		ClassifiedBulk:       f.classifiedBulk.Load(),
+		LikelyBulkPlaced:     f.likelyBulkPlaced.Load(),
+		LikelyBulkNewConn:    f.likelyBulkNewConn.Load(),
+		InteractiveClean:     f.interactiveClean.Load(),
+		InteractiveOnBulk:    f.interactiveOnBulk.Load(),
+		PoolGrewForClean:     f.poolGrewForClean.Load(),
+		BytesBulk:            f.bytesBulk.Load(),
+		BytesInteractive:     f.bytesInteractive.Load(),
+		WriteWaitInterAvgMs:  avg(f.writeWaitInterCount.Load(), f.writeWaitInterNanos.Load()),
+		WriteWaitInterMaxMs:  float64(f.writeWaitInterMax.Load()) / 1e6,
+		WriteWaitBulkAvgMs:   avg(f.writeWaitBulkCount.Load(), f.writeWaitBulkNanos.Load()),
+		WriteWaitBulkMaxMs:   float64(f.writeWaitBulkMax.Load()) / 1e6,
+		StripeSessions:       f.stripeSessions.Load(),
+		StripePreemptive:     f.stripePreemptive.Load(),
+		StripeWidthGrow:      f.stripeWidthGrow.Load(),
+		StripeWidthShrink:    f.stripeWidthShrink.Load(),
+		StripeUpgradeFailed:  f.stripeUpgradeFailed.Load(),
+		StripeShardsDown:     f.stripeShardsDown.Load(),
+		StripeShardsUp:       f.stripeShardsUp.Load(),
+		StripeRetransmit:     f.stripeRetransmit.Load(),
+		StripeMemberLoss:     f.stripeMemberLoss.Load(),
+		StripeJoinOK:         f.stripeJoinOK.Load(),
+		StripeJoinFail:       f.stripeJoinFail.Load(),
+		StripeRetxNack:       f.stripeRetxNack.Load(),
+		StripeRetxMemberLoss: f.stripeRetxMemberLoss.Load(),
+		StripeDupShards:      f.stripeDupShards.Load(),
+		StripeBreakerTrips:   f.stripeBreakerTrips.Load(),
+		StripeSlotDenied:     f.stripeSlotDenied.Load(),
+		StripeWindowResend:   f.stripeWindowResend.Load(),
+		GapAvgMs:             avg(f.gapCount.Load(), f.gapNanos.Load()),
+		PaceWaitCount:        f.paceWaitCount.Load(),
+		PaceWaitAvgMs:        avg(f.paceWaitCount.Load(), f.paceWaitNanos.Load()),
+		PaceWaitMaxMs:        float64(f.paceWaitMaxNanos.Load()) / 1e6,
+		RTTLoadedAvgMs:       avg(f.rttCount.Load(), f.rttNanos.Load()),
+		RTpropAvgMs:          avg(f.rttCount.Load(), f.rtpropNanos.Load()),
+		GrowReorder:          f.growReorder.Load(),
+		GrowPressure:         f.growPressure.Load(),
+		GrowRising:           f.growRising.Load(),
+		GrowSuppressed:       f.growSuppressed.Load(),
 	}
+	for i := range st.GapHistMs {
+		st.GapHistMs[i] = f.gapHist[i].Load()
+	}
+	if ok, fail := st.StripeJoinOK, st.StripeJoinFail; ok+fail > 0 {
+		st.JoinSuccessRate = float64(ok) / float64(ok+fail)
+	}
+	if st.StripeShardsDown > 0 {
+		st.ReorderRate = float64(f.gapCount.Load()) / float64(st.StripeShardsDown)
+		st.DupShardRate = float64(st.StripeDupShards) / float64(st.StripeShardsDown)
+	}
+	st.StripeFlows = c.stripeFlowStats()
+	for _, fl := range st.StripeFlows {
+		st.ReorderQueueBytes += fl.ReorderBytes
+		st.DeliveryQueueBytes += fl.DeliveryBytes
+	}
+	st.BreakerState = c.breakerState()
+	return st
+}
+
+// breakerState 当前节点池的熔断状态字符串（控制台展示）：
+// normal / cooldown（剩余秒）/ probe。池未建返回 normal。
+func (c *Config) breakerState() string {
+	if c == nil || c.poolMu == nil {
+		return "normal"
+	}
+	c.poolMu.Lock()
+	var p *Pool
+	if c.pools != nil {
+		p = c.pools[c.ActiveServerName()]
+	}
+	c.poolMu.Unlock()
+	if p == nil {
+		return "normal"
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if now.Before(p.stripeBreakerUntil) {
+		return fmt.Sprintf("cooldown %ds", int(time.Until(p.stripeBreakerUntil).Seconds()))
+	}
+	if !p.stripeBreakerUntil.IsZero() {
+		if p.stripeProbeActive {
+			return "probe"
+		}
+		return "probe-pending"
+	}
+	return "normal"
 }

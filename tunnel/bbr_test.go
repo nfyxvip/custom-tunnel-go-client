@@ -50,6 +50,9 @@ func TestBBREstimatorCapAndPacing(t *testing.T) {
 	e2.rtprop = 60 * time.Millisecond
 	e2.startup = false
 	e2.recompute(base)
+	// v4.32 pacing 门控：inflight 不足 cap 一半不 pacing
+	// （两层 BBR 协调）；本段验稳态（inflight 近 cap）令牌桶。
+	e2.inflight = 1 << 20
 	if w := e2.paceWait(bbrBurstBytes, base); w != 0 {
 		t.Fatalf("burst paceWait=%v want 0", w)
 	}
@@ -155,6 +158,11 @@ type simCfg struct {
 	capGain    float64 // 0=默认 1.5；v4.28 对照组传 1.75
 	seed       int64
 	debug      bool
+	// v4.32 Batch2 仿真扩展：
+	nackDelay    float64   // 缺口 NACK 等待秒（0=旧固定 0.3）
+	paceGateOff  bool      // 关闭 inflight pacing 门控（旧行为对照）
+	kernelPacing bool      // 每成员连接内核 fq pacing 释放模型
+	demandBps    []float64 // 每会话需求速率上限（0=不限，公平性仿真）
 }
 
 type simResult struct {
@@ -164,6 +172,8 @@ type simResult struct {
 	probeP95ms     float64
 	queueAvgMs     float64
 	retransPct     float64
+	perSessMbps    []float64 // v4.32 每会话吞吐（公平性）
+	totalMbps      float64   // v4.32 含 warmup 全程吞吐（ramp 对照）
 }
 
 func runSim(cfg simCfg) simResult {
@@ -175,9 +185,13 @@ func runSim(cfg simCfg) simResult {
 	var sharedEst *bbrShared
 	if cfg.shared {
 		sharedEst = newBBRShared(cfg.capGain, base)
+		sharedEst.paceGateOff = cfg.paceGateOff
 	}
 	for i := range sessions {
 		est := newBBREstimatorIn(sharedEst, cfg.bbr, cfg.bbr, win, base)
+		if sharedEst == nil {
+			est.shared.paceGateOff = cfg.paceGateOff
+		}
 		if !cfg.shared && cfg.capGain > 0 {
 			est.shared.capGain = cfg.capGain
 			est.shared.probe = false // v4.28 无周期探宽
@@ -195,6 +209,12 @@ func runSim(cfg simCfg) simResult {
 	heap.Init(h)
 	push := func(ev simEvent) { heap.Push(h, ev) }
 	linkFree := 0.0 // 瓶颈队列排空时刻
+	// 内核每连接 pacing 模型（v4.32）：每成员连接按
+	// 瓶颈/width 的速率释放分片进瓶颈队列（fq+BBR 近似）。
+	memberPaceFree := make([][]float64, cfg.sessions)
+	for i := range memberPaceFree {
+		memberPaceFree[i] = make([]float64, cfg.width)
+	}
 	enqueue := func(now float64, size int) float64 {
 		start := now
 		if linkFree > start {
@@ -221,6 +241,17 @@ func runSim(cfg simCfg) simResult {
 		}
 		wait := s.est.paceWait(simShardBytes, at(now)).Seconds()
 		enqAt := now + wait
+		if cfg.kernelPacing {
+			// 内核 pacing 释放时刻：该成员上一片释放后按
+			// 每连接速率间隔，应用 pacing 与内核 pacing 取晚者
+			// （两层串联的实际效果）。
+			rel := memberPaceFree[si][m]
+			if rel < enqAt {
+				rel = enqAt
+			}
+			memberPaceFree[si][m] = rel + float64(simShardBytes)/(cfg.rateBps/float64(cfg.width))
+			enqAt = rel
+		}
 		if retrans {
 			s.retransByte += simShardBytes
 		} else {
@@ -239,6 +270,13 @@ func runSim(cfg simCfg) simResult {
 	trySend = func(si int, now float64) {
 		s := sessions[si]
 		for s.sentBytes-s.delivered+simShardBytes <= s.est.cap() {
+			if si < len(cfg.demandBps) && cfg.demandBps[si] > 0 &&
+				float64(s.sentBytes) > cfg.demandBps[si]*now+256<<10 {
+				// 需求受限会话（视频码率上限）：攒够信用再发，
+				// wake 事件由信用返回驱动（近似周期唤醒）。
+				push(simEvent{at: now + 0.05, kind: 2, sess: si})
+				return
+			}
 			// 成员上限：至少一个成员未达上限才发新片。
 			capM := memberCapBytes(cfg.bbr, s.est.cap(), win, cfg.width, 0, 0, 512<<10)
 			ok := false
@@ -304,7 +342,11 @@ func runSim(cfg simCfg) simResult {
 			if len(s.recvBuf) > 0 {
 				if s.gapSince < 0 {
 					s.gapSince = now
-					push(simEvent{at: now + 0.3, kind: 4, sess: ev.sess})
+					nd := cfg.nackDelay
+					if nd <= 0 {
+						nd = 0.3
+					}
+					push(simEvent{at: now + nd, kind: 4, sess: ev.sess})
 				}
 			} else {
 				s.gapSince = -1
@@ -361,11 +403,15 @@ func runSim(cfg simCfg) simResult {
 			}
 			push(simEvent{at: arr, kind: 0, sess: ev.sess, seq: ev.seq, size: ev.size, member: ev.member})
 		case 4: // 缺口 NACK 检查
-			if s.gapSince >= 0 && len(s.recvBuf) > 0 && now-s.lastNack >= 0.3 {
+			nd := cfg.nackDelay
+			if nd <= 0 {
+				nd = 0.3
+			}
+			if s.gapSince >= 0 && len(s.recvBuf) > 0 && now-s.lastNack >= nd {
 				s.lastNack = now
 				push(simEvent{at: now + cfg.rtt/2, kind: 1, sess: ev.sess,
 					deliv: s.recvDeliv, ackNext: s.recvNext, nack: s.recvNext})
-				push(simEvent{at: now + 0.3, kind: 4, sess: ev.sess})
+				push(simEvent{at: now + nd, kind: 4, sess: ev.sess})
 			}
 		}
 		if now >= simWarmup {
@@ -400,7 +446,17 @@ func runSim(cfg simCfg) simResult {
 	if len(queueWaits) > 0 {
 		queueAvg /= float64(len(queueWaits))
 	}
+	var totalDeliv int64
+	for _, s := range sessions {
+		totalDeliv += s.recvDeliv
+	}
+	perSess := make([]float64, len(sessions))
+	for i, s := range sessions {
+		perSess[i] = float64(s.recvDeliv-s.delivWarm) / (simDuration - simWarmup) * 8 / 1e6
+	}
 	return simResult{
+		totalMbps:      float64(totalDeliv) / simDuration * 8 / 1e6,
+		perSessMbps:    perSess,
 		estInfo:        estInfo,
 		throughputMbps: float64(deliv) / (simDuration - simWarmup) * 8 / 1e6,
 		probeP50ms:     pct(0.5),
@@ -517,6 +573,12 @@ func TestBBRSharedEstimator(t *testing.T) {
 		t.Fatalf("aggBw=%.0f want ~9.375MB/s (3 active members)", aggBw)
 	}
 	// 聚合 pacing：一份令牌桶，4 会话突发总和受聚合速率钳制。
+	// v4.32 两层协调门控：聚合 inflight 不足 cap 一半时不
+	// pacing（内核 fq 已 pacing，避免双重限速拖 ramp），故
+	// 先把 inflight 顶过半 cap 再验令牌桶钳制。
+	for _, e := range ests {
+		e.inflight = 400 << 10
+	}
 	shared.tokens = bbrBurstBytes
 	shared.lastPace = base
 	totalWait := time.Duration(0)

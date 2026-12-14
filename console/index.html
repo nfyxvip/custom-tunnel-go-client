@@ -178,6 +178,19 @@ async function refresh() {
           state.flow.poolGrewForClean + ' 次；交互上行排队均值 ' +
           state.flow.writeWaitInteractiveAvgMs.toFixed(1) + 'ms'
         : '流分配：已关闭（flow_allocation: false）';
+      const f = state.flow;
+      const flows = (f.stripeFlows || []).map(x =>
+        x.hostTag + ' 宽' + x.width + '/' + x.maxWidth + ' ' + x.rateMbps.toFixed(1) + 'Mbps' +
+        (x.breakerTripped ? ' [熔断]' : '')).join('；');
+      fs.textContent += '；条带：熔断 ' + (f.breakerState || 'normal') +
+        '，JOIN 成功率 ' + ((f.joinSuccessRate || 0) * 100).toFixed(0) + '%' +
+        '，乱序率 ' + ((f.reorderRate || 0) * 100).toFixed(2) + '%' +
+        '，重复率 ' + ((f.dupShardRate || 0) * 100).toFixed(2) + '%' +
+        '，缺口均值 ' + (f.gapAvgMs || 0).toFixed(0) + 'ms' +
+        '，pacing 等待均值 ' + (f.paceWaitAvgMs || 0).toFixed(1) + 'ms' +
+        '，loaded RTT ' + (f.rttLoadedAvgMs || 0).toFixed(0) + 'ms/RTprop ' + (f.rtpropAvgMs || 0).toFixed(0) + 'ms' +
+        '，乱序队列 ' + (f.reorderQueueBytes || 0) + 'B/交付队列 ' + (f.deliveryQueueBytes || 0) + 'B' +
+        (flows ? '；活跃流：' + flows : '');
     }
     const nd = document.getElementById('negDoh');
     if (state.negCache && state.doh) {

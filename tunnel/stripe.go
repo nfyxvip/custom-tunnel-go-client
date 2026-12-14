@@ -114,7 +114,10 @@ const (
 	// v4.27：信用批处理 128KiB→32KiB，BBR 交付速率/RTT 采样
 	// 更细，服务端等信用的粒度也更小（WINDOW 帧小、控制优先）。
 	stripeWindowUpdateBytes = 32 << 10
-	stripeCloseDrainTimeout = 10 * time.Second
+	// stripeWindowResendInterval WINDOW 信用周期重发间隔
+	// （v4.32，见 tickLocked）。
+	stripeWindowResendInterval = time.Second
+	stripeCloseDrainTimeout    = 10 * time.Second
 	// stripeRecvGateFrames deliveryLoop 投递深度门（v4.27，见
 	// deliveryLoop 注释）：16 帧约 256KB 窗口外缓冲上限。
 	stripeRecvGateFrames = 16
@@ -165,6 +168,8 @@ type stripeSession struct {
 	// v4.26 扩宽迟滞：连续压力采样数与上次扩宽时刻。
 	adaptPressureRounds int
 	adaptLastGrowAt     time.Time
+	adaptDeliveryRounds int       // 交付积压持续轮数（慢应用读抑制扩宽）
+	startedAt           time.Time // 升级发起时刻（单流吞吐口径）
 	// v4.26 会话名额（池级上限/熔断探针，abortLocal 释放）。
 	slotProbe  bool
 	slotBypass bool
@@ -233,6 +238,7 @@ func newStripeSession(s *Stream, tok string, width, maxW int, downWin, upWin int
 	}
 	return &stripeSession{
 		stream: s, tok: tok, width: width, maxW: maxW, downWin: downWin, upWin: upWin,
+		startedAt:      time.Now(),
 		bbrOn:          bbrOn,
 		upEst:          newBBREstimatorIn(shared, bbrOn, cfg.stripePacingEnabled(), upWin, time.Now()),
 		notify:         make(chan struct{}),
@@ -587,12 +593,16 @@ func (s *Stream) upgradeStripe() {
 	err := s.mc.writeFrame(FrameStripeBegin, s.id, beginBody)
 	s.writeMu.Unlock()
 	if err != nil {
-		// BEGIN 没发出去（主连接已死）：流本身也会被 closeAll 失败。
+		// BEGIN 没发出去（主连接已死）：普通尾巴已随主连接
+		// 丢失，整流失败——此前只 abortLocal 不 fail 流，
+		// Read 挂到 30 分钟空闲超时（僵尸流，v4.32 修）。
 		sess.abortLocal()
+		s.fail(io.EOF)
 		return
 	}
 	if cfg != nil {
 		f := cfg.ensureFlow()
+		f.registerStripeSession(sess)
 		f.stripeSessions.Add(1)
 		if s.likelyBulk {
 			f.stripePreemptive.Add(1)
@@ -658,6 +668,9 @@ func (sess *stripeSession) joinAux(mc *MuxConn) (*stripeMember, bool) {
 		sess.mu.Unlock()
 		mc.removeStream(id)
 		placeholder.unmarkBulkOnConn()
+		if cfg := s.mc.cfgOrNil(); cfg != nil {
+			cfg.ensureFlow().stripeJoinFail.Add(1)
+		}
 		return nil, false
 	}
 	sess.members[mc] = member
@@ -669,13 +682,22 @@ func (sess *stripeSession) joinAux(mc *MuxConn) (*stripeMember, bool) {
 	for {
 		if err := mc.writeFrame(FrameStripeJoin, id, joinBody); err != nil {
 			sess.detachMember(mc, false)
+			if cfg := s.mc.cfgOrNil(); cfg != nil {
+				cfg.ensureFlow().stripeJoinFail.Add(1)
+			}
 			return nil, false
 		}
 		select {
 		case err := <-placeholder.openDone:
 			if err != nil {
 				sess.detachMember(mc, false)
+				if cfg := s.mc.cfgOrNil(); cfg != nil {
+					cfg.ensureFlow().stripeJoinFail.Add(1)
+				}
 				return nil, false
+			}
+			if cfg := s.mc.cfgOrNil(); cfg != nil {
+				cfg.ensureFlow().stripeJoinOK.Add(1)
 			}
 			go sess.memberSender(member)
 			return member, true
@@ -683,6 +705,9 @@ func (sess *stripeSession) joinAux(mc *MuxConn) (*stripeMember, bool) {
 			if time.Now().After(deadline) || s.closed.Load() {
 				_ = mc.writeFrame(FrameClose, id, nil)
 				sess.detachMember(mc, false)
+				if cfg := s.mc.cfgOrNil(); cfg != nil {
+					cfg.ensureFlow().stripeJoinFail.Add(1)
+				}
 				return nil, false
 			}
 			// 重发 JOIN（ACK 可能被坏帧丢弃，服务端幂等）。
@@ -713,6 +738,7 @@ func (sess *stripeSession) detachMember(mc *MuxConn, connDied bool) {
 				sess.queued[seq] = true
 				if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
 					cfg.ensureFlow().stripeRetransmit.Add(1)
+					cfg.ensureFlow().stripeRetxMemberLoss.Add(1)
 					cfg.noteNodeStripe(sess.stream.mc.serverName, true)
 				}
 				// 只有连接真死亡的回队计入熔断；缩宽/关闭主动
@@ -748,9 +774,13 @@ func (sess *stripeSession) detachMember(mc *MuxConn, connDied bool) {
 		sess.stream.fail(io.EOF)
 		return
 	}
-	if wasPrimary && beginSent && !ackReceived {
-		// 切换未确认时主连接死亡：普通 DATA 尾巴可能已丢，字节流
-		// 有洞，不能假装无缝（设计 §5.1）。通知服务端中止会话。
+	if wasPrimary && !ackReceived {
+		// 主连接在 ACK 前死亡（含 BEGIN 尚未发出的 JOIN 阶段）：
+		// 普通 DATA 尾巴可能已丢，字节流有洞，不能假装无缝
+		// （设计 §5.1）。v4.32 修僵尸流：此前 beginSent=false
+		// 时不 fail，deliveryLoop 等 ACK、Read 挂到 30 分钟
+		// 空闲超时才返回。通知服务端中止会话并整流失败。
+		_ = beginSent
 		sess.sendResetAll()
 		sess.stream.fail(io.EOF)
 	}
@@ -766,6 +796,9 @@ func (sess *stripeSession) abortLocal() {
 	}
 	sess.closed = true
 	sess.upEst.close() // v4.29：退出共享聚合，份额立即释放
+	if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
+		cfg.ensureFlow().unregisterStripeSession(sess)
+	}
 	slotProbe, slotBypass, slotHeld := sess.slotProbe, sess.slotBypass, sess.slotHeld
 	sess.slotHeld = false
 	members := make([]*stripeMember, 0, len(sess.members))
@@ -883,6 +916,9 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 			sess.gapFillEMA = (sess.gapFillEMA*3 + d) / 4
 		}
 		sess.gapSince = time.Time{}
+		if cfg := s.mc.cfgOrNil(); cfg != nil {
+			cfg.ensureFlow().noteGap(d)
+		}
 	}
 	sess.downBuf[seq] = payload // 解密帧体子切片，独占不复用，零拷贝
 	sess.downBufBytes += int64(len(payload))
@@ -913,6 +949,11 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 // 乱序越重等越久，避免迟到分片被误判丢失引发重传风暴；
 // 真丢包时恢复延迟相应增加，但聚合吞吐不塌。调用方持锁。
 func (sess *stripeSession) gapNackDelayLocked() time.Duration {
+	// v4.32 NACK 时序仿真（batch2_sim_test.go）：RTprop
+	// 相对等待 max(300ms,1.5×RTprop) 在 223/400ms 两档
+	// 乱序仿真中重传率反而略升（0.13%->0.42% /
+	// 0.10%->0.18%）、吞吐不升，仿真不支持放大，保持
+	// 300ms 基础 + 缺口 EMA 自适应（上限 1.2s）。
 	d := stripeGapNackAfter
 	if sess.gapFillEMA*2 > d {
 		d = sess.gapFillEMA * 2
@@ -1023,11 +1064,21 @@ func (sess *stripeSession) tickLocked() {
 	} else {
 		sess.gapSince = time.Time{}
 	}
-	// 信用 flush：交付已推进但未广告满 128KiB 时 100ms 内补发，
+	// 信用 flush：交付已推进但未广告满 32KiB 时 100ms 内补发，
 	// 避免服务端等信用饿住。
 	if sess.downDelivered > sess.lastWindowSent &&
 		now.Sub(sess.lastWindowAt) >= 100*time.Millisecond {
 		sess.sendWindowLocked(stripeNackNone)
+	} else if sess.ackReceived && sess.downDelivered > 0 &&
+		now.Sub(sess.lastWindowAt) >= stripeWindowResendInterval {
+		// v4.32 WINDOW 信用周期重发：信用帧被坏帧丢弃后
+		// 服务端窗口满停滞、本端 delivered 未再推进不再发
+		// WINDOW，下行死锁到空闲超时。绝对量重发幂等，
+		// 每秒重发当前信用自愈。
+		sess.sendWindowLocked(stripeNackNone)
+		if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
+			cfg.ensureFlow().stripeWindowResend.Add(1)
+		}
 	}
 	// 上行无进展重传：最旧未确认分片久未推进（BEGIN/分片帧被坏帧
 	// 丢弃等），回队经任意成员重发。
@@ -1145,7 +1196,11 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 		sess.lastUpProgress = now
 		boundarySent = lastSent
 		if !lastSent.IsZero() {
-			sess.upEst.onRTT(now.Sub(lastSent), now)
+			rtt := now.Sub(lastSent)
+			sess.upEst.onRTT(rtt, now)
+			if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
+				cfg.ensureFlow().noteRTT(rtt, sess.upEst.rtpropValue())
+			}
 		}
 	}
 	// v4.31 审计 M6（服务端严-3 镜像）：delivered 钳到已
@@ -1175,6 +1230,7 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 				sess.queued[nack] = true
 				if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
 					cfg.ensureFlow().stripeRetransmit.Add(1)
+					cfg.ensureFlow().stripeRetxNack.Add(1)
 					cfg.noteNodeStripe(sess.stream.mc.serverName, true)
 				}
 				if sess.stream.mc.pool != nil {
@@ -1269,8 +1325,13 @@ func (sess *stripeSession) memberSender(m *stripeMember) {
 		}
 		sess.mu.Unlock()
 
-		if paceWait > 0 && !sess.paceSleep(m, paceWait) {
-			return
+		if paceWait > 0 {
+			if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
+				cfg.ensureFlow().notePaceWait(paceWait)
+			}
+			if !sess.paceSleep(m, paceWait) {
+				return
+			}
 		}
 		err := m.mc.writeFrameClass(FrameStripeData, m.id, body, time.Time{}, true)
 		if err != nil {
@@ -1439,6 +1500,39 @@ func (sess *stripeSession) downDrained() bool {
 		len(sess.deliverQ) == 0
 }
 
+// adaptGrowDecision 扩宽判定纯函数（v4.32 压力拆分）：
+// network_reorder_queue_bytes（乱序重组队列，缺队头）与
+// application_delivery_queue_bytes（已重组待应用读的交付
+// 队列）分开度量——此前两者合并为 queued，慢应用读者
+// （视频暂停缓冲/应用读慢）造成的交付积压被误读为网络
+// 压力而扩宽，越扩到达越快、积压越重。现规则：
+//   - 交付积压占主导（>256KiB 且大于乱序队列）时抑制
+//     扩宽（返回 suppressed=true），无论 pressure/rising；
+//   - 扩宽主要看乱序队列压力（reorder 接近 BDP cap）与
+//     缺口堆积，rising 只在交付积压低时算数。
+//
+// 返回 (wantGrow, reason, suppressed)。
+func adaptGrowDecision(reorderBytes, deliveryBytes, downCapEst int64, rising bool, retxRate float64) (bool, string, bool) {
+	if deliveryBytes > 256<<10 && deliveryBytes > reorderBytes {
+		return false, "", true
+	}
+	gap := reorderBytes > 256<<10
+	pressure := downCapEst > 0 && reorderBytes*2 > downCapEst
+	rise := rising && deliveryBytes < 256<<10
+	want := (gap || pressure || rise) && retxRate < 0.05
+	if !gap && downCapEst > 0 && reorderBytes*2 < downCapEst && !rise {
+		want = false
+	}
+	reason := "rising"
+	switch {
+	case gap:
+		reason = "reorder-queue"
+	case pressure:
+		reason = "queue-pressure"
+	}
+	return want, reason, false
+}
+
 // adaptLoop 自适应宽度监控（v4.25）：初始宽度起步，每 500ms
 // 采样。扩宽条件（任一）：本周期有条带重传、乱序缓冲堆积
 // （成员间速率差/丢包）、下行队列压力过半、或速率仍在爬升
@@ -1463,12 +1557,14 @@ func (sess *stripeSession) adaptLoop() {
 		sess.mu.Lock()
 		closed := sess.closed
 		alive := sess.aliveCountLocked()
-		downBuf := sess.downBufBytes
-		queued := sess.downBufBytes + sess.deliverBytes
+		// v4.32 压力拆分：乱序队列（网络）vs 交付队列
+		// （应用读速度，含 recv 通道已投递未读的近似量）。
+		reorderBytes := sess.downBufBytes
+		deliveryBytes := sess.deliverBytes + int64(len(s.recv))*16000
 		// v4.27 扩宽 BDP 门：到达 BtlBw × RTprop（上行估计器同
 		// 路径 RTT，未知按 100ms）估下行 BDP cap，inflight 代理
 		// （重组+交付队列）接近 cap 才算真带宽受限。
-		rtprop := sess.upEst.rtprop
+		rtprop := sess.upEst.rtpropValue()
 		if rtprop <= 0 {
 			rtprop = 100 * time.Millisecond
 		}
@@ -1520,29 +1616,39 @@ func (sess *stripeSession) adaptLoop() {
 			continue
 		}
 		sess.adaptIdleRounds = 0
+		// 交付积压持续（慢应用读者）：抑制扩宽，积压超
+		// 1MiB 持续 2 秒且宽于初始宽度时缩回初始宽度，
+		// 降低到达并行度让应用排空（v4.32）。
+		if deliveryBytes > 1<<20 && deliveryBytes > reorderBytes {
+			sess.adaptDeliveryRounds++
+			if sess.adaptDeliveryRounds >= 4 && alive > sess.width {
+				sess.shrinkTo(sess.width)
+				sess.adaptDeliveryRounds = 0
+			}
+		} else {
+			sess.adaptDeliveryRounds = 0
+		}
 		if alive < sess.maxW && rate >= 1<<20 {
 			perMember := rate / float64(alive)
 			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 1<<20
-			pressure := sess.downWin > 0 && queued*2 > sess.downWin
-			gap := downBuf > 256<<10
-			if bbrOn {
-				// 队列压力改对 BDP cap 度量（固定窗口下永远
-				// “不满”或排队后果才触发）；扩宽另要求 inflight
-				// 接近 cap 或已有乱序缺口堆积，排队型堆积不扩。
-				pressure = queued*2 > downCapEst
+			capEst := downCapEst
+			if !bbrOn {
+				capEst = sess.downWin
 			}
 			// v4.26：重传不再是扩宽信号——乱序路径越重传越
 			// 扩宽是正反馈风暴（A/B 实锤）。重传率偏高时
-			// gap/pressure 也不扩（那多半是乱序堆积而非
-			// 并行度不足），等熔断/自适应 NACK 把乱序消化。
+			// 也不扩，等熔断/自适应 NACK 把乱序消化。
 			retxRate := -1.0
 			if s.mc.pool != nil {
 				retxRate = s.mc.pool.stripeRetxRate()
 			}
 			_ = retxDelta
-			wantGrow := (gap || pressure || rising) && retxRate < 0.05
-			if bbrOn && !gap && queued*2 < downCapEst {
-				wantGrow = false
+			wantGrow, reason, suppressed := adaptGrowDecision(
+				reorderBytes, deliveryBytes, capEst, rising, retxRate)
+			if suppressed {
+				if cfg := s.mc.cfgOrNil(); cfg != nil {
+					cfg.ensureFlow().growSuppressed.Add(1)
+				}
 			}
 			if wantGrow {
 				sess.adaptPressureRounds++
@@ -1553,12 +1659,16 @@ func (sess *stripeSession) adaptLoop() {
 			// 避免宽度振荡与瞬时尖峰误扩。
 			if sess.adaptPressureRounds >= 2 &&
 				time.Since(sess.adaptLastGrowAt) >= 2*time.Second {
-				reason := "rising"
-				switch {
-				case gap:
-					reason = "reorder-queue"
-				case pressure:
-					reason = "queue-pressure"
+				if cfg := s.mc.cfgOrNil(); cfg != nil {
+					f := cfg.ensureFlow()
+					switch reason {
+					case "reorder-queue":
+						f.growReorder.Add(1)
+					case "queue-pressure":
+						f.growPressure.Add(1)
+					default:
+						f.growRising.Add(1)
+					}
 				}
 				sess.adaptLastGrowAt = time.Now()
 				sess.adaptPressureRounds = 0
