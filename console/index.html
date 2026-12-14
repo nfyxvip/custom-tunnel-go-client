@@ -43,6 +43,7 @@
     <div class="row"><span class="label">当前线路</span><span class="value" id="active">…</span></div>
     <div class="row"><span class="label">系统代理</span><span class="value" id="proxy">…</span></div>
     <div class="row"><span class="label">运行时间</span><span class="value muted" id="uptime">…</span></div>
+    <div class="row"><span class="label">客户端版本</span><span class="value muted" id="clientVersion">…</span></div>
     <div class="row"><span class="label">控制台地址</span><span class="value muted" id="addr">…</span></div>
   </div>
 
@@ -135,6 +136,7 @@ async function refresh() {
       ? (state.proxyEnabled ? '<span class="ok">已开启</span>' : '<span class="bad">已关闭</span>')
       : '<span class="muted">当前系统不支持</span>';
     document.getElementById('uptime').textContent = state.uptime || '—';
+    document.getElementById('clientVersion').textContent = state.clientVersion || '—';
     document.getElementById('addr').textContent = state.consoleAddr || '—';
     const btn = document.getElementById('proxyBtn');
     btn.textContent = state.proxyEnabled ? '关闭系统代理' : '开启系统代理';

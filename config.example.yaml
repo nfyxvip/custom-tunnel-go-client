@@ -12,44 +12,25 @@
 # 换节点不用改文件里的 active_server 也可以：启动时加 -server <名字> 临时覆盖，
 # 例如：tunnel-client.exe -config client.yaml -server friend-vps
 servers:
-  - name: "lax1"
-    host: "lsjop.655343.xyz"       # 洛杉矶节点（native，:8444）
-    port: 8444
-    psk_hex: "PASTE_LAX1_64_HEX_CHARS_HERE"
-    key_id: "lax1"
-  - name: "sgun"                   # 节点名（自己起，唯一）
-    host: "sgun.655343.xyz"        # 最快节点（native，:8443）
+  # 示例节点（占位域名/PSK，换成你自己的；真实拓扑不要写进示例）。
+  - name: "node-a"
+    host: "tunnel-a.example.com"
     port: 8443
     # 预共享密钥：32 字节随机数，hex 编码（64 个 hex 字符）。
     # 生成方法：openssl rand -hex 32
     # 必须和该节点服务端 config.yaml 里同一 key_id 的 psk_hex 是同一个值。
-    psk_hex: "PASTE_SGUN_64_HEX_CHARS_HERE"
+    psk_hex: "PASTE_NODE_A_64_HEX_CHARS_HERE"
     # PSK 标识（协议 v2）：告诉服务端用哪把 PSK。默认 "main"。
-    key_id: "main2"
+    key_id: "main"
     # ca_file: "cacert.pem"         # 本节点用的 CA 包；为空时用下面的全局 ca_file
-  - name: "sanfo"                   # 节点名（自己起，唯一）
-    host: "sanfo.655343.xyz"        # 隧道域名（朋友 VPS，Docker 线，勿与 native 混淆）
-    port: 443                       # 隧道端口（Docker 的 Nginx 在 443 终止 TLS）
-    psk_hex: "PASTE_SANFO_64_HEX_CHARS_HERE"
-    key_id: "main2"
-  - name: "sanfo-native"
-    host: "sanfo.655343.xyz"        # 同一台 VPS 的 native（:8443）
+  - name: "node-b"
+    host: "tunnel-b.example.com"
     port: 8443
-    psk_hex: "PASTE_SANFO_NATIVE_64_HEX_CHARS_HERE"
-    key_id: "main2"
-  - name: "cloudcone"
-    host: "cca2.655343.xyz"         # 隧道域名（cca1 现为 decoy，不要用）
-    port: 8443                      # 隧道端口（native，:8443；旧的 443/Nginx 已拆除）
-    psk_hex: "PASTE_CLOUDCONE_64_HEX_CHARS_HERE"
-    key_id: "main2"
-  - name: "lsj33"
-    host: "lsj33.yqyw.us"  # 朋友给的第二台 VPS，新节点
-    port: 8443
-    psk_hex: "PASTE_LSJ33_64_HEX_CHARS_HERE"
-    key_id: "main2"  # 2026-11-20 轮换：旧 main PSK 在压测时见光，已换 main2
+    psk_hex: "PASTE_NODE_B_64_HEX_CHARS_HERE"
+    key_id: "main"
 
 # 当前用的节点名；为空时用 servers[0]。
-active_server: "lax1"
+active_server: "node-a"
 
 # 旧版单服务器配置（只有 server_host / server_port / psk_hex / key_id，
 # 没有 servers）仍然能用，行为和原来一样；新配置建议用上面的 servers 列表。
@@ -77,24 +58,24 @@ ca_file: "cacert.pem"
 # action: "direct"（直连，不走隧道）或 "proxy"（走隧道）。
 # Batch A（v4.21）：proxy 规则可加 server 指定走哪个节点（servers
 # 里的名字），与当前节点并行维护各自连接池；指定节点连不上时
-# 自动故障转移到当前节点及其余节点。例：YouTube 固定走 sgun、
-# 其余走当前节点（lax1）。不写 server = 走当前节点，旧配置不变。
+# 自动故障转移到当前节点及其余节点。例：YouTube 固定走 node-a、
+# 其余走当前节点。不写 server = 走当前节点，旧配置不变。
 # DNS 策略：直连的目标用本机系统 DNS 解析；走隧道的目标把域名原样发进隧道，
 # 由服务端解析，本地不解析（不泄漏、不污染）。
 rules:
-  # YouTube 固定走 sgun（视频边缘在新加坡出口更近）；删掉 server
+  # YouTube 固定走 node-a（示例：视频边缘离该节点更近时）；删掉 server
   # 一行或整段规则即恢复走当前节点。
   - pattern: "*.youtube.com"
     action: "proxy"
-    server: "sgun"
+    server: "node-a"
     bulk: true   # v4.25：建流即条带化（内置域名表已含，此处显式标记）
   - pattern: "*.googlevideo.com"
     action: "proxy"
-    server: "sgun"
+    server: "node-a"
     bulk: true
   - pattern: "*.ytimg.com"
     action: "proxy"
-    server: "sgun"
+    server: "node-a"
   # 国内网站直连（速度快、不用走隧道）；其余默认走隧道。
   # 按你的需要增删：加一行 - pattern / action 即可，改完重启客户端生效。
   - pattern: "*.cn"
@@ -317,3 +298,4 @@ pool_max_age_sec: 300
 # stripe_bbr_enabled: true      # BBR 自适应流控（v4.27，默认开；v4.29 每节点共享估计器）：聚合 inflight 钳到约 1.5×聚合 BDP 并按会话分配，治固定窗口排队/满载延迟；false 回固定窗口
 # stripe_bbr_cap_gain: 1.5      # 聚合 cap 系数（v4.29，默认 1.5，范围 1.0-2.5）：调小降满载延迟、可能降峰值吞吐
 # stripe_pacing_enabled: true   # 分片 pacing（v4.27，默认开）：令牌桶 1.15×BtlBw 整形上行分片；false 只关整形
+# bulk_pin_default: "node-a"    # 无 youtube/googlevideo 指定规则时的默认指定节点（v4.30，opt-in）

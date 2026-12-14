@@ -851,36 +851,39 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if cfg.ConsoleListen == "" {
 		cfg.ConsoleListen = "127.0.0.1:10810"
 	}
-	if cfg.PoolSize <= 0 {
+	// 配置校验一致性（v4.34）：池参数与其它数值字段同口径——
+	// 负数/超上限启动报错，不再静默钳制（pool_size: 640 这类
+	// 误配此前被悄悄改成 64，运营无从察觉）。0=用默认不变；
+	// min<=size<=max 的相对关系仍自动对齐（安卓/旧配置可能
+	// 只改其一），但对齐结果打日志可见。
+	if cfg.PoolSize < 0 || cfg.PoolSize > 64 {
+		return nil, fmt.Errorf("pool_size %d out of range 1-64 (0 = default %d)", cfg.PoolSize, DefaultPoolSize)
+	}
+	if cfg.PoolMinSize < 0 || cfg.PoolMinSize > 64 {
+		return nil, fmt.Errorf("pool_min_size %d out of range 1-64 (0 = default %d)", cfg.PoolMinSize, DefaultPoolMinSize)
+	}
+	if cfg.PoolMaxSize < 0 || cfg.PoolMaxSize > 64 {
+		return nil, fmt.Errorf("pool_max_size %d out of range 1-64 (0 = default %d)", cfg.PoolMaxSize, DefaultPoolMaxSize)
+	}
+	if cfg.PoolMaxAgeSec != nil && (*cfg.PoolMaxAgeSec < 0 || *cfg.PoolMaxAgeSec > 3600 ||
+		(*cfg.PoolMaxAgeSec > 0 && *cfg.PoolMaxAgeSec < 60)) {
+		return nil, errors.New("pool_max_age_sec must be 0 (off) or 60-3600 (unset = default 300)")
+	}
+	if cfg.PoolSize == 0 {
 		cfg.PoolSize = DefaultPoolSize
 	}
-	if cfg.PoolSize > 64 {
-		cfg.PoolSize = 64
-	}
-	// v4.5 自适应上下限：未配置用默认值，钳在 1-64（v4.25），并保证
-	// 1 <= min <= size <= max <= 64。
-	if cfg.PoolMinSize <= 0 {
+	if cfg.PoolMinSize == 0 {
 		cfg.PoolMinSize = DefaultPoolMinSize
 	}
-	if cfg.PoolMaxSize <= 0 {
+	if cfg.PoolMaxSize == 0 {
 		cfg.PoolMaxSize = DefaultPoolMaxSize
 	}
-	if cfg.PoolMinSize < 1 {
-		cfg.PoolMinSize = 1
-	}
-	if cfg.PoolMinSize > 64 {
-		cfg.PoolMinSize = 64
-	}
-	if cfg.PoolMaxSize < 1 {
-		cfg.PoolMaxSize = 1
-	}
-	if cfg.PoolMaxSize > 64 {
-		cfg.PoolMaxSize = 64
-	}
 	if cfg.PoolMinSize > cfg.PoolSize {
+		log.Printf("config: pool_min_size %d > pool_size %d, aligned to pool_size", cfg.PoolMinSize, cfg.PoolSize)
 		cfg.PoolMinSize = cfg.PoolSize
 	}
 	if cfg.PoolMaxSize < cfg.PoolSize {
+		log.Printf("config: pool_max_size %d < pool_size %d, aligned to pool_size", cfg.PoolMaxSize, cfg.PoolSize)
 		cfg.PoolMaxSize = cfg.PoolSize
 	}
 	if err := cfg.resolveServers(serverName); err != nil {

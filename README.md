@@ -1,7 +1,7 @@
 # 自定义加密隧道 - Go 客户端（协议 v2）-muse
 
-Go 版隧道客户端（Windows + Linux）。当前版本 **v4.24**（2026-12-14，
-节点质量评分重校准为速度优先；条带化配服务端 v2.10.0，
+Go 版隧道客户端（Windows + Linux）。当前版本 **v4.34**（2026-12-14，
+全代码审计第四批运维/小项；条带化配服务端 v2.10.10，
 旧服务端自动降级单连接）。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
 **协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
 
@@ -321,8 +321,8 @@ bench -config client.yaml -n 50 -target 127.0.0.1:18080 -path /big.bin
 需要 Go 1.27+：
 
 ```sh
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tunnel-client ./cmd/client        # Linux
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tunnel-client.exe ./cmd/client  # Windows
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X tunnel-client/tunnel.ClientVersion=v4.34 -X tunnel-client/tunnel.ClientCommit=$(git rev-parse --short HEAD)" -o tunnel-client ./cmd/client        # Linux
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X tunnel-client/tunnel.ClientVersion=v4.34 -X tunnel-client/tunnel.ClientCommit=$(git rev-parse --short HEAD)" -o tunnel-client.exe ./cmd/client  # Windows
 go build -o bench ./cmd/bench                # 压测工具
 go vet ./... && go test ./...                # 检查 + 测试
 ```

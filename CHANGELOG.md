@@ -2,6 +2,30 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.34 — 2026-12-14 — 全代码审计第四批（运维/小项，配服务端 v2.10.10）
+
+- **版本嵌入**：tunnel.ClientVersion/ClientCommit 可 ldflags
+  注入；启动日志、控制台状态页（客户端版本行）、`-version`
+  显示版本+commit；协议常量集中（ProtoV2/V3/V4、StripeCapV1）；
+  握手可选 `ver` 互报，对端版本每节点记一次日志。
+- **控制台加固**：http.Server 补 Read/Write/Idle 超时与
+  MaxHeaderBytes；POST body 4KB 上限 + 未知字段拒绝。
+- **写队列 pick O(n²)→O(n)**：单遍扫描维护被挡流集合，
+  随机队列与旧语义对照测试等价；过载持锁时间大降。
+- **配置校验一致性**：pool_size/min/max 负数或 >64、
+  pool_max_age_sec 越界启动报错（此前静默钳制）；min/max
+  相对对齐保留但打日志。
+- **质量分口径**：吞吐采样窗未达 2MiB 时延长窗口继续攒
+  （慢节点此前永远无样本只能估算分），达量按实际时长记。
+- **示例配置 scrub**：config.example.yaml 真实拓扑换占位
+  节点 node-a/node-b；补 bulk_pin_default 示例。
+- **池大小评估**：12/16/20 仿真（per-IP 16 下 20 与 16
+  聚合相同、12 丢包路径低约 25%），不改默认
+  （起始 8/上限 32 自适应、cap_gain 1.5、自动切换关）。
+- **CI/发布**：条带生命周期集成 job（需 TUNNEL_CI_TOKEN
+  secret，未配明确 SKIP）；scripts/release-check.sh 校验
+  版本/README/CHANGELOG/示例 scrub，--full 本地跑集成。
+
 ## v4.33 — 2026-12-14 — 全代码审计第三批（功能/安全面，配服务端 v2.10.9）
 
 - **bulk_pin_default 优先级**：显式规则（含 direct、

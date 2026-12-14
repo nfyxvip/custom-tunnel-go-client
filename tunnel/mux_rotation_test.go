@@ -390,7 +390,8 @@ func TestPoolRotationKeepsV2Fallback(t *testing.T) {
 	}
 }
 
-// PoolMaxAge 配置解析：不填默认 300 秒；0 关闭；超范围钳住。
+// PoolMaxAge 配置解析：不填默认 300 秒；0 关闭；超范围
+// v4.34 起启动报错（校验一致性，不再静默钳制）。
 func TestPoolMaxAgeConfig(t *testing.T) {
 	cfg, err := LoadConfigWithServer(writeTestConfig(t, testPSKHex), "")
 	if err != nil {
@@ -404,9 +405,7 @@ func TestPoolMaxAgeConfig(t *testing.T) {
 		want    time.Duration
 	}{
 		{0, 0},
-		{30, 60 * time.Second},     // 小于下限钳到 60
-		{120, 120 * time.Second},   // 正常值
-		{9999, 3600 * time.Second}, // 超过上限钳到 3600
+		{120, 120 * time.Second}, // 正常值
 	} {
 		cfg, err := LoadConfigWithServer(writeTestConfigPool(t, testPSKHex, 1, 8, 4, 16, tc.yamlVal), "")
 		if err != nil {
@@ -414,6 +413,11 @@ func TestPoolMaxAgeConfig(t *testing.T) {
 		}
 		if cfg.PoolMaxAge() != tc.want {
 			t.Fatalf("pool_max_age_sec=%d: PoolMaxAge = %v, want %v", tc.yamlVal, cfg.PoolMaxAge(), tc.want)
+		}
+	}
+	for _, bad := range []int{30, 9999} {
+		if _, err := LoadConfigWithServer(writeTestConfigPool(t, testPSKHex, 1, 8, 4, 16, bad), ""); err == nil {
+			t.Fatalf("pool_max_age_sec=%d must be rejected (v4.34)", bad)
 		}
 	}
 }

@@ -841,7 +841,7 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 		_ = conn.Close()
 		return nil, 0, ErrTargetConnectFailed
 	}
-	sPub, readyProto, readySalt, readyKeyID, stripeGrant, err := parseReadyFull(payload)
+	sPub, readyProto, readySalt, readyKeyID, stripeGrant, peerVer, err := parseReadyFullVer(payload)
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("server: unexpected reply %q", payload)
@@ -851,6 +851,7 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("ready binding: %w", err)
 	}
+	notePeerVersion(srv.Name, peerVer)
 	if readyProto < 3 {
 		// 服务端接受了认证但 READY 里没有 proto：不支持 v3/v4。
 		_ = conn.Close()
@@ -1027,35 +1028,31 @@ func pickWriteIndex(q []*writeRequest) int {
 // 先放大流。sinceBulk 为连续交互放行计数，返回更新后的值。
 // 分配关闭时 bulk 恒为 false，退化为旧的控制优先+FIFO。
 func pickWriteIndexClass(q []*writeRequest, sinceBulk int) (int, int) {
-	blockedByEarlier := func(i int) bool {
-		for _, earlier := range q[:i] {
-			if earlier.streamID == q[i].streamID && isDataFrame(earlier.typ) {
-				return true
-			}
-		}
-		return false
-	}
-	// 1. 控制帧优先（中-13 原语义）。
-	for i, req := range q {
-		if isControlFrame(req.typ) && !blockedByEarlier(i) {
-			return i, sinceBulk
-		}
-	}
-	// 2. DATA 分级：找第一个可放行的交互帧与大流帧。
+	// 单遍扫描（v4.34，旧版 blockedByEarlier 对每帧回扫队列，
+	// 过载时队列 512 帧即 O(n^2) 且持 writeQMu）：维护"已有更早
+	// DATA 排队"的流集合，帧不被挡 <=> 其流不在集合中；扫过
+	// DATA 帧后把其流加入集合。控制帧优先：第一个不被挡的
+	// 控制帧立即返回（与旧语义一致）。同级 FIFO 取第一个。
+	blocked := make(map[uint32]bool, 16)
 	firstInter, firstBulk := -1, -1
 	for i, req := range q {
-		if !isDataFrame(req.typ) || blockedByEarlier(i) {
-			continue
-		}
-		if req.bulk {
-			if firstBulk < 0 {
-				firstBulk = i
+		isData := isDataFrame(req.typ)
+		if !blocked[req.streamID] {
+			if isControlFrame(req.typ) {
+				return i, sinceBulk
 			}
-		} else if firstInter < 0 {
-			firstInter = i
+			if isData {
+				if req.bulk {
+					if firstBulk < 0 {
+						firstBulk = i
+					}
+				} else if firstInter < 0 {
+					firstInter = i
+				}
+			}
 		}
-		if firstInter >= 0 && firstBulk >= 0 {
-			break
+		if isData {
+			blocked[req.streamID] = true
 		}
 	}
 	switch {

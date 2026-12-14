@@ -38,3 +38,40 @@ jobs:
         run: go vet ./tunnel/... ./proxy/... ./console/... ./cmd/client/... ./cmd/bench/...
       - name: go test
         run: go test ./tunnel/... ./proxy/... ./console/... ./cmd/client/... ./cmd/bench/...
+
+  # 条带生命周期集成（v4.34）：真实服务端二进制 + 客户端
+  # TestIntegrationStripe*（下载/上传/成员杀/扩缩/预判）。
+  # 服务端仓是另一个私有仓，默认 GITHUB_TOKEN 无权跨仓检出；
+  # 需在仓库 Secrets 配 TUNNEL_CI_TOKEN（对服务端仓只读的
+  # PAT）后本 job 才真正运行，未配时明确 SKIP 并在日志说明
+  # （本地发布用 scripts/release-check.sh --full 同等覆盖）。
+  stripe-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: check cross-repo token
+        id: tok
+        env:
+          TUNNEL_CI_TOKEN: ${{ secrets.TUNNEL_CI_TOKEN }}
+        run: |
+          if [ -n "$TUNNEL_CI_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::TUNNEL_CI_TOKEN secret not set; stripe lifecycle integration SKIPPED (configure a read-only PAT for the server repo to enable)"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.tok.outputs.present == 'true'
+        with:
+          repository: nfyxvip/custom-tunnel-go
+          token: ${{ secrets.TUNNEL_CI_TOKEN }}
+          path: tunnel-server-src
+      - uses: actions/setup-go@v5
+        if: steps.tok.outputs.present == 'true'
+        with:
+          go-version: "1.27"
+      - name: build server + stripe lifecycle integration
+        if: steps.tok.outputs.present == 'true'
+        run: |
+          (cd tunnel-server-src && go build -o /tmp/tunnel-server .)
+          TUNNEL_SERVER_BIN=/tmp/tunnel-server go test ./tunnel/ -run 'TestIntegrationStripe|TestIntegrationPreemptive' -count=1 -v

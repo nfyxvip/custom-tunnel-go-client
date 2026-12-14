@@ -59,11 +59,17 @@ func main() {
 	cfgPath := flag.String("config", "client.yaml", "path to client config file (YAML)")
 	server := flag.String("server", "", "use this server from the servers list (overrides active_server in config)")
 	unproxy := flag.Bool("unproxy", false, "clear Windows system proxy and exit")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	// 看门狗模式（隐藏参数，父进程自动 spawn，用户不要手动调）：
 	// 等 parentPID 的进程死后，按状态文件把系统代理恢复到旧值再退出。
 	watchdogPID := flag.Int("watchdog", 0, "watchdog mode: watch this parent PID and restore the system proxy when it dies (internal use only)")
 	watchdogState := flag.String("watchdog-state", "", "watchdog mode: path to the .tunnel-sysproxy-state.json file (internal use only)")
 	flag.Parse()
+	if *showVersion {
+		log.SetFlags(0)
+		log.Printf("tunnel-client %s", tunnel.VersionString())
+		return
+	}
 
 	// 系统代理状态文件（兜底恢复用）：配置文件同目录的
 	// .tunnel-sysproxy-state.json，只含 PID 与旧代理值，不含 PSK。
@@ -215,7 +221,7 @@ func main() {
 		wg.Wait()
 		close(doneCh)
 	}()
-	log.Printf("tunnel client (go) started: server %s (%s:%d), failover to %v", cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, cfg.ServerNames())
+	log.Printf("tunnel client %s (go) started: server %s (%s:%d), failover to %v", tunnel.VersionString(), cfg.ActiveServerName(), cfg.ServerHost, cfg.ServerPort, cfg.ServerNames())
 
 	// 主循环：等信号、代理服务退出二者之一。关窗口（点 X）会经 Go
 	// 运行时变成 SIGTERM 走 sigCh；以前是 wg.Wait() 死等，

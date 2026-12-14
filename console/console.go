@@ -75,8 +75,17 @@ func (s *Server) Serve() error {
 		return err
 	}
 	log.Printf("console listening on %s", s.addr)
-	// CON-1：读头时限 5 秒，防慢速占连接。
-	return (&http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}).Serve(ln)
+	// 时限（v4.34 补齐）：此前只有 ReadHeaderTimeout，慢速
+	// body/慢读响应可无限占连接。控制台是本机小请求：读 10s、
+	// 写 30s（/api/test 测连通性最长约十几秒）、空闲 60s。
+	return (&http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}).Serve(ln)
 }
 
 // checkOrigin 校验 Origin/Referer 是否来自本控制台（CON-1）：
@@ -184,6 +193,7 @@ type statusResp struct {
 	ProxyEnabled   bool     `json:"proxyEnabled"`
 	ProxySupported bool     `json:"proxySupported"`
 	Uptime         string   `json:"uptime"`
+	ClientVersion  string   `json:"clientVersion"` // v4.34 版本+commit
 	ConsoleAddr    string   `json:"consoleAddr"`
 	// Batch 4：拨号计数器（日志匿名化后的可观测性）与 geo 数据版本。
 	DialStats      tunnel.DialStatsSnapshot `json:"dialStats"`
@@ -211,6 +221,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ProxyEnabled:   s.pm.IsEnabled(),
 		ProxySupported: s.pm.IsSupported(),
 		Uptime:         time.Since(s.start).Round(time.Second).String(),
+		ClientVersion:  tunnel.VersionString(),
 		ConsoleAddr:    s.addr,
 		DialStats:      tunnel.DialStats(),
 		GeoIPVersion:   geoipVer,
@@ -238,7 +249,9 @@ func (s *Server) handleSwitchServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req switchReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
 		return
 	}
@@ -263,7 +276,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req proxyReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
 		return
 	}

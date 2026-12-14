@@ -243,7 +243,16 @@ func (c *Config) noteNodeBytesDown(name string, n int) {
 		if elapsed < qualityRateWindow {
 			return
 		}
-		if elapsed <= qualityRateWindowMax && q.rateWindowBytes >= qualityRateMinBytes {
+		// 口径修正（v4.34）：旧版窗内 <2MiB 就整窗丢弃重置，
+		// 慢节点（<16Mbps）永远凑不满 2MiB/窗、永远无吞吐样本
+		// 只能估算分；窗拖过 5s 也整窗丢弃。现在：未达量且未
+		// 超时就延长窗口继续攒（慢而稳也能采样）；达量即按
+		// 实际 elapsed 记样本（拖长了速率如实变低，不丢弃）；
+		// 超时仍未达量才重置（低需求不算节点慢）。
+		if q.rateWindowBytes < qualityRateMinBytes && elapsed <= qualityRateWindowMax {
+			return
+		}
+		if q.rateWindowBytes >= qualityRateMinBytes {
 			mbps := float64(q.rateWindowBytes) * 8 / elapsed.Seconds() / 1e6
 			q.noteThroughputSampleLocked(mbps, elapsed, now)
 		}

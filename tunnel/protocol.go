@@ -156,6 +156,8 @@ type authData struct {
 	// 降级单连接，永不发条带帧。
 	Caps []string `json:"caps,omitempty"`
 	SG   string   `json:"sg,omitempty"`
+	// Ver 客户端版本串（v4.34，可选）：仅供服务端日志排障。
+	Ver string `json:"ver,omitempty"`
 }
 
 type readyData struct {
@@ -170,6 +172,8 @@ type readyData struct {
 	SW     int      `json:"sw,omitempty"`
 	SWin   int      `json:"swin,omitempty"`
 	SWinUp int      `json:"swin_up,omitempty"`
+	// Ver 服务端版本串（v4.34，可选）：日志/控制台展示。
+	Ver string `json:"ver,omitempty"`
 }
 
 // stripeGrant READY 回授的条带参数（已校验范围）。
@@ -191,38 +195,44 @@ func ParseReady(payload []byte) (sPub []byte, proto int, salt []byte, keyID stri
 // parseReadyFull 同 ParseReady，另返回条带回授（无 caps 或参数畸形时
 // grant=nil，按未授予降级，不报错——旧服务端 READY 本就不带）。
 func parseReadyFull(payload []byte) (sPub []byte, proto int, salt []byte, keyID string, grant *stripeGrant, err error) {
+	sPub, proto, salt, keyID, grant, _, err = parseReadyFullVer(payload)
+	return
+}
+
+// parseReadyFullVer 同 parseReadyFull，另返回服务端自报版本（清洗后）。
+func parseReadyFullVer(payload []byte) (sPub []byte, proto int, salt []byte, keyID string, grant *stripeGrant, peerVer string, err error) {
 	var r readyData
 	if err := json.Unmarshal(payload, &r); err != nil {
-		return nil, 0, nil, "", nil, errors.New("ready bad json")
+		return nil, 0, nil, "", nil, "", errors.New("ready bad json")
 	}
 	if r.T != "ready" {
-		return nil, 0, nil, "", nil, errors.New("ready bad type")
+		return nil, 0, nil, "", nil, "", errors.New("ready bad type")
 	}
 	sPub, err = base64.StdEncoding.DecodeString(r.ECDH)
 	if err != nil || len(sPub) != 32 {
-		return nil, 0, nil, "", nil, errors.New("ready bad ecdh")
+		return nil, 0, nil, "", nil, "", errors.New("ready bad ecdh")
 	}
 	switch r.Proto {
 	case 0, 3, 4:
 		// 合法取值
 	default:
-		return nil, 0, nil, "", nil, errors.New("ready bad proto")
+		return nil, 0, nil, "", nil, "", errors.New("ready bad proto")
 	}
 	if r.Salt != "" {
 		salt, err = base64.StdEncoding.DecodeString(r.Salt)
 		if err != nil || len(salt) != 16 {
-			return nil, 0, nil, "", nil, errors.New("ready bad salt")
+			return nil, 0, nil, "", nil, "", errors.New("ready bad salt")
 		}
 	}
 	for _, c := range r.Caps {
-		if c == "stripe1" && r.Proto == 4 &&
+		if c == StripeCapV1 && r.Proto == ProtoV4 &&
 			r.SW >= 2 && r.SW <= 8 &&
 			r.SWin >= 512<<10 && r.SWin <= 16<<20 &&
 			r.SWinUp >= 512<<10 && r.SWinUp <= 16<<20 {
 			grant = &stripeGrant{maxWidth: r.SW, downWin: r.SWin, upWin: r.SWinUp}
 		}
 	}
-	return sPub, r.Proto, salt, r.KeyID, grant, nil
+	return sPub, r.Proto, salt, r.KeyID, grant, sanitizePeerVer(r.Ver), nil
 }
 
 // validateReadyBinding 校验 READY 回显的 salt 与 key_id 是否与发送的认证一致（M-17）：
@@ -274,9 +284,9 @@ func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripe
 		return nil, nil, nil, nil, err
 	}
 	authKey = deriveAuthKey(psk, salt)
-	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub), Proto: proto}
+	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub), Proto: proto, Ver: VersionString()}
 	if stripeGroup != "" && proto == 4 {
-		a.Caps = []string{"stripe1"}
+		a.Caps = []string{StripeCapV1}
 		a.SG = stripeGroup
 	}
 	pt, err := json.Marshal(a)
