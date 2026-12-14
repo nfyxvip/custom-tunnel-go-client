@@ -312,14 +312,17 @@ func TestDialStreamOverAgePoolNoOrphan(t *testing.T) {
 	pool := cfg.Pool()
 	defer pool.Close()
 
-	// 建满 2 条池连接。
+	// 建满 2 条池连接（v4.27 预热启动即补满，等落定）。
+	deadline := time.Now().Add(5 * time.Second)
+	for healthyConns(pool) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("healthy conns after prewarm = %d, want 2", healthyConns(pool))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	s0, err := DialStream(cfg, "example.com", 443)
 	if err != nil {
 		t.Fatalf("DialStream #0: %v", err)
-	}
-	pool.refill()
-	if n := healthyConns(pool); n != 2 {
-		t.Fatalf("healthy conns after refill = %d, want 2", n)
 	}
 	// 模拟两条连接同时超龄（轮换 tick 每 5 秒才跑，测试全程不到 1 秒，
 	// 不会中途把它们标成 draining）。
