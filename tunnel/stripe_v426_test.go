@@ -11,25 +11,37 @@ import (
 func TestStripeSessionCap(t *testing.T) {
 	cfg := &Config{}
 	p := &Pool{cfg: cfg}
-	for i := 0; i < 4; i++ {
+	// v4.28：普通优先级最多 cap-1，预留 1 个给预判大流。
+	for i := 0; i < 3; i++ {
 		probe, ok := p.acquireStripeSlot()
 		if !ok || probe {
 			t.Fatalf("slot %d: probe=%v ok=%v, want normal slot", i, probe, ok)
 		}
 	}
 	if _, ok := p.acquireStripeSlot(); ok {
+		t.Fatal("4th normal session should hit priority reserve")
+	}
+	if _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
+		t.Fatal("priority session should use reserved slot (cap 4)")
+	}
+	if _, ok, _ := p.acquireStripeSlotPriority(true); ok {
 		t.Fatal("5th session should be denied by default cap 4")
 	}
 	p.releaseStripeSlot(false)
-	if _, ok := p.acquireStripeSlot(); !ok {
+	if _, ok, _ := p.acquireStripeSlotPriority(true); !ok {
 		t.Fatal("slot should be reusable after release")
 	}
 	// 配置可调。
 	cfg2 := &Config{StripeMaxSessions: 2}
 	p2 := &Pool{cfg: cfg2}
-	p2.acquireStripeSlot()
-	p2.acquireStripeSlot()
+	p2.acquireStripeSlot() // 普通占 1，预留 1
 	if _, ok := p2.acquireStripeSlot(); ok {
+		t.Fatal("cap 2 normal should stop at reserve")
+	}
+	if _, ok, _ := p2.acquireStripeSlotPriority(true); !ok {
+		t.Fatal("cap 2 priority should take reserved slot")
+	}
+	if _, ok, _ := p2.acquireStripeSlotPriority(true); ok {
 		t.Fatal("cap 2 should deny 3rd")
 	}
 }

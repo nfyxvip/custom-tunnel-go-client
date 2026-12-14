@@ -56,10 +56,26 @@ func (c *Config) serverConnCapPerIP() int {
 	return 16
 }
 
-// acquireStripeSlot 尝试占一个条带会话名额。返回 (probe, ok)：
-// probe=true 表示这是熔断冷却后的探针会话（须窄宽度）。
-// 熔断冷却中或名额满时 ok=false，流留在单连接 bulk 连接。
+// 名额拒绝原因（v4.28：日志与退避按原因区分，此前 cap/breaker
+// 混在一条日志里无法判断）。
+const (
+	stripeDenySessionCap = "session-cap"
+	stripeDenyBreaker    = "breaker-cooldown"
+	stripeDenyProbeBusy  = "breaker-probe-busy"
+)
+
+// acquireStripeSlot 尝试占一个条带会话名额（兼容旧调用，普通优先级）。
 func (p *Pool) acquireStripeSlot() (bool, bool) {
+	probe, ok, _ := p.acquireStripeSlotPriority(false)
+	return probe, ok
+}
+
+// acquireStripeSlotPriority 同 acquireStripeSlot，另返回拒绝原因。
+// priority=true 为预判大流（规则 bulk/视频测速域名/同 host 历史）：
+// 普通持续速率升级最多占 cap-1 个名额，始终给预判大流留 1 个
+// （v4.28 公平性；活跃会话无法安全原地降级单连接，故用预留
+// 而非抢占）。熔断对所有优先级一视同仁。
+func (p *Pool) acquireStripeSlotPriority(priority bool) (bool, bool, string) {
 	maxSess := 4
 	if p.cfg != nil {
 		maxSess = p.cfg.stripeMaxSessions()
@@ -68,23 +84,56 @@ func (p *Pool) acquireStripeSlot() (bool, bool) {
 	defer p.mu.Unlock()
 	now := time.Now()
 	if now.Before(p.stripeBreakerUntil) {
-		return false, false
+		return false, false, stripeDenyBreaker
 	}
 	if !p.stripeBreakerUntil.IsZero() {
 		// 冷却刚结束：只放一个探针会话。
 		if p.stripeProbeActive || p.stripeActiveSessions > 0 {
-			return false, false
+			return false, false, stripeDenyProbeBusy
 		}
 		p.stripeProbeActive = true
 		p.stripeProbeSince = now
 		p.stripeActiveSessions++
-		return true, true
+		return true, true, ""
 	}
-	if p.stripeActiveSessions >= maxSess {
-		return false, false
+	limit := maxSess
+	if !priority && maxSess >= 2 {
+		limit = maxSess - 1 // 给预判大流预留 1 个名额
+	}
+	if p.stripeActiveSessions >= limit {
+		return false, false, stripeDenySessionCap
 	}
 	p.stripeActiveSessions++
-	return false, true
+	return false, true, ""
+}
+
+// logStripeDenial 名额拒绝日志聚合（v4.28）：同节点同原因最多
+// 10 秒一条，带被抑制条数。2026-12-14 用户日志 18 秒约 50 条
+// 拒绝刷屏即源于此。此前每条流每 2 秒重试各打一条。
+func (p *Pool) logStripeDenial(reason, hostTag, serverName string) {
+	p.mu.Lock()
+	if p.stripeDenyLogAt == nil {
+		p.stripeDenyLogAt = make(map[string]time.Time)
+		p.stripeDenySuppressed = make(map[string]int64)
+	}
+	now := time.Now()
+	if last, ok := p.stripeDenyLogAt[reason]; ok && now.Sub(last) < 10*time.Second {
+		p.stripeDenySuppressed[reason]++
+		p.mu.Unlock()
+		return
+	}
+	suppressed := p.stripeDenySuppressed[reason]
+	p.stripeDenySuppressed[reason] = 0
+	p.stripeDenyLogAt[reason] = now
+	active := p.stripeActiveSessions
+	p.mu.Unlock()
+	if suppressed > 0 {
+		log.Printf("stripe: slot denied reason=%s active=%d host=%s server=%s (+%d similar suppressed)",
+			reason, active, hostTag, serverName, suppressed)
+	} else {
+		log.Printf("stripe: slot denied reason=%s active=%d host=%s server=%s",
+			reason, active, hostTag, serverName)
+	}
 }
 
 // releaseStripeSlot 释放会话名额。探针会话结束时若未再熔断

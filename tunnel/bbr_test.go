@@ -52,8 +52,12 @@ func TestBBREstimatorCapAndPacing(t *testing.T) {
 	if w := e2.paceWait(bbrBurstBytes, base); w != 0 {
 		t.Fatalf("burst paceWait=%v want 0", w)
 	}
+	// v4.28 pacing 量子：累计债务达 2ms 才睡（Windows 定时器粒度）。
+	if w := e2.paceWait(16000, base); w != 0 {
+		t.Fatalf("sub-quantum paceWait=%v want 0", w)
+	}
 	w := e2.paceWait(16000, base)
-	wantWsec := float64(16000) / (12.5e6 * bbrPacingGain)
+	wantWsec := float64(32000) / (12.5e6 * bbrPacingGain)
 	wantW := time.Duration(wantWsec * float64(time.Second))
 	if w < wantW/2 || w > wantW*2 {
 		t.Fatalf("paceWait=%v want ~%v", w, wantW)

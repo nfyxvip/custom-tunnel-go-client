@@ -28,11 +28,20 @@ const (
 	bbrInitCapBytes = 256 << 10 // 慢启动初始 cap
 	bbrCapGain      = 1.75      // cap = BDP × gain（吸收乱序/丢包缺口停滞与信用批处理抖动）
 	bbrPacingGain   = 1.15      // pacing 速率 = BtlBw × gain
-	bbrBurstBytes   = 128 << 10 // pacing 突发额度
+	bbrBurstBytes   = 256 << 10 // pacing 突发额度（v4.28 放大，吸收定时器粒度）
 	bbrRTpropWindow = 10 * time.Second
 	// 交付速率采样最小间隔：信用批处理（32KiB）下间隔太短会把
 	// 批到达误读成瞬时高速率；攒到 5ms 再采样，max 滤波兜底。
 	bbrMinSampleInterval = 5 * time.Millisecond
+	// v4.28/v2.10.4 防停滞：paceWait 上限与估计过期重置。
+	// 2026-12-14 lsj33 fast.com 下行 7.4Kbps 实锤：交付停滞后
+	// 无新样本，bw 估计停在极低值，paceWait=债务/极低速率
+	// 可达分钟级，成员全睡死、更无交付，自锁。pacing 只是
+	// 整形，单片等待绝不许超过 250ms；估计 3 秒无交付推进
+	// 即重置回 Startup（不整形、cap 慢启动），打破自锁。
+	bbrMaxPaceWait    = 250 * time.Millisecond
+	bbrStaleAfter     = 3 * time.Second
+	bbrMinPaceRateBps = 1 << 20 // pacing 速率下限 1MiB/s，低于此不整形
 )
 
 type bbrBwSample struct {
@@ -65,10 +74,12 @@ type bbrEstimator struct {
 
 	tokens   float64
 	lastPace time.Time
+	// lastProgress 最近一次交付推进时刻（停滞看门狗用）。
+	lastProgress time.Time
 }
 
 func newBBREstimator(enabled, pacing bool, maxWin int64, now time.Time) *bbrEstimator {
-	e := &bbrEstimator{enabled: enabled, pacing: pacing, maxWin: maxWin, start: now, tokens: bbrBurstBytes, lastPace: now, startup: enabled}
+	e := &bbrEstimator{enabled: enabled, pacing: pacing, maxWin: maxWin, start: now, tokens: bbrBurstBytes, lastPace: now, startup: enabled, lastProgress: now}
 	e.recompute(now)
 	return e
 }
@@ -86,6 +97,7 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 		return
 	}
 	e.delivered = delivered
+	e.lastProgress = now
 	if !boundarySentAt.IsZero() && now.Sub(e.lastSampleAt) >= bbrMinSampleInterval {
 		if interval := now.Sub(boundarySentAt); interval > 0 {
 			rate := float64(delivered-boundaryDeliveredAtSend) / interval.Seconds()
@@ -226,6 +238,15 @@ func (e *bbrEstimator) recompute(now time.Time) {
 	}
 }
 
+// capAt 当前 inflight 上限，顺带跑停滞看门狗。
+func (e *bbrEstimator) capAt(now time.Time) int64 {
+	if e == nil {
+		return 0
+	}
+	e.resetIfStale(now)
+	return e.capBytes
+}
+
 // cap 当前 inflight 上限（字节）。
 func (e *bbrEstimator) cap() int64 {
 	if e == nil {
@@ -238,7 +259,11 @@ func (e *bbrEstimator) cap() int64 {
 // 令牌可为负（债务）：并发成员各自预留、各自按债务睡眠，总速率
 // 被钳在 paceRate。无估计/关闭 pacing 时恒 0。
 func (e *bbrEstimator) paceWait(n int, now time.Time) time.Duration {
-	if e == nil || e.paceRate <= 0 || n <= 0 {
+	if e == nil || n <= 0 {
+		return 0
+	}
+	e.resetIfStale(now)
+	if e.paceRate < bbrMinPaceRateBps {
 		return 0
 	}
 	if dt := now.Sub(e.lastPace).Seconds(); dt > 0 {
@@ -252,7 +277,43 @@ func (e *bbrEstimator) paceWait(n int, now time.Time) time.Duration {
 	if e.tokens >= 0 {
 		return 0
 	}
-	return time.Duration(-e.tokens / e.paceRate * float64(time.Second))
+	wait := time.Duration(-e.tokens / e.paceRate * float64(time.Second))
+	if wait < 2*time.Millisecond {
+		// v4.28 pacing 量子：<2ms 的等待不睡。Windows 定时器
+		// 粒度约 15.6ms，逐片小睡会被放大成每片 15ms，
+		// 成员发送串行化、吞吐塌陷（PC 下行异常而手机正常
+		// 的嫌疑项之一）。债务保留，后续累计到量子再睡。
+		return 0
+	}
+	if wait > bbrMaxPaceWait {
+		// 债务封顶：等待钳到上限并把债务清到上限对应量，
+		// 后续成员不叠加分钟级睡眠。
+		wait = bbrMaxPaceWait
+		e.tokens = -bbrMaxPaceWait.Seconds() * e.paceRate
+	}
+	return wait
+}
+
+// resetIfStale 停滞看门狗：有已发送未交付数据且 3 秒无交付
+// 推进时，估计已不可信（可能自锁），重置回 Startup：清样本、
+// 不整形、cap 回慢启动。返回是否重置。调用方持会话锁。
+func (e *bbrEstimator) resetIfStale(now time.Time) bool {
+	if e == nil || !e.enabled {
+		return false
+	}
+	if e.lastProgress.IsZero() || now.Sub(e.lastProgress) < bbrStaleAfter {
+		return false
+	}
+	e.samples = nil
+	e.bw = 0
+	e.startup = true
+	e.plateauRounds = 0
+	e.roundCheck = time.Time{}
+	e.tokens = bbrBurstBytes
+	e.lastPace = now
+	e.lastProgress = now // 下一轮停滞 3 秒后再重置，不忙转
+	e.recompute(now)
+	return true
 }
 
 // memberCapBytes 单成员 inflight 上限（v4.27）：

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"tunnel-client/tunnel"
@@ -277,8 +278,35 @@ func isValidMethodToken(m string) bool {
 // dialByRoute 按分流规则拨号，返回上游连接与路由标签（Batch A：
 // 标签含实际走的节点，如 "proxy node=sgun"；规则指定节点故障
 // 转移时标注）。route 动作本身（proxy/direct）供计数用，另行返回。
+// ipv6FallbackLogAt IPv6 直连回落日志限频（60 秒一条）。
+var ipv6FallbackLogAt atomic.Int64
+
+// dialIPv6LiteralFallback 纯 IPv6 字面量 + proxy 路由时直连
+// 回落（v4.28）：服务端只出站 tcp4，隧道内注定失败，旧行为
+// 直接 502（用户日志 POST ipv6-unsupported）。直连暴露本机
+// 出口 IP，日志限频明示；ipv6_direct_fallback: false 可关。
+func dialIPv6LiteralFallback(cfg *tunnel.Config, host string, port int, timeout time.Duration) (io.ReadWriteCloser, bool, error) {
+	if !tunnel.IsIPv6Literal(host) || !cfg.IPv6DirectFallbackEnabled() {
+		return nil, false, nil
+	}
+	if last := ipv6FallbackLogAt.Load(); last == 0 ||
+		time.Since(time.Unix(0, last)) >= 60*time.Second {
+		if ipv6FallbackLogAt.CompareAndSwap(last, time.Now().UnixNano()) {
+			log.Printf("[proxy] IPv6 literal %s via direct fallback (tunnel is IPv4-only; set ipv6_direct_fallback: false to disable)",
+				tunnel.TargetTag(host, port))
+		}
+	}
+	c, err := cfg.DialDirect(host, port, timeout)
+	return c, true, err
+}
+
 func dialByRoute(cfg *tunnel.Config, host string, port int, timeout time.Duration) (io.ReadWriteCloser, string, string, error) {
 	dec := cfg.RouteDecision(host)
+	if dec.Action != "direct" {
+		if c, handled, err := dialIPv6LiteralFallback(cfg, host, port, timeout); handled {
+			return c, "direct", "direct(ipv6-fallback)", err
+		}
+	}
 	if dec.Action == "direct" {
 		c, err := cfg.DialDirect(host, port, timeout)
 		return c, dec.Action, "direct", err

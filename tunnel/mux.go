@@ -265,6 +265,11 @@ type Stream struct {
 	stripeAux     bool
 	stripeTried   atomic.Bool
 	stripeLastTry atomic.Int64
+	// v4.28 名额拒绝退避：下次允许尝试时刻、连续拒绝次数、
+	// 本流生命周期内放弃条带化标记。
+	stripeNextTry atomic.Int64
+	stripeDenials atomic.Int32
+	stripeGiveUp  atomic.Bool
 	writeMu       sync.Mutex
 }
 
@@ -1834,6 +1839,9 @@ type Pool struct {
 	stripeWinShards      int64 // 当前评估窗分片数
 	stripeWinRetx        int64 // 当前评估窗重传/重复分片数
 	stripeWinStart       time.Time
+	// v4.28 名额拒绝日志聚合（按原因分别计数，mu 保护）。
+	stripeDenyLogAt      map[string]time.Time
+	stripeDenySuppressed map[string]int64
 }
 
 // v2RetryInterval v2only 标记多久后重试图复用（服务端可能已升级）。

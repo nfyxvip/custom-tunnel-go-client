@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.27
+自定义加密隧道 - Go 客户端（Windows 版）v4.28
 
 client.yaml 已填好你的真实配置（lax1 / sgtx / sgun / sanfo /
 sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则

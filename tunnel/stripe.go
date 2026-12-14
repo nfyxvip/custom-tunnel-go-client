@@ -188,6 +188,7 @@ type stripeSession struct {
 	gapSince       time.Time
 	lastNackAt     time.Time
 	windowInFlight atomic.Bool
+	windowFlightAt atomic.Int64 // WINDOW 在途起始（看门狗防单飞卡死）
 
 	// 上行发送
 	upNextSeq      uint32
@@ -282,6 +283,13 @@ func (s *Stream) maybeTriggerStripe() {
 			return
 		}
 	}
+	if s.stripeGiveUp.Load() {
+		return
+	}
+	// v4.28：名额拒绝指数退避（stripeNextTry），不再每 2 秒重试。
+	if next := s.stripeNextTry.Load(); next != 0 && time.Now().UnixNano() < next {
+		return
+	}
 	cooldown := stripeUpgradeCooldown
 	if s.likelyBulk {
 		cooldown = 2 * time.Second // 预判大流失败多为池未热，尽快重试
@@ -294,6 +302,31 @@ func (s *Stream) maybeTriggerStripe() {
 		return
 	}
 	go s.upgradeStripe()
+}
+
+// noteStripeDenial 名额拒绝退避（v4.28）：5s 起指数退避至
+// 30s 封顶 + 抖动；单连接已跑出足够速率（>=8MiB/s 平均）
+// 且拒绝 >=3 次、或累计拒绝 >=8 次，本流生命周期内放弃
+// 条带化——名额被占时反复重试只刷日志不增速度。
+func (s *Stream) noteStripeDenial(reason string) {
+	n := s.stripeDenials.Add(1)
+	total := s.bytesUp.Load() + s.bytesDown.Load()
+	adequate := false
+	if !s.openedAt.IsZero() {
+		if el := time.Since(s.openedAt).Seconds(); el > 0 && float64(total)/el >= 8<<20 {
+			adequate = true
+		}
+	}
+	if n >= 8 || (adequate && n >= 3) {
+		s.stripeGiveUp.Store(true)
+		return
+	}
+	backoff := 5 * time.Second << (n - 1)
+	if backoff > 30*time.Second || backoff <= 0 {
+		backoff = 30 * time.Second
+	}
+	jitter := time.Duration(time.Now().UnixNano() % int64(backoff/4+1))
+	s.stripeNextTry.Store(time.Now().Add(backoff + jitter).UnixNano())
 }
 
 // sustainedBulkRate 持续速率判定（v4.25）：累计字节达
@@ -397,12 +430,16 @@ func (s *Stream) upgradeStripe() {
 	}
 	// v4.26：并发会话上限 + 重传熔断。名额满/熔断冷却中不升级，
 	// 流留在单连接 bulk 连接（测速多流不再全员扩宽抢池）。
-	probe, slotOK := s.mc.pool.acquireStripeSlot()
+	probe, slotOK, denyReason := s.mc.pool.acquireStripeSlotPriority(s.likelyBulk)
 	if !slotOK {
 		cfg.ensureFlow().stripeSlotDenied.Add(1)
-		fail("stripe slot denied (session cap or breaker)")
+		s.noteStripeDenial(denyReason)
+		s.mc.pool.logStripeDenial(denyReason, TargetTag(s.host, s.port), s.mc.serverName)
+		s.stripeLastTry.Store(time.Now().UnixNano())
+		s.stripeTried.Store(false)
 		return
 	}
+	s.stripeDenials.Store(0)
 	slotReleased := false
 	releaseSlot := func() {
 		if !slotReleased {
@@ -1012,8 +1049,15 @@ func (sess *stripeSession) sendWindowLocked(nack uint32) {
 		return
 	}
 	if !sess.windowInFlight.CompareAndSwap(false, true) {
-		return
+		// v4.28 看门狗：WINDOW 写出卡死 >3s（连接写队列堵死）
+		// 时允许重发，单飞标志不再永久吞掉信用广告——信用
+		// 停发 = 服务端窗口满、下行归零。
+		if at := sess.windowFlightAt.Load(); at == 0 ||
+			time.Since(time.Unix(0, at)) < 3*time.Second {
+			return
+		}
 	}
+	sess.windowFlightAt.Store(time.Now().UnixNano())
 	sess.lastWindowSent = sess.downDelivered
 	sess.lastWindowAt = time.Now()
 	body := encodeStripeWindow(sess.downNext, uint64(sess.downDelivered), nack)
@@ -1105,7 +1149,7 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 func (sess *stripeSession) writeChunk(p []byte, deadline time.Time) error {
 	sess.mu.Lock()
 	// v4.27：inflight 上限取 BBR cap（协商窗口为硬上限，cap 已钳）。
-	for sess.upSentBytes-sess.upDelivered+int64(len(p)) > sess.upEst.cap() {
+	for sess.upSentBytes-sess.upDelivered+int64(len(p)) > sess.upEst.capAt(time.Now()) {
 		if sess.closed || sess.stream.closed.Load() {
 			sess.mu.Unlock()
 			return io.ErrClosedPipe

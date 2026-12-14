@@ -125,6 +125,15 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 			return
 		}
 		target = tc
+	} else if fc, handled, ferr := dialIPv6LiteralFallback(cfg, host, port, timeout); handled {
+		tunnel.NoteDialResult("direct", ferr == nil)
+		if ferr != nil {
+			log.Printf("[socks] %s direct(ipv6-fallback) failed: %s", tunnel.TargetTag(host, port), tunnel.DialErrorCategory(ferr))
+			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		target = fc
+		route = "direct"
 	} else {
 		tun, err := tunnel.DialStreamViaBulk(cfg, dec.Server, host, port, dec.Bulk)
 		tunnel.NoteDialResult(route, err == nil)

@@ -243,6 +243,10 @@ type Config struct {
 	// 池目标大小不超过它，避免扩池拨号撞上限被拒空转；
 	// 服务端调高后这里同步调高。范围 4-64。
 	ServerConnCapPerIP int `yaml:"server_conn_cap_per_ip"`
+	// IPv6DirectFallback 纯 IPv6 字面量目标经隧道不可达（服务端
+	// 只出站 tcp4）时是否直连回落（v4.28，默认开）。关掉则
+	// 快速失败（旧行为，隐私优先：直连会暴露本机出口 IP）。
+	IPv6DirectFallback *bool `yaml:"ipv6_direct_fallback"`
 	// StripeBBREnabled 条带 BBR 风格自适应流控（v4.27，默认开）：
 	// 按交付速率/RTprop 估 BDP，inflight 上限钳到约 1.5×BDP
 	// （协商窗口仍为硬上限），治固定 4MiB/2MiB 窗口远超 BDP 的
