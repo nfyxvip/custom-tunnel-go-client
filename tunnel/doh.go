@@ -306,22 +306,7 @@ func (r *geoIPResolver) resolveIPs(domain string) ([]net.IP, error) {
 // queryOK 表示至少一路查询本身成功（HTTP 200 且 DNS Status=0，
 // 哪怕无记录）。
 func (r *geoIPResolver) queryPaths(domain string) (ips []net.IP, queryOK bool) {
-	paths := []string{"direct", "tunnel"}
-	// v4.30：直连连续失败 >=9 次（用户网络直连 DoH 长期不可达，
-	// 实测 35 连败）后 auto 模式改隧道优先，不再每轮先等直连
-	// 800ms 超时拖慢 geoip 决策；直连成功一次即恢复直连优先。
-	if r.mode == "" || r.mode == "auto" {
-		r.mu.Lock()
-		if r.directBreaker.consecFail >= 9 {
-			paths = []string{"tunnel", "direct"}
-		}
-		r.mu.Unlock()
-	}
-	if r.mode == "tunnel" {
-		paths = []string{"tunnel", "direct"}
-	} else if r.mode == "direct" {
-		paths = []string{"direct"}
-	}
+	paths := r.pathOrder()
 	for _, path := range paths {
 		if r.breakerOpen(path) {
 			continue
@@ -343,6 +328,35 @@ func (r *geoIPResolver) queryPaths(domain string) (ips []net.IP, queryOK bool) {
 		}
 	}
 	return nil, false
+}
+
+// pathOrder 本轮查询的路径顺序（v4.33 审计 Batch3 修及时性）：
+// v4.30 要求直连连败 >=9 才隧道优先，但熔断在 3 连败就打开、
+// 冷却指数增长（30s→60s→120s→240s→300s），失败计数只能在
+// 冷却结束的试探时递增，凑满 9 次要约 17 分钟——"隧道优先"
+// 实际上迟迟不生效，期间每轮冷却结束都先等直连 800ms+
+// bootstrap 500ms 超时。现改为：直连熔断一打开（3 连败，
+// 几次查询内即可达）即隧道优先；冷却结束后放行一轮直连
+// 优先试探（恢复探测），试探再败则重新熔断并回到隧道优先。
+// 直连成功一次清零计数，恢复直连优先。
+func (r *geoIPResolver) pathOrder() []string {
+	if r.mode == "tunnel" {
+		return []string{"tunnel", "direct"}
+	}
+	if r.mode == "direct" {
+		return []string{"direct"}
+	}
+	threshold := r.breakerThreshold
+	if threshold <= 0 {
+		threshold = dohBreakerThreshold
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.directBreaker.consecFail >= threshold &&
+		time.Now().Before(r.directBreaker.until) {
+		return []string{"tunnel", "direct"}
+	}
+	return []string{"direct", "tunnel"}
 }
 
 // breakerOpen 该路径是否熔断中。
@@ -698,6 +712,14 @@ func (r *geoIPResolver) query(ctx context.Context, client *http.Client, endpoint
 	var dr dohJSONResponse
 	if err := json.Unmarshal(body, &dr); err != nil {
 		return nil, err
+	}
+	// v4.33 审计 Batch3：NXDOMAIN（Status=3）是正常应答（域名
+	// 不存在，如 googlevideo 死边缘），不是 DoH 路径故障。此前
+	// 按错误返回，死边缘查询把直连/隧道两条路的熔断计数都
+	// 推高，geoip 决策被误熔断。按"查询成功、无记录"返回，
+	// 上层走否定缓存。SERVFAIL 等其余状态仍是故障。
+	if dr.Status == 3 {
+		return nil, nil
 	}
 	if dr.Status != 0 {
 		return nil, fmt.Errorf("doh: DNS status %d", dr.Status)

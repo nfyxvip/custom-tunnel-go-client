@@ -744,7 +744,7 @@ func (sess *stripeSession) detachMember(mc *MuxConn, connDied bool) {
 				// 只有连接真死亡的回队计入熔断；缩宽/关闭主动
 				// 摘成员的回队是正常调度，不算重传风暴证据。
 				if connDied && sess.stream.mc.pool != nil {
-					sess.stream.mc.pool.noteStripeShard(true)
+					sess.stream.mc.pool.noteStripeShardMode(true, sess.slotProbe, sess.slotBypass)
 				}
 				break
 			}
@@ -880,7 +880,7 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 			cfg.ensureFlow().stripeDupShards.Add(1)
 		}
 		if s.mc.pool != nil {
-			s.mc.pool.noteStripeDup()
+			s.mc.pool.noteStripeDupMode(sess.slotProbe, sess.slotBypass)
 		}
 		return
 	}
@@ -890,7 +890,7 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 			cfg.ensureFlow().stripeDupShards.Add(1)
 		}
 		if s.mc.pool != nil {
-			s.mc.pool.noteStripeDup()
+			s.mc.pool.noteStripeDupMode(sess.slotProbe, sess.slotBypass)
 		}
 		return
 	}
@@ -940,7 +940,7 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 		cfg.noteNodeStripe(s.mc.serverName, false)
 	}
 	if s.mc.pool != nil {
-		s.mc.pool.noteStripeShard(false)
+		s.mc.pool.noteStripeShardMode(false, sess.slotProbe, sess.slotBypass)
 	}
 }
 
@@ -1234,7 +1234,7 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 					cfg.noteNodeStripe(sess.stream.mc.serverName, true)
 				}
 				if sess.stream.mc.pool != nil {
-					sess.stream.mc.pool.noteStripeShard(true)
+					sess.stream.mc.pool.noteStripeShardMode(true, sess.slotProbe, sess.slotBypass)
 				}
 			}
 		}

@@ -1883,6 +1883,17 @@ type Pool struct {
 	stripeWinShards      int64 // 当前评估窗分片数
 	stripeWinRetx        int64 // 当前评估窗重传/重复分片数
 	stripeWinStart       time.Time
+	// v4.33 审计 Batch3 探针/旁路隔离计数（mu 保护）：探针会话
+	// 的分片只进探针计数、旁路会话只进旁路计数，都不进池级
+	// 评估窗——旁路的重传不能把干净探针判脏再熔断，旁路的
+	// 干净分片也不能稀释探针的重传率。clean 累计跨多个短命
+	// 探针会话累计干净证据，凑够即解除，不再无限串行探针。
+	stripeProbeShards     int64
+	stripeProbeRetx       int64
+	stripeProbeCleanShard int64
+	stripeProbeCleanDur   time.Duration
+	stripeBypassShards    int64
+	stripeBypassRetx      int64
 	// v4.28 名额拒绝日志聚合（按原因分别计数，mu 保护）。
 	stripeDenyLogAt      map[string]time.Time
 	stripeDenySuppressed map[string]int64

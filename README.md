@@ -318,7 +318,7 @@ bench -config client.yaml -n 50 -target 127.0.0.1:18080 -path /big.bin
 
 ## 从源码编译
 
-需要 Go 1.24+：
+需要 Go 1.27+：
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tunnel-client ./cmd/client        # Linux

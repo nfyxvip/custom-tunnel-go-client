@@ -45,6 +45,10 @@ const (
 	// 撑不起 1440p60；探针仍限单会话，风暴风险由重传率
 	// 熔断兜底。
 	stripeProbeWidth = 4
+	// stripeProbePhaseMax 探针阶段最长拖延（v4.33）：冷却结束
+	// 后超过此时长仍未解除、且已有干净探针证据时自动解除，
+	// 防短命流反复当探针把正常条带无限串行化。
+	stripeProbePhaseMax = 90 * time.Second
 )
 
 // stripeMaxSessions 每节点并发条带会话上限（默认 4）。
@@ -110,6 +114,16 @@ func (p *Pool) acquireStripeSlotPriority(priority bool) (bool, bool, bool, strin
 		}
 		return false, false, false, stripeDenyBreaker
 	}
+	if !p.stripeBreakerUntil.IsZero() && !p.stripeProbeActive &&
+		now.After(p.stripeBreakerUntil.Add(stripeProbePhaseMax)) &&
+		(p.stripeProbeCleanShard > 0 || p.stripeProbeCleanDur > 0) {
+		// v4.33：已有干净探针证据且探针阶段拖得太久（短命流
+		// 反复当探针串行化正常条带），直接解除，不再串行。
+		p.stripeBreakerUntil = time.Time{}
+		p.stripeProbeCleanShard, p.stripeProbeCleanDur = 0, 0
+		p.stripeWinShards, p.stripeWinRetx = 0, 0
+		log.Printf("stripe: breaker cleared (clean probe evidence + stale probe phase), server %s", p.stripeServerName())
+	}
 	if !p.stripeBreakerUntil.IsZero() {
 		// 冷却刚结束：只放一个探针会话；预判大流可旁路。
 		if p.stripeProbeActive || p.stripeActiveSessions > 0 {
@@ -120,6 +134,7 @@ func (p *Pool) acquireStripeSlotPriority(priority bool) (bool, bool, bool, strin
 		}
 		p.stripeProbeActive = true
 		p.stripeProbeSince = now
+		p.stripeProbeShards, p.stripeProbeRetx = 0, 0
 		p.stripeActiveSessions++
 		return true, false, true, ""
 	}
@@ -178,11 +193,30 @@ func (p *Pool) releaseStripeSlotMode(probe, bypass bool) {
 	}
 	if probe {
 		p.stripeProbeActive = false
-		if !p.stripeBreakerUntil.IsZero() &&
-			time.Since(p.stripeProbeSince) >= stripeProbeCleanFor {
-			p.stripeBreakerUntil = time.Time{}
-			p.stripeWinShards, p.stripeWinRetx = 0, 0
-			log.Printf("stripe: breaker cleared after clean probe, server %s", p.stripeServerName())
+		if !p.stripeBreakerUntil.IsZero() {
+			// v4.33：按探针自己的隔离计数判定。干净证据跨
+			// 短命探针累计（分片数或时长凑够即解除），此前
+			// 单个探针活不够 10s 就永不解除、正常流被无限
+			// 串行成一个个探针。探针自身重传率超标则清掉
+			// 累计、保持熔断等下一个探针。
+			dur := time.Since(p.stripeProbeSince)
+			dirty := p.stripeProbeShards > 0 &&
+				float64(p.stripeProbeRetx)/float64(p.stripeProbeShards) > stripeBreakerRetxRatio
+			if dirty {
+				p.stripeProbeCleanShard, p.stripeProbeCleanDur = 0, 0
+			} else {
+				p.stripeProbeCleanShard += p.stripeProbeShards
+				p.stripeProbeCleanDur += dur
+			}
+			if !dirty && (dur >= stripeProbeCleanFor ||
+				p.stripeProbeCleanShard >= stripeBreakerMinShards ||
+				p.stripeProbeCleanDur >= stripeProbeCleanFor) {
+				p.stripeBreakerUntil = time.Time{}
+				p.stripeProbeCleanShard, p.stripeProbeCleanDur = 0, 0
+				p.stripeWinShards, p.stripeWinRetx = 0, 0
+				log.Printf("stripe: breaker cleared after clean probe, server %s", p.stripeServerName())
+			}
+			p.stripeProbeShards, p.stripeProbeRetx = 0, 0
 		}
 	}
 }
@@ -218,19 +252,104 @@ func (p *Pool) stripeBreakerTripped() bool {
 	return time.Now().Before(p.stripeBreakerUntil)
 }
 
-// noteStripeShard 记录分片事件并评估熔断。retx=true 表示一次
-// 重传/重复分片（NACK 回队、成员死亡回队、重复分片到达）。
-// 返回 true 表示本次触发了熔断（调用方应降宽存量会话）。
+// noteStripeShard 记录普通会话分片事件并评估熔断（兼容旧调用）。
 func (p *Pool) noteStripeShard(retx bool) bool {
+	return p.noteStripeEvent(retx, false, false, false)
+}
+
+// noteStripeDup 记录普通会话重复分片（兼容旧调用）。
+func (p *Pool) noteStripeDup() { p.noteStripeEvent(false, true, false, false) }
+
+// noteStripeShardMode 同 noteStripeShard，带会话角色（v4.33
+// 审计 Batch3 隔离）：probe/bypass 会话的分片不进池级评估窗。
+func (p *Pool) noteStripeShardMode(retx, probe, bypass bool) bool {
+	return p.noteStripeEvent(retx, false, probe, bypass)
+}
+
+// noteStripeDupMode 同 noteStripeDup，带会话角色。
+func (p *Pool) noteStripeDupMode(probe, bypass bool) {
+	p.noteStripeEvent(false, true, probe, bypass)
+}
+
+// noteStripeEvent 分片事件统一入口。retx=重传回队，dup=重复
+// 分片到达（只计分子）。隔离规则（v4.33）：
+//   - 探针会话（熔断未解除期间）：只进探针计数。样本够大时
+//     按探针自身重传率判定——超标重新熔断（探针失败），
+//     干净则提前解除（不必等会话结束，短命/长命都不串行
+//     正常流）。解除后该会话后续分片按普通会话计。
+//   - 旁路会话（冷却/探针忙期间的窄宽预判大流）：只进旁路
+//     计数，既不能把干净探针判脏、也不能稀释探针重传率；
+//     熔断解除后旁路会话后续分片按普通会话计，风暴仍会被
+//     池级评估窗抓到。
+//   - 普通会话：池级滑动窗评估，超标熔断（原逻辑）。
+//
+// 返回 true 表示本次触发了（重新）熔断。
+func (p *Pool) noteStripeEvent(retx, dup, probe, bypass bool) bool {
 	p.mu.Lock()
 	now := time.Now()
+	inBreaker := !p.stripeBreakerUntil.IsZero()
+	if probe && inBreaker {
+		if dup {
+			p.stripeProbeRetx++
+		} else {
+			p.stripeProbeShards++
+			if retx {
+				p.stripeProbeRetx++
+			}
+		}
+		if p.stripeProbeShards >= stripeBreakerMinShards {
+			rate := float64(p.stripeProbeRetx) / float64(p.stripeProbeShards)
+			if rate > stripeBreakerRetxRatio {
+				p.stripeBreakerUntil = now.Add(stripeBreakerCooldown)
+				p.stripeProbeActive = false
+				p.stripeProbeShards, p.stripeProbeRetx = 0, 0
+				p.stripeProbeCleanShard, p.stripeProbeCleanDur = 0, 0
+				p.stripeWinShards, p.stripeWinRetx = 0, 0
+				p.stripeWinStart = now
+				p.mu.Unlock()
+				if p.cfg != nil {
+					p.cfg.ensureFlow().stripeBreakerTrips.Add(1)
+				}
+				log.Printf("stripe: probe failed (retransmit rate %.1f%%), breaker re-armed for %v, server %s",
+					rate*100, stripeBreakerCooldown, p.stripeServerName())
+				return true
+			}
+			// 探针样本够大且干净：提前解除，正常条带立即恢复。
+			p.stripeBreakerUntil = time.Time{}
+			p.stripeProbeCleanShard, p.stripeProbeCleanDur = 0, 0
+			p.stripeWinShards, p.stripeWinRetx = 0, 0
+			p.stripeWinStart = now
+			p.mu.Unlock()
+			log.Printf("stripe: breaker cleared by clean probe sample, server %s", p.stripeServerName())
+			return false
+		}
+		p.mu.Unlock()
+		return false
+	}
+	if bypass && inBreaker {
+		if dup {
+			p.stripeBypassRetx++
+		} else {
+			p.stripeBypassShards++
+			if retx {
+				p.stripeBypassRetx++
+			}
+		}
+		p.mu.Unlock()
+		return false
+	}
 	if p.stripeWinStart.IsZero() || now.Sub(p.stripeWinStart) > stripeBreakerWindow {
 		p.stripeWinStart = now
 		p.stripeWinShards, p.stripeWinRetx = 0, 0
 	}
-	p.stripeWinShards++
-	if retx {
+	if dup {
+		// v4.30 口径：重复分片只计分子，分母为正常分片数。
 		p.stripeWinRetx++
+	} else {
+		p.stripeWinShards++
+		if retx {
+			p.stripeWinRetx++
+		}
 	}
 	trip := false
 	if now.After(p.stripeBreakerUntil) &&
@@ -239,6 +358,8 @@ func (p *Pool) noteStripeShard(retx bool) bool {
 		p.stripeBreakerUntil = now.Add(stripeBreakerCooldown)
 		// 探针期间再触发：探针失败，重新冷却。
 		p.stripeProbeActive = false
+		p.stripeProbeShards, p.stripeProbeRetx = 0, 0
+		p.stripeProbeCleanShard, p.stripeProbeCleanDur = 0, 0
 		p.stripeWinShards, p.stripeWinRetx = 0, 0
 		p.stripeWinStart = now
 		trip = true
@@ -252,37 +373,6 @@ func (p *Pool) noteStripeShard(retx bool) bool {
 			stripeBreakerCooldown, p.stripeServerName())
 	}
 	return trip
-}
-
-// noteStripeDup 记录重复分片（v4.30 口径修正）：此前重复分片
-// 同时计入分母与分子，重传率被系统性低估/口径混乱；现只计
-// 分子，分母为正常分片数，率 = 重传+重复 / 正常分片。
-func (p *Pool) noteStripeDup() {
-	p.mu.Lock()
-	now := time.Now()
-	if p.stripeWinStart.IsZero() || now.Sub(p.stripeWinStart) > stripeBreakerWindow {
-		p.stripeWinStart = now
-		p.stripeWinShards, p.stripeWinRetx = 0, 0
-	}
-	p.stripeWinRetx++
-	trip := false
-	if now.After(p.stripeBreakerUntil) &&
-		p.stripeWinShards >= stripeBreakerMinShards &&
-		float64(p.stripeWinRetx)/float64(p.stripeWinShards) > stripeBreakerRetxRatio {
-		p.stripeBreakerUntil = now.Add(stripeBreakerCooldown)
-		p.stripeProbeActive = false
-		p.stripeWinShards, p.stripeWinRetx = 0, 0
-		p.stripeWinStart = now
-		trip = true
-	}
-	p.mu.Unlock()
-	if trip {
-		if p.cfg != nil {
-			p.cfg.ensureFlow().stripeBreakerTrips.Add(1)
-		}
-		log.Printf("stripe: retransmit breaker tripped (reorder storm suspected), cooling down %v, server %s",
-			stripeBreakerCooldown, p.stripeServerName())
-	}
 }
 
 // stripeRetxRate 当前评估窗重传率（样本不足返回 -1）。

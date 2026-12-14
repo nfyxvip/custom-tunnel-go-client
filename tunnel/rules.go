@@ -42,29 +42,42 @@ func (c *Config) Route(host string) string {
 // 先用 DoH 解析（有缓存），DoH 失败/超时时该规则视为不匹配，落到下一条
 // 规则/默认动作，绝不阻塞连接。
 // hasVideoPin 是否已有 youtube/googlevideo 指定节点规则。
+// v4.33 审计 Batch3：此前子串匹配，*.notyoutube.com、
+// youtube.evil.example 这类根本不覆盖视频域名的 pattern 也被
+// 当成已指定，bulk_pin_default 与启动警告被误关。现按 pattern
+// 实际匹配判定：须命中视频域名本身或其典型子域，且为 proxy
+// 指定节点规则（direct 规则不是 pin）。
 func (c *Config) hasVideoPin() bool {
 	for _, r := range c.Rules {
-		if r.Server != "" && (containsFold(r.Pattern, "youtube") || containsFold(r.Pattern, "googlevideo")) {
-			return true
+		if r.Server == "" || r.Action == "direct" {
+			continue
+		}
+		for _, probe := range []string{
+			"youtube.com", "www.youtube.com",
+			"googlevideo.com", "rr1---sn.example.googlevideo.com",
+		} {
+			if matchPattern(r.Pattern, probe) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func containsFold(s, sub string) bool {
-	return strings.Contains(strings.ToLower(s), sub)
+// isBulkPinHost bulk_pin_default 覆盖的视频域名。
+func isBulkPinHost(h string) bool {
+	return matchPattern("*.youtube.com", h) || matchPattern("*.googlevideo.com", h)
 }
 
 func (c *Config) RouteDecision(host string) RouteDecision {
 	// Batch 4：尾随点归一化——example.com. 与 example.com 是同一目标，
 	// 不归一则绕过 *.example.com / geosite / geoip 全部规则落默认动作。
 	h := NormalizeTargetHost(host)
-	// v4.30 bulk_pin_default（opt-in）：youtube/googlevideo 无
-	// 指定规则时默认指定节点，防误用无指定配置视频走慢节点。
-	if c.BulkPinDefault != "" && !c.hasVideoPin() &&
-		(matchPattern("*.youtube.com", h) || matchPattern("*.googlevideo.com", h) || h == "youtube.com" || h == "googlevideo.com") {
-		return RouteDecision{Action: "proxy", Server: c.BulkPinDefault, Pattern: "bulk_pin_default", Source: "bulk-pin-default", Bulk: true}
-	}
+	// v4.33 审计 Batch3：显式规则（包括 direct、geosite/geoip
+	// 命中）优先于 bulk_pin_default。此前 bulk_pin 在规则循环
+	// 之前判定，用户写了 *.youtube.com direct 或指定别的节点
+	// 仍被 bulk_pin 覆盖。bulk_pin 只填补"没有任何规则命中"
+	// 的空缺（仍覆盖 default_action，那是它 opt-in 的用途）。
 	for _, r := range c.Rules {
 		if cc, ok := parseGeoSitePattern(r.Pattern); ok {
 			if c.matchGeoSite(cc, h) {
@@ -81,6 +94,9 @@ func (c *Config) RouteDecision(host string) RouteDecision {
 		if matchPattern(r.Pattern, h) {
 			return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "rule", Bulk: r.Bulk}
 		}
+	}
+	if c.BulkPinDefault != "" && isBulkPinHost(h) {
+		return RouteDecision{Action: "proxy", Server: c.BulkPinDefault, Pattern: "bulk_pin_default", Source: "bulk-pin-default", Bulk: true}
 	}
 	return RouteDecision{Action: c.DefaultAction, Source: "default"}
 }
