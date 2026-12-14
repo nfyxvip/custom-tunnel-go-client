@@ -76,12 +76,17 @@ const (
 	stripeSustainedBytes   = 256 << 10
 	stripeSustainedRateBps = 512 << 10 // 512KiB/s ≈ 4Mbps
 	// v4.25 自适应宽度采样间隔与扩宽步长。
-	stripeAdaptInterval     = 500 * time.Millisecond
-	stripeGrowStep          = 2
-	stripeJoinTimeout       = 5 * time.Second
-	stripeBeginRetryEvery   = time.Second
-	stripeUpgradeCooldown   = 10 * time.Second
-	stripeGapNackAfter      = 75 * time.Millisecond
+	stripeAdaptInterval   = 500 * time.Millisecond
+	stripeGrowStep        = 2
+	stripeJoinTimeout     = 5 * time.Second
+	stripeBeginRetryEvery = time.Second
+	stripeUpgradeCooldown = 10 * time.Second
+	// v4.26：缺口 NACK 基础等待 75ms→300ms。乱序路径分片迟到
+	// 常超 75ms，旧值误判丢失发 NACK 引发重传风暴（A/B 实锤）。
+	// 实际等待按观测缺口填补时长自适应（gapNackDelayLocked），
+	// 上限 1.2s；真丢包恢复慢几百 ms，换聚合吞吐不塌。
+	stripeGapNackAfter      = 300 * time.Millisecond
+	stripeGapNackMax        = 1200 * time.Millisecond
 	stripeWindowUpdateBytes = 128 << 10
 	stripeCloseDrainTimeout = 10 * time.Second
 )
@@ -116,6 +121,14 @@ type stripeSession struct {
 	adaptLastRate   float64
 	adaptIdleRounds int
 	adaptLastRetx   int64
+	// v4.26 扩宽迟滞：连续压力采样数与上次扩宽时刻。
+	adaptPressureRounds int
+	adaptLastGrowAt     time.Time
+	// v4.26 会话名额（池级上限/熔断探针，abortLocal 释放）。
+	slotProbe bool
+	slotHeld  bool
+	// v4.26 缺口填补时长 EMA（乱序程度），驱动 NACK 等待。
+	gapFillEMA time.Duration
 
 	mu      sync.Mutex
 	notify  chan struct{}
@@ -346,8 +359,37 @@ func (s *Stream) upgradeStripe() {
 		}
 		log.Printf("stripe: upgrade aborted (%s) host=%s server=%s", reason, TargetTag(s.host, s.port), s.mc.serverName)
 	}
+	// v4.26：并发会话上限 + 重传熔断。名额满/熔断冷却中不升级，
+	// 流留在单连接 bulk 连接（测速多流不再全员扩宽抢池）。
+	probe, slotOK := s.mc.pool.acquireStripeSlot()
+	if !slotOK {
+		cfg.ensureFlow().stripeSlotDenied.Add(1)
+		fail("stripe slot denied (session cap or breaker)")
+		return
+	}
+	slotReleased := false
+	releaseSlot := func() {
+		if !slotReleased {
+			slotReleased = true
+			s.mc.pool.releaseStripeSlot(probe)
+		}
+	}
+	defer func() {
+		// 会话未建成（stripePtr 未指向本会话）时释放名额；
+		// 建成后由 abortLocal 释放。
+		if s.stripePtr.Load() == nil {
+			releaseSlot()
+		}
+	}()
 	width := cfg.stripeWidth()
 	maxW := cfg.stripeMaxWidth()
+	if probe {
+		// 熔断探针：窄宽度试探，干净才恢复正常宽度。
+		if width > stripeProbeWidth {
+			width = stripeProbeWidth
+		}
+		maxW = stripeProbeWidth
+	}
 	if s.mc.stripeMaxWidth > 0 {
 		if width > s.mc.stripeMaxWidth {
 			width = s.mc.stripeMaxWidth
@@ -390,6 +432,8 @@ func (s *Stream) upgradeStripe() {
 		upWin = int64(s.mc.stripeUpWin)
 	}
 	sess := newStripeSession(s, tok, width, maxW, downWin, upWin)
+	sess.slotProbe = probe
+	sess.slotHeld = true
 	if !s.stripePtr.CompareAndSwap(nil, sess) {
 		return
 	}
@@ -575,6 +619,11 @@ func (sess *stripeSession) detachMember(mc *MuxConn, connDied bool) {
 					cfg.ensureFlow().stripeRetransmit.Add(1)
 					cfg.noteNodeStripe(sess.stream.mc.serverName, true)
 				}
+				// 只有连接真死亡的回队计入熔断；缩宽/关闭主动
+				// 摘成员的回队是正常调度，不算重传风暴证据。
+				if connDied && sess.stream.mc.pool != nil {
+					sess.stream.mc.pool.noteStripeShard(true)
+				}
 				break
 			}
 		}
@@ -620,6 +669,8 @@ func (sess *stripeSession) abortLocal() {
 		return
 	}
 	sess.closed = true
+	slotProbe, slotHeld := sess.slotProbe, sess.slotHeld
+	sess.slotHeld = false
 	members := make([]*stripeMember, 0, len(sess.members))
 	for _, m := range sess.members {
 		members = append(members, m)
@@ -633,6 +684,9 @@ func (sess *stripeSession) abortLocal() {
 			m.mc.removeStream(m.id)
 			m.placeholder.fail(io.EOF)
 		}
+	}
+	if slotHeld && sess.stream.mc != nil && sess.stream.mc.pool != nil {
+		sess.stream.mc.pool.releaseStripeSlot(slotProbe)
 	}
 }
 
@@ -683,12 +737,30 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 	s.noteBytes(false, len(payload))
 	s.touchActivity()
 	sess.mu.Lock()
-	if sess.closed || seq < sess.downNext {
+	if sess.closed {
 		sess.mu.Unlock()
-		return // 重复分片（重传原件迟到）
+		return
+	}
+	if seq < sess.downNext {
+		sess.mu.Unlock()
+		// 重复分片（重传原件迟到）：乱序误重传的直接证据，
+		// 计入熔断评估（v4.26）。
+		if cfg := s.mc.cfgOrNil(); cfg != nil {
+			cfg.ensureFlow().stripeDupShards.Add(1)
+		}
+		if s.mc.pool != nil {
+			s.mc.pool.noteStripeShard(true)
+		}
+		return
 	}
 	if _, dup := sess.downBuf[seq]; dup {
 		sess.mu.Unlock()
+		if cfg := s.mc.cfgOrNil(); cfg != nil {
+			cfg.ensureFlow().stripeDupShards.Add(1)
+		}
+		if s.mc.pool != nil {
+			s.mc.pool.noteStripeShard(true)
+		}
 		return
 	}
 	// 缓冲硬上限 = 窗口 + 一片；超限丢弃，缺口 NACK 会让服务端重传
@@ -697,6 +769,17 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 		sess.downWin+stripeMaxShardPayload {
 		sess.mu.Unlock()
 		return
+	}
+	// 缺口被填补：记录缺口持续时长 EMA（乱序程度），
+	// 驱动 gapNackDelayLocked 自适应等待（v4.26）。
+	if seq == sess.downNext && !sess.gapSince.IsZero() {
+		d := time.Since(sess.gapSince)
+		if sess.gapFillEMA == 0 {
+			sess.gapFillEMA = d
+		} else {
+			sess.gapFillEMA = (sess.gapFillEMA*3 + d) / 4
+		}
+		sess.gapSince = time.Time{}
 	}
 	sess.downBuf[seq] = payload // 解密帧体子切片，独占不复用，零拷贝
 	sess.downBufBytes += int64(len(payload))
@@ -717,6 +800,24 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 		cfg.ensureFlow().stripeShardsDown.Add(1)
 		cfg.noteNodeStripe(s.mc.serverName, false)
 	}
+	if s.mc.pool != nil {
+		s.mc.pool.noteStripeShard(false)
+	}
+}
+
+// gapNackDelayLocked 缺口 NACK 等待（v4.26 乱序容忍）：基础
+// 300ms，按观测缺口填补时长 EMA 放大到 2 倍、上限 1.2s。
+// 乱序越重等越久，避免迟到分片被误判丢失引发重传风暴；
+// 真丢包时恢复延迟相应增加，但聚合吞吐不塌。调用方持锁。
+func (sess *stripeSession) gapNackDelayLocked() time.Duration {
+	d := stripeGapNackAfter
+	if sess.gapFillEMA*2 > d {
+		d = sess.gapFillEMA * 2
+	}
+	if d > stripeGapNackMax {
+		d = stripeGapNackMax
+	}
+	return d
 }
 
 // downEnd 下行 END（目标 EOF）：记录总分片数，收齐交付后报 EOF。
@@ -783,8 +884,8 @@ func (sess *stripeSession) tickLocked() {
 	if sess.ackReceived && len(sess.downBuf) > 0 {
 		if sess.gapSince.IsZero() {
 			sess.gapSince = now
-		} else if now.Sub(sess.gapSince) >= stripeGapNackAfter &&
-			now.Sub(sess.lastNackAt) >= stripeGapNackAfter {
+		} else if delay := sess.gapNackDelayLocked(); now.Sub(sess.gapSince) >= delay &&
+			now.Sub(sess.lastNackAt) >= delay {
 			sess.lastNackAt = now
 			sess.sendWindowLocked(sess.downNext)
 		}
@@ -799,7 +900,7 @@ func (sess *stripeSession) tickLocked() {
 	}
 	// 上行无进展重传：最旧未确认分片久未推进（BEGIN/分片帧被坏帧
 	// 丢弃等），回队经任意成员重发。
-	if len(sess.upUnacked) > 0 && now.Sub(sess.lastUpProgress) >= 250*time.Millisecond {
+	if len(sess.upUnacked) > 0 && now.Sub(sess.lastUpProgress) >= 750*time.Millisecond {
 		if sh, ok := sess.upUnacked[sess.upAckNext]; ok && !sess.queued[sess.upAckNext] {
 			sh.lastRequeue = now
 			sess.reQ = append(sess.reQ, sess.upAckNext)
@@ -898,7 +999,7 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 	}
 	if nack != stripeNackNone && nack >= sess.upAckNext && nack < sess.upNextSeq {
 		if sh, ok := sess.upUnacked[nack]; ok && !sess.queued[nack] &&
-			time.Since(sh.lastRequeue) >= stripeGapNackAfter {
+			time.Since(sh.lastRequeue) >= sess.gapNackDelayLocked() {
 			aliveAssigned := 0
 			for _, am := range sh.assigned {
 				if !am.dead {
@@ -912,6 +1013,9 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 				if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
 					cfg.ensureFlow().stripeRetransmit.Add(1)
 					cfg.noteNodeStripe(sess.stream.mc.serverName, true)
+				}
+				if sess.stream.mc.pool != nil {
+					sess.stream.mc.pool.noteStripeShard(true)
 				}
 			}
 		}
@@ -956,6 +1060,9 @@ func (sess *stripeSession) writeChunk(p []byte, deadline time.Time) error {
 	if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
 		cfg.ensureFlow().stripeShardsUp.Add(1)
 		cfg.noteNodeStripe(sess.stream.mc.serverName, false)
+	}
+	if sess.stream.mc.pool != nil {
+		sess.stream.mc.pool.noteStripeShard(false)
 	}
 	return nil
 }
@@ -1143,6 +1250,16 @@ func (sess *stripeSession) adaptLoop() {
 			retxDelta = cur - sess.adaptLastRetx
 			sess.adaptLastRetx = cur
 		}
+		// v4.26 熔断降宽：重传风暴时存量会话主动缩到 2，
+		// 不再扩宽。缩宽释放辅助成员回池，交互预留恢复。
+		if s.mc.pool != nil && s.mc.pool.stripeBreakerTripped() {
+			if alive > stripeProbeWidth {
+				sess.shrinkTo(stripeProbeWidth)
+			}
+			sess.adaptPressureRounds = 0
+			sess.adaptLastRate = rate
+			continue
+		}
 		// 空闲缩宽：持续低速 2 秒且宽于初始宽度。
 		if rate < 128<<10 {
 			sess.adaptIdleRounds++
@@ -1159,16 +1276,34 @@ func (sess *stripeSession) adaptLoop() {
 			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 1<<20
 			pressure := sess.downWin > 0 && queued*2 > sess.downWin
 			gap := downBuf > 256<<10
-			if retxDelta > 0 || gap || pressure || rising {
+			// v4.26：重传不再是扩宽信号——乱序路径越重传越
+			// 扩宽是正反馈风暴（A/B 实锤）。重传率偏高时
+			// gap/pressure 也不扩（那多半是乱序堆积而非
+			// 并行度不足），等熔断/自适应 NACK 把乱序消化。
+			retxRate := -1.0
+			if s.mc.pool != nil {
+				retxRate = s.mc.pool.stripeRetxRate()
+			}
+			_ = retxDelta
+			wantGrow := (gap || pressure || rising) && retxRate < 0.05
+			if wantGrow {
+				sess.adaptPressureRounds++
+			} else {
+				sess.adaptPressureRounds = 0
+			}
+			// 迟滞：连续 2 个采样（1 秒）压力 + 扩宽冷却 2 秒，
+			// 避免宽度振荡与瞬时尖峰误扩。
+			if sess.adaptPressureRounds >= 2 &&
+				time.Since(sess.adaptLastGrowAt) >= 2*time.Second {
 				reason := "rising"
 				switch {
-				case retxDelta > 0:
-					reason = "retransmit"
 				case gap:
 					reason = "reorder-queue"
 				case pressure:
 					reason = "queue-pressure"
 				}
+				sess.adaptLastGrowAt = time.Now()
+				sess.adaptPressureRounds = 0
 				sess.growBy(stripeGrowStep, reason)
 			}
 		}

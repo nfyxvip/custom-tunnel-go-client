@@ -234,6 +234,15 @@ type Config struct {
 	StripeWindowKB int `yaml:"stripe_window_kb"`
 	// StripeUplinkWindowKB 上行流控窗口 KiB，默认 2048，范围同上。
 	StripeUplinkWindowKB int `yaml:"stripe_uplink_window_kb"`
+	// StripeMaxSessions 每节点同时条带化的流数上限（v4.26），
+	// 默认 4，范围 1-16。测速类多流并发时超限的流走单连接
+	// bulk 连接，不再全员扩宽抢池（重传风暴修复）。
+	StripeMaxSessions int `yaml:"stripe_max_sessions"`
+	// ServerConnCapPerIP 服务端每 IP 连接上限的客户端认知
+	// （v4.26），默认 16（服务端默认 max_conns_per_ip）。
+	// 池目标大小不超过它，避免扩池拨号撞上限被拒空转；
+	// 服务端调高后这里同步调高。范围 4-64。
+	ServerConnCapPerIP int `yaml:"server_conn_cap_per_ip"`
 
 	// pools：每节点一个 v3 复用连接池（懒创建，Batch A）。
 	// 当前节点与被规则指定的节点各有自己的池并行维护；切当前节点
@@ -753,6 +762,12 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	if cfg.StripeUplinkWindowKB < 0 || cfg.StripeUplinkWindowKB > 16384 || (cfg.StripeUplinkWindowKB > 0 && cfg.StripeUplinkWindowKB < 512) {
 		return nil, fmt.Errorf("stripe_uplink_window_kb %d out of range 512-16384 (0 = default 2048)", cfg.StripeUplinkWindowKB)
+	}
+	if cfg.StripeMaxSessions < 0 || cfg.StripeMaxSessions > 16 {
+		return nil, fmt.Errorf("stripe_max_sessions %d out of range 1-16 (0 = default 4)", cfg.StripeMaxSessions)
+	}
+	if cfg.ServerConnCapPerIP < 0 || cfg.ServerConnCapPerIP > 64 || (cfg.ServerConnCapPerIP > 0 && cfg.ServerConnCapPerIP < 4) {
+		return nil, fmt.Errorf("server_conn_cap_per_ip %d out of range 4-64 (0 = default 16)", cfg.ServerConnCapPerIP)
 	}
 	cfg.flow = &flowState{bulkHosts: make(map[string]time.Time)}
 	cfg.quality = &qualityState{nodes: make(map[string]*nodeQuality)}

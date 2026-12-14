@@ -1823,6 +1823,15 @@ type Pool struct {
 	// 的 growOne 调用方与 DialStream 循环；在途 DialStream 不再对着
 	// 已关闭的池紧循环（C-1）。
 	closedCh chan struct{}
+	// v4.26 条带风暴防护（stripe_guard.go，由 mu 保护）：
+	// 并发条带会话数、重传熔断状态与分片/重传滑动计数。
+	stripeActiveSessions int
+	stripeBreakerUntil   time.Time // 熔断冷却截止（期间不新升级）
+	stripeProbeActive    bool      // 冷却后单会话探针进行中
+	stripeProbeSince     time.Time
+	stripeWinShards      int64 // 当前评估窗分片数
+	stripeWinRetx        int64 // 当前评估窗重传/重复分片数
+	stripeWinStart       time.Time
 }
 
 // v2RetryInterval v2only 标记多久后重试图复用（服务端可能已升级）。
@@ -1861,6 +1870,18 @@ func newPoolForServer(cfg *Config, size int, srv *Server) *Pool {
 	}
 	if maxSize < size {
 		maxSize = size
+	}
+	// v4.26：池上限不超过服务端每 IP 连接上限认知（默认 16），
+	// 扩池拨号撞上限被拒只会空转+触发退避。服务端调高上限后
+	// 配置 server_conn_cap_per_ip 同步调高即可放开。
+	if capIP := cfg.serverConnCapPerIP(); maxSize > capIP {
+		maxSize = capIP
+	}
+	if size > maxSize {
+		size = maxSize
+	}
+	if minSize > size {
+		minSize = size
 	}
 	p := &Pool{cfg: cfg, server: srv, size: size, minSize: minSize, maxSize: maxSize, maxAge: cfg.PoolMaxAge(), stop: make(chan struct{}), refillDone: make(chan struct{}), closedCh: make(chan struct{}), stripeGroup: randomTokenB64()}
 	go p.refillLoop()
@@ -2598,6 +2619,13 @@ func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
 		case len(bulk) > 0:
 			best = leastBulk(bulk) // 软上限可超，不动最后的干净连接
 		default:
+			// v4.26 硬预留：无 bulk 连接且干净连接只剩预留数时，
+			// bulk 主流也不许污染最后的干净连接。返回 nil 让
+			// DialStream 扩池/等待；扩不出来时其总时限兜底回落。
+			// 池里只有 1 条连接时例外（否则无流可建）。
+			if len(usable) > 1 && len(clean) <= p.cfg.interactiveReserve(p.size) {
+				return nil
+			}
 			best = leastLoad(clean)
 		}
 	default: // 交互流

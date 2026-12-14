@@ -99,6 +99,9 @@ type flowState struct {
 	stripeShardsUp      atomic.Int64
 	stripeRetransmit    atomic.Int64
 	stripeMemberLoss    atomic.Int64
+	stripeBreakerTrips  atomic.Int64 // v4.26 重传熔断触发次数
+	stripeDupShards     atomic.Int64 // v4.26 重复分片到达（乱序误重传证据）
+	stripeSlotDenied    atomic.Int64 // v4.26 会话上限/熔断拒绝升级次数
 }
 
 // ensureFlow 懒建流分配状态（手工构造 Config 的兜底）。

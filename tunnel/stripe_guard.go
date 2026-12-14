@@ -1,0 +1,171 @@
+// 自定义加密隧道 - Go 客户端：条带重传风暴防护（v4.26）
+//
+// 2026-12-14 下午 A/B 实锤：sgun 条带开 fast.com 下行 14 Mbps、
+// 关条带几分钟后 130 Mbps。服务端证据：TCP 重传 <0.1% 但严重
+// 乱序，条带分片重传 25%。机制：乱序使分片迟到 >75ms 缺口
+// NACK 阈值，接收端误判丢失发 NACK，发送端重传；重传分片与
+// 原件重复到达又加重队列与乱序；v4.25 还把"有重传"当扩宽
+// 信号，越重传越扩宽，正反馈。测速多流全员条带化抢池，交互
+// 预留被吃光，lsj33 撞服务端每 IP 16 连接上限。
+//
+// 防护四层：
+//  1. 并发条带会话上限（默认 4/节点）：超限大流走单连接 bulk
+//     连接，测速多流不再全员扩宽。
+//  2. 重传熔断：池级滑动窗统计分片与重传/重复分片，重传率
+//     >10% 且样本够大即熔断——存量会话降宽、冷却期内不新
+//     升级，冷却后单会话窄宽度探针，干净才恢复。
+//  3. 扩宽不再以重传为信号（见 stripe.go adaptLoop），且加
+//     迟滞（连续两采样 + 扩宽冷却）。
+//  4. 缺口 NACK 等待自适应乱序（见 stripe.go gapNackDelay）：
+//     迟到分片不再轻易误判丢失。
+package tunnel
+
+import (
+	"log"
+	"time"
+)
+
+const (
+	// stripeBreakerMinShards 熔断评估最小样本（分片数）。
+	stripeBreakerMinShards = 200
+	// stripeBreakerRetxRatio 熔断重传率阈值（重传+重复 / 分片）。
+	stripeBreakerRetxRatio = 0.10
+	// stripeBreakerWindow 评估窗长：窗内累计，超时重置。
+	stripeBreakerWindow = 10 * time.Second
+	// stripeBreakerCooldown 熔断冷却：期间不新升级条带。
+	stripeBreakerCooldown = 60 * time.Second
+	// stripeProbeCleanFor 探针会话干净运行时长，达到即解除熔断。
+	stripeProbeCleanFor = 10 * time.Second
+	// stripeProbeWidth 探针会话宽度上限（窄宽度试探）。
+	stripeProbeWidth = 2
+)
+
+// stripeMaxSessions 每节点并发条带会话上限（默认 4）。
+func (c *Config) stripeMaxSessions() int {
+	if c != nil && c.StripeMaxSessions >= 1 {
+		return c.StripeMaxSessions
+	}
+	return 4
+}
+
+// serverConnCapPerIP 服务端每 IP 连接上限认知（默认 16）。
+func (c *Config) serverConnCapPerIP() int {
+	if c != nil && c.ServerConnCapPerIP >= 4 {
+		return c.ServerConnCapPerIP
+	}
+	return 16
+}
+
+// acquireStripeSlot 尝试占一个条带会话名额。返回 (probe, ok)：
+// probe=true 表示这是熔断冷却后的探针会话（须窄宽度）。
+// 熔断冷却中或名额满时 ok=false，流留在单连接 bulk 连接。
+func (p *Pool) acquireStripeSlot() (bool, bool) {
+	maxSess := 4
+	if p.cfg != nil {
+		maxSess = p.cfg.stripeMaxSessions()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if now.Before(p.stripeBreakerUntil) {
+		return false, false
+	}
+	if !p.stripeBreakerUntil.IsZero() {
+		// 冷却刚结束：只放一个探针会话。
+		if p.stripeProbeActive || p.stripeActiveSessions > 0 {
+			return false, false
+		}
+		p.stripeProbeActive = true
+		p.stripeProbeSince = now
+		p.stripeActiveSessions++
+		return true, true
+	}
+	if p.stripeActiveSessions >= maxSess {
+		return false, false
+	}
+	p.stripeActiveSessions++
+	return false, true
+}
+
+// releaseStripeSlot 释放会话名额。探针会话结束时若未再熔断
+// 且干净运行够久，解除熔断状态恢复正常升级。
+func (p *Pool) releaseStripeSlot(probe bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stripeActiveSessions > 0 {
+		p.stripeActiveSessions--
+	}
+	if probe {
+		p.stripeProbeActive = false
+		if !p.stripeBreakerUntil.IsZero() &&
+			time.Since(p.stripeProbeSince) >= stripeProbeCleanFor {
+			p.stripeBreakerUntil = time.Time{}
+			p.stripeWinShards, p.stripeWinRetx = 0, 0
+			log.Printf("stripe: breaker cleared after clean probe, server %s", p.stripeServerName())
+		}
+	}
+}
+
+// stripeBreakerTripped 当前是否熔断冷却中（adaptLoop 降宽用）。
+func (p *Pool) stripeBreakerTripped() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return time.Now().Before(p.stripeBreakerUntil)
+}
+
+// noteStripeShard 记录分片事件并评估熔断。retx=true 表示一次
+// 重传/重复分片（NACK 回队、成员死亡回队、重复分片到达）。
+// 返回 true 表示本次触发了熔断（调用方应降宽存量会话）。
+func (p *Pool) noteStripeShard(retx bool) bool {
+	p.mu.Lock()
+	now := time.Now()
+	if p.stripeWinStart.IsZero() || now.Sub(p.stripeWinStart) > stripeBreakerWindow {
+		p.stripeWinStart = now
+		p.stripeWinShards, p.stripeWinRetx = 0, 0
+	}
+	p.stripeWinShards++
+	if retx {
+		p.stripeWinRetx++
+	}
+	trip := false
+	if now.After(p.stripeBreakerUntil) &&
+		p.stripeWinShards >= stripeBreakerMinShards &&
+		float64(p.stripeWinRetx)/float64(p.stripeWinShards) > stripeBreakerRetxRatio {
+		p.stripeBreakerUntil = now.Add(stripeBreakerCooldown)
+		// 探针期间再触发：探针失败，重新冷却。
+		p.stripeProbeActive = false
+		p.stripeWinShards, p.stripeWinRetx = 0, 0
+		p.stripeWinStart = now
+		trip = true
+	}
+	p.mu.Unlock()
+	if trip {
+		if p.cfg != nil {
+			p.cfg.ensureFlow().stripeBreakerTrips.Add(1)
+		}
+		log.Printf("stripe: retransmit breaker tripped (reorder storm suspected), cooling down %v, server %s",
+			stripeBreakerCooldown, p.stripeServerName())
+	}
+	return trip
+}
+
+// stripeRetxRate 当前评估窗重传率（样本不足返回 -1）。
+func (p *Pool) stripeRetxRate() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stripeWinShards < 50 {
+		return -1
+	}
+	return float64(p.stripeWinRetx) / float64(p.stripeWinShards)
+}
+
+// stripeServerName 日志用节点名（手工构造 Config/Pool 时不 panic）。
+func (p *Pool) stripeServerName() string {
+	if p.server != nil {
+		return p.server.Name
+	}
+	if p.cfg != nil && p.cfg.mu != nil {
+		return p.cfg.ActiveServerName()
+	}
+	return "?"
+}

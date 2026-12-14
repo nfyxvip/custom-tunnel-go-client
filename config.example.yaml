@@ -312,3 +312,5 @@ pool_max_age_sec: 300
 # stripe_threshold_kb: 1024     # 升级阈值 KiB（64-65536；持续速率达标 256KiB 提前升级）
 # stripe_window_kb: 4096        # 下行窗口 KiB（512-16384）
 # stripe_uplink_window_kb: 2048 # 上行窗口 KiB（512-16384）
+# stripe_max_sessions: 4        # 每节点同时条带化流数上限（v4.26，1-16；超限走单连接，防测速多流全员扩宽）
+# server_conn_cap_per_ip: 16    # 服务端每 IP 连接上限认知（v4.26，4-64；池上限不超过它）
