@@ -252,16 +252,31 @@ async function testNode() {
   const btn = document.getElementById('testBtn');
   const out = document.getElementById('testResult');
   btn.disabled = true;
-  out.innerHTML = '<span class="muted">正在测试 ' + (state.active || '') + '…</span>';
+  // v4.31 审计修复：exitIP/error 来自明文 HTTP 回显（ipify
+  // 响应体），拼 innerHTML 可注入脚本窃取控制台 token。
+  // 全部改 textContent + createElement，外部内容不进 HTML。
+  const show = (cls, text) => {
+    out.textContent = '';
+    const span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = text;
+    out.appendChild(span);
+  };
+  show('muted', '正在测试 ' + (state.active || '') + '…');
   try {
     const d = await apiJSON('/api/test', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     if (d.ok) {
-      out.innerHTML = '出口 IP：<b class="ok">' + d.exitIP + '</b>　耗时 ' + d.ms + ' ms';
+      out.textContent = '出口 IP：';
+      const b = document.createElement('b');
+      b.className = 'ok';
+      b.textContent = d.exitIP;
+      out.appendChild(b);
+      out.appendChild(document.createTextNode('　耗时 ' + d.ms + ' ms'));
     } else {
-      out.innerHTML = '<span class="bad">失败：' + (d.error || '未知错误') + '</span>';
+      show('bad', '失败：' + (d.error || '未知错误'));
     }
   } catch (e) {
-    out.innerHTML = '<span class="bad">测试失败：' + e + '</span>';
+    show('bad', '测试失败：' + e);
   }
   btn.disabled = false;
 }

@@ -118,6 +118,13 @@ const (
 	// stripeRecvGateFrames deliveryLoop 投递深度门（v4.27，见
 	// deliveryLoop 注释）：16 帧约 256KB 窗口外缓冲上限。
 	stripeRecvGateFrames = 16
+	// stripeMaxBufferedShards 下行重组缓冲条目上限（v4.31
+	// 审计 M5）：字节上限挡不住小分片——4MiB 窗口塞 1 字节
+	// 分片可达数百万 map 条目。服务端分片 16000B、窗口内
+	// 在途约 256 片；4096 条容忍尾片，条目堆约 0.4MB 封顶。
+	// 序号窗同限：seq 超出 downNext+4096 的远未来分片丢弃，
+	// 缺口 NACK 会让服务端在推进后重传，不丢数据。
+	stripeMaxBufferedShards = 4096
 )
 
 // stripeMember 会话的一条成员连接。
@@ -455,20 +462,15 @@ func (s *Stream) upgradeStripe() {
 		return
 	}
 	s.stripeDenials.Store(0)
-	slotReleased := false
-	releaseSlot := func() {
-		if !slotReleased {
-			slotReleased = true
-			s.mc.pool.releaseStripeSlotMode(probe, bypass)
-		}
-	}
-	defer func() {
-		// 会话未建成（stripePtr 未指向本会话）时释放名额；
-		// 建成后由 abortLocal 释放。
-		if s.stripePtr.Load() == nil {
-			releaseSlot()
-		}
-	}()
+	// 名额所有权显式跟踪（v4.31 审计修复）：旧逻辑以
+	// stripePtr==nil 判断是否释放——all-joins-failed 路径
+	// abortLocal 已释放又把 stripePtr 置 nil，defer 二次释放
+	// （会话计数/探针互斥被打穿）；CAS 失败路径 stripePtr
+	// 指向他人会话，defer 不释放且本会话从未 abortLocal，
+	// 名额永久泄漏。改为：CAS 成功即所有权转交会话
+	// （abortLocal 释放），其余路径 defer 释放，恰好一次。
+	slotHold := &stripeSlotHold{pool: s.mc.pool, probe: probe, bypass: bypass}
+	defer slotHold.releaseIfHeld()
 	width := cfg.stripeWidth()
 	maxW := cfg.stripeMaxWidth()
 	if probe {
@@ -528,8 +530,9 @@ func (s *Stream) upgradeStripe() {
 	sess.slotBypass = bypass
 	sess.slotHeld = true
 	if !s.stripePtr.CompareAndSwap(nil, sess) {
-		return
+		return // defer 释放名额（所有权未转交）
 	}
+	slotHold.transfer()
 	primary := &stripeMember{mc: s.mc, id: s.id}
 	sess.mu.Lock()
 	sess.members[s.mc] = primary
@@ -860,8 +863,13 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 	}
 	// 缓冲硬上限 = 窗口 + 一片；超限丢弃，缺口 NACK 会让服务端重传
 	// （服务端守窗口时不会触发，防对端 bug 灌爆内存）。
+	// v4.31 审计 M5：另加条目数与序号窗上限（字节上限挡不住
+	// 1 字节小分片的 map 条目膨胀，见常量注释）。seq==
+	// downNext 的队头片豁免条目上限（入队即连续交付排空）。
 	if sess.downBufBytes+sess.deliverBytes+int64(len(payload)) >
-		sess.downWin+stripeMaxShardPayload {
+		sess.downWin+stripeMaxShardPayload ||
+		seq-sess.downNext > stripeMaxBufferedShards ||
+		(len(sess.downBuf) >= stripeMaxBufferedShards && seq != sess.downNext) {
 		sess.mu.Unlock()
 		return
 	}
@@ -961,7 +969,15 @@ func (sess *stripeSession) deliveryLoop() {
 				break
 			}
 		}
-		if sess.closed || len(sess.deliverQ) == 0 || !sess.ackReceived {
+		// v4.31 审计严-1：closed 且交付队列非空时旧代码
+		// continue 回外层——等待条件（队列空/未 ACK）不成立、
+		// recv 门因 closed 跳过，无睡眠空转占满一个核且永不
+		// 退出。关闭即退出，队列残余随会话丢弃。
+		if sess.closed {
+			sess.mu.Unlock()
+			return
+		}
+		if len(sess.deliverQ) == 0 || !sess.ackReceived {
 			sess.mu.Unlock()
 			continue
 		}
@@ -1131,6 +1147,12 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 		if !lastSent.IsZero() {
 			sess.upEst.onRTT(now.Sub(lastSent), now)
 		}
+	}
+	// v4.31 审计 M6（服务端严-3 镜像）：delivered 钳到已
+	// 发送字节——伪造/损坏的巨大 delivered 会让上行流控
+	// 上界与 BBR cap 失效。uint64 比较防 int64 溢出翻负。
+	if delivered > uint64(sess.upSentBytes) {
+		delivered = uint64(sess.upSentBytes)
 	}
 	if int64(delivered) > sess.upDelivered {
 		sess.upDelivered = int64(delivered)

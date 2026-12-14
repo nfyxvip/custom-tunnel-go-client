@@ -187,6 +187,30 @@ func (p *Pool) releaseStripeSlotMode(probe, bypass bool) {
 	}
 }
 
+// stripeSlotHold 一次名额占用的所有权凭证（v4.31 审计修复）：
+// upgradeStripe 占名额后，会话 CAS 成功即 transfer（改由
+// abortLocal 释放）；其余失败路径 releaseIfHeld 释放。恰好
+// 释放一次——旧逻辑以 stripePtr==nil 判断，all-joins-failed
+// 双重释放、CAS 失败泄漏（见 stripe.go upgradeStripe 注释）。
+type stripeSlotHold struct {
+	pool        *Pool
+	probe       bool
+	bypass      bool
+	transferred bool
+}
+
+// transfer 所有权转交已建成会话（abortLocal 负责释放）。
+func (h *stripeSlotHold) transfer() { h.transferred = true }
+
+// releaseIfHeld 未转交时释放名额；重复调用无副作用。
+func (h *stripeSlotHold) releaseIfHeld() {
+	if h.transferred {
+		return
+	}
+	h.transferred = true
+	h.pool.releaseStripeSlotMode(h.probe, h.bypass)
+}
+
 // stripeBreakerTripped 当前是否熔断冷却中（adaptLoop 降宽用）。
 func (p *Pool) stripeBreakerTripped() bool {
 	p.mu.Lock()

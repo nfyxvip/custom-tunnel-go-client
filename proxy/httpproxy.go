@@ -289,6 +289,12 @@ func dialIPv6LiteralFallback(cfg *tunnel.Config, host string, port int, timeout 
 	if !tunnel.IsIPv6Literal(host) || !cfg.IPv6DirectFallbackEnabled() {
 		return nil, false, nil
 	}
+	// v4.31 审计修复：回落只服务公网 IPv6。回环/ULA/链路
+	// 本地/组播目标拒绝（防网页借本地代理访问局域网与
+	// 本机服务）；显式 direct 规则不经此路径、不受影响。
+	if tunnel.IsNonPublicIPv6Literal(host) {
+		return nil, true, fmt.Errorf("tunnel: non-public IPv6 literal %s rejected for direct fallback", tunnel.TargetTag(host, port))
+	}
 	if last := ipv6FallbackLogAt.Load(); last == 0 ||
 		time.Since(time.Unix(0, last)) >= 60*time.Second {
 		if ipv6FallbackLogAt.CompareAndSwap(last, time.Now().UnixNano()) {

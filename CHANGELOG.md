@@ -2,6 +2,25 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.31 — 2026-12-14 — 全代码审计第一批（严重项，配服务端 v2.10.7）
+
+- **严-1 deliveryLoop 自旋**：会话关闭且交付队列非空时
+  无睡眠空转占满一核且永不退出，现关闭即退出。
+- **M5 下行小分片条目/序号窗上限**（4096 条，队头豁免）、
+  **M6 上行 delivered 钳到已发送字节**（服务端严-2/严-3
+  镜像）。
+- **slot 双重释放/CAS 泄漏**：名额所有权显式跟踪
+  （stripeSlotHold），恰好释放一次。
+- **控制台 XSS**：连通性测试 exitIP/error（明文 HTTP 回显）
+  不再拼 innerHTML，改 textContent；服务端严格 IP 校验、
+  不回显响应体。
+- **IPv6 直连回落**拒绝回环/ULA/链路本地/组播/未指定
+  目标（防借道局域网）；显式 direct 规则不受影响。
+- **negcache errno 判定**：DialErrorCategory 按 errno
+  （Windows 即 WSA 码）判定，不再匹配英文错误串——Windows
+  直连被拒此前永不入负缓存。
+- 回归测试 audit_batch1_test.go（tunnel/proxy/console）。
+
 ## v4.29 — 2026-12-14 — 共享 BBR 估计器 + cap gain 1.5（配服务端 v2.10.5）
 
 - **问题**：v4.27 每条带会话独立 BBR 估计、cap=1.75×BDP，

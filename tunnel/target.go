@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 )
 
 // Batch 4 客户端小项：目标归一化、日志匿名化与拨号计数器。
@@ -50,6 +51,22 @@ func NormalizeTargetHost(host string) string {
 func IsIPv6Literal(host string) bool {
 	ip := net.ParseIP(strings.TrimSpace(strings.Trim(host, "[]")))
 	return ip != nil && ip.To4() == nil
+}
+
+// IsNonPublicIPv6Literal host 是否为非公网 IPv6 字面量
+// （回环/ULA 私网/链路本地/未指定/组播，v4.31 审计修复）：
+// IPv6 直连回落只应服务公网目标——网页可诱导浏览器经本地
+// 代理直连 [::1]/[fe80::…]/[fd00::…] 借道访问局域网与本机
+// 服务（LAN borrowing），这类目标一律拒绝回落。显式 direct
+// 规则不受影响（用户明确配置的直连照常）。
+func IsNonPublicIPv6Literal(host string) bool {
+	ip := net.ParseIP(strings.TrimSpace(strings.Trim(host, "[]")))
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified()
 }
 
 // IsDomainHost host 是否为域名（非 IP 字面量、非空）。
@@ -217,6 +234,27 @@ func DialErrorCategory(err error) string {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "timeout"
+	}
+	// v4.31 审计修复（CI negcache）：按 errno 判定，不再匹配
+	// 英文错误串——Windows 的 WSA 错误文本（且随系统语言
+	// 本地化）不含 "connection refused"，旧判定在 Windows
+	// 上直连被拒永不入负缓存、TestBatchADirectNegCache 在
+	// Windows CI 上必挂。syscall 常量在 Windows 上即对应
+	// WSA 码（ECONNREFUSED=WSAECONNREFUSED 等），errors.Is
+	// 沿 OpError/SyscallError 链匹配。字符串匹配仅作兜底
+	// （无 errno 的包装错误）。
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection-refused"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED):
+		return "connection-reset"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH),
+		errors.Is(err, syscall.ENETDOWN):
+		return "unreachable"
+	case errors.Is(err, syscall.ETIMEDOUT):
+		return "timeout"
+	case errors.Is(err, syscall.EPIPE):
+		return "closed"
 	}
 	msg := err.Error()
 	switch {

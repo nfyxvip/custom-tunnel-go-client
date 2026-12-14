@@ -330,9 +330,15 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		ip = ip[:i]
 	}
 	ip = strings.TrimSpace(ip)
-	if ip == "" || !strings.Contains(ip, ".") {
-		writeJSON(w, map[string]any{"ok": false, "error": "unexpected response: " + body})
+	// v4.31 审计修复：明文 HTTP 回显严格按 IP 解析校验，
+	// 非 IP 内容一律不回显给前端（旧逻辑含 "." 即放行且
+	// 把整个响应体塞进 error，配合前端 innerHTML 构成
+	// token 窃取型 XSS；前端已改 textContent，这里再收口）。
+	if parsed := net.ParseIP(ip); parsed == nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "unexpected response from exit-IP service"})
 		return
+	} else {
+		ip = parsed.String()
 	}
 	server := tunnel.NodeNameOf(tun)
 	if server == "" {
