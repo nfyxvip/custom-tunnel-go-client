@@ -87,9 +87,11 @@ rules:
   - pattern: "*.youtube.com"
     action: "proxy"
     server: "sgun"
+    bulk: true   # v4.25：建流即条带化（内置域名表已含，此处显式标记）
   - pattern: "*.googlevideo.com"
     action: "proxy"
     server: "sgun"
+    bulk: true
   - pattern: "*.ytimg.com"
     action: "proxy"
     server: "sgun"
@@ -254,9 +256,9 @@ pool_size: 8
 # pool_min_size / pool_max_size：自适应池的下限/上限。pool_size 是起始大小，
 # 池会按需在 min-max 之间自动调：需求高（有流等空位，或连接用到 75% 以上）
 # 每 10 秒加 1 条；空闲（总流数不到容量 25%）连续 30 秒，每 10 秒减 1 条。
-# 服务端压力大（拨号/建流延迟高或拨号失败）时不扩。默认 min 4、max 16。
+# 服务端压力大（拨号/建流延迟高或拨号失败）时不扩。默认 min 4、max 32（v4.25 放宽，配置上限 64）。
 pool_min_size: 4
-pool_max_size: 16
+pool_max_size: 32
 
 # pool_max_age_sec：池里每条长连接的最长存活时间（秒），到时自动轮换——
 # 旧连接不再接新流，只在流走完后才关闭（正在跑的视频绝不因年龄被掐断），
@@ -277,7 +279,10 @@ pool_max_age_sec: 300
 # bulk_threshold_kb: 1024          # 大流判定阈值 KiB（64-65536）
 # bulk_max_streams_per_conn: 4     # 每条大流连接预判大流软上限（1-16）
 # interactive_reserve_conns: 2     # 保留的干净连接数（0-8，0=不预留不扩池）
-# bulk_host_suffixes: ["googlevideo.com"]  # 预判大流域名后缀（空列表=不用）
+# bulk_host_suffixes: ["googlevideo.com"]  # 预判大流域名后缀（写了替换内置表，空列表=不用）
+# bulk_domains: ["dl.example.org"]  # 追加预判大流域名（v4.25，与内置表合并；命中建流立即条带化）
+# 内置预判表：googlevideo.com / youtube.com / fast.com / nflxvideo.net / nflxext.com / netflix.com
+# 规则也可标记 bulk: true 让命中流建流即条带化（见 rules 示例）。
 
 # ---- 节点质量（Batch B，v4.22）----
 # 控制台「分流与节点」卡片展示每节点质量分数与扣分原因（拨号/
@@ -302,7 +307,8 @@ pool_max_age_sec: 300
 # 自动降级单连接；小流不升级、零开销。辅助连接不吃交互预留的
 # 干净连接（候选不足时扩池）。stripe_enabled: false 整体关闭。
 # stripe_enabled: true
-# stripe_width: 4               # 条带宽度（连接数，2-8，服务端封顶）
-# stripe_threshold_kb: 1024     # 升级阈值 KiB（64-65536）
+# stripe_width: 4               # 条带初始宽度（连接数，2-8）
+# stripe_max_width: 8           # 自适应扩宽上限（v4.25，2-8；丢包/排队/爬升时扩，空闲缩回；服务端封顶）
+# stripe_threshold_kb: 1024     # 升级阈值 KiB（64-65536；持续速率达标 256KiB 提前升级）
 # stripe_window_kb: 4096        # 下行窗口 KiB（512-16384）
 # stripe_uplink_window_kb: 2048 # 上行窗口 KiB（512-16384）

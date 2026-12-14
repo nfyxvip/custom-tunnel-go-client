@@ -25,6 +25,9 @@ type RouteDecision struct {
 	// "geoip" 或 "default"。安卓 TUN 靠它区分：IP 目标反查出域名时
 	// 只采信显式规则的决策，geo/default 仍按 IP 判（见安卓 netstack）。
 	Source string
+	// Bulk 规则 bulk: true 标记（v4.25）：命中流建流即预判
+	// 大流、立即条带化。仅 proxy 动作有意义。
+	Bulk bool
 }
 
 // Route 返回目标 host 的路由动作："proxy" 或 "direct"（兼容旧调用方）。
@@ -45,18 +48,18 @@ func (c *Config) RouteDecision(host string) RouteDecision {
 	for _, r := range c.Rules {
 		if cc, ok := parseGeoSitePattern(r.Pattern); ok {
 			if c.matchGeoSite(cc, h) {
-				return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "geosite"}
+				return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "geosite", Bulk: r.Bulk}
 			}
 			continue
 		}
 		if cc, ok := parseGeoIPPattern(r.Pattern); ok {
 			if c.matchGeoIP(cc, h) {
-				return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "geoip"}
+				return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "geoip", Bulk: r.Bulk}
 			}
 			continue
 		}
 		if matchPattern(r.Pattern, h) {
-			return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "rule"}
+			return RouteDecision{Action: r.Action, Server: r.Server, Pattern: r.Pattern, Source: "rule", Bulk: r.Bulk}
 		}
 	}
 	return RouteDecision{Action: c.DefaultAction, Source: "default"}

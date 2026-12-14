@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	// DefaultPoolSize 连接池默认大小（配置 pool_size 可改，范围 1-16）。
+	// DefaultPoolSize 连接池默认大小（配置 pool_size 可改，范围 1-64）。
 	// v4.5 从 4 改成 8：流摊到更多条 TLS 连接上，每条带更少的流量、
 	// 更慢被限速，队头阻塞也更小。
 	DefaultPoolSize = 8
@@ -41,7 +41,7 @@ const (
 	// DefaultPoolMinSize / DefaultPoolMaxSize 自适应池的下限/上限
 	// （配置 pool_min_size / pool_max_size 可改）。
 	DefaultPoolMinSize = 4
-	DefaultPoolMaxSize = 16
+	DefaultPoolMaxSize = 32 // v4.25：16→32（起始仍 8，空闲缩回）
 	// poolRefillInterval 池后台补连接的检查间隔。
 	poolRefillInterval = 5 * time.Second
 	// maxConsecutiveBadFrames 连续坏帧上限（与服务端 H-6 同口径）：
@@ -1742,8 +1742,10 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 				log.Printf("mux: open stream to %s slow: %v (target dial slow, stream slot held)", TargetTag(host, port), d.Round(time.Millisecond))
 			}
 			if s.likelyBulk {
-				s.markBulkOnConn()     // Batch B：预判大流立即占 bulk 名额
-				s.maybeTriggerStripe() // Batch C：预判大流立即条带化
+				if m.cfg != nil && m.cfg.FlowAllocationEnabled() {
+					s.markBulkOnConn() // Batch B：预判大流立即占 bulk 名额
+				}
+				s.maybeTriggerStripe() // Batch C/v4.25：预判大流立即条带化（与流分配开关无关）
 			}
 			return s, nil
 		case <-timer.C:
@@ -2768,12 +2770,19 @@ func DialStreamVia(cfg *Config, server, host string, port int) (io.ReadWriteClos
 	return dialStreamRouted(cfg, server, host, port, dialOpts{negCache: true, dohRetry: true})
 }
 
+// DialStreamViaBulk 同 DialStreamVia，bulk 为规则 bulk: true
+// 标记（v4.25）：命中流建流即预判大流、立即条带化。
+func DialStreamViaBulk(cfg *Config, server, host string, port int, bulk bool) (io.ReadWriteCloser, error) {
+	return dialStreamRouted(cfg, server, host, port, dialOpts{negCache: true, dohRetry: true, bulk: bulk})
+}
+
 // dialOpts dialStreamRouted 的开关。DoH 隧道回落拨端点域名时
 // 两者都关：负缓存不能把 DoH 端点本身挡住，DoH IPv4 重试更不能
 // 反过来查 DoH 解析端点域名（与在飞查询 singleflight 死锁）。
 type dialOpts struct {
 	negCache bool
 	dohRetry bool
+	bulk     bool // 规则 bulk: true（v4.25 预判大流）
 }
 
 // dialStreamRouted DialStream/DialStreamVia 的共同实现。
@@ -2793,7 +2802,7 @@ func dialStreamRouted(cfg *Config, server, host string, port int, opts dialOpts)
 		return nil, ErrNegativeCached
 	}
 	start := time.Now()
-	conn, err := dialStreamOnce(cfg, server, host, port)
+	conn, err := dialStreamOnce(cfg, server, host, port, opts.bulk)
 	// 首试耗时已很长（服务端拨号超时类）说明目标大概率真不可达，
 	// 不再叠加一轮 DoH+OPEN 把失败拖到分钟级；快速 RESET 才重试。
 	if err == nil || !opts.dohRetry || !errors.Is(err, ErrTargetConnectFailed) || !IsDomainHost(host) ||
@@ -2824,7 +2833,7 @@ func dialStreamRouted(cfg *Config, server, host string, port int, opts dialOpts)
 		}
 		stats.dohRetry.Add(1)
 		log.Printf("mux: open %s reset by server, retrying via DoH-resolved IPv4 %s", TargetTag(host, port), TargetTag(ip4.String(), port))
-		conn, rerr := dialStreamOnce(cfg, server, ip4.String(), port)
+		conn, rerr := dialStreamOnce(cfg, server, ip4.String(), port, opts.bulk)
 		if rerr == nil {
 			stats.dohRetryOK.Add(1)
 			noteRoutedResult(cfg, server, host, port, conn, nil, useNegCache)
@@ -2897,7 +2906,7 @@ func (c *Config) fallbackOrder(preferred string, includePreferred bool) []*Serve
 // server 为规则指定节点（空 = 当前节点，Batch A）：指定节点用它
 // 自己的池；它近期 down 时直接用当前节点池（快速故障转移，不等
 // 超时）；池拨号失败回落 v2 时按 fallbackOrder 试其余节点。
-func dialStreamOnce(cfg *Config, server, host string, port int) (io.ReadWriteCloser, error) {
+func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (io.ReadWriteCloser, error) {
 	activeName := cfg.ActiveServerName()
 	preferred := server
 	orderPreferred := preferred
@@ -2934,7 +2943,7 @@ func dialStreamOnce(cfg *Config, server, host string, port int) (io.ReadWriteClo
 	genericFailures := 0
 	// Batch B：建流时预判流类别（大流域名/同 host 历史），
 	// pick 按类别选连接；交互流无干净连接可用时先扩池一次。
-	flowClass := cfg.classifyFlowAtOpen(host)
+	flowClass := cfg.classifyFlowAtOpenBulk(host, ruleBulk)
 	grewForClean := false
 	cleanGrowAttempts := 0
 	for {

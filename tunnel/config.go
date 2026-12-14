@@ -53,6 +53,9 @@ type Rule struct {
 	Action  string `yaml:"action"`
 	Server  string `yaml:"server"` // 可选：指定节点名（仅 action=proxy）
 	Node    string `yaml:"node"`   // server 的别名
+	// Bulk 标记命中流为大流量（v4.25）：建流即预判大流，立即
+	// 条带化不等累计阈值（视频/下载/测速域名用）。仅 proxy 有意义。
+	Bulk bool `yaml:"bulk"`
 }
 
 // Server 一个隧道服务端节点（多服务器配置里的一项）。
@@ -165,7 +168,9 @@ type Config struct {
 	// pool_size 是起始大小，池会按需在 min-max 之间自动调：
 	// 需求高（流等空位或连接用到 75% 以上）每 10 秒加 1 条，
 	// 空闲（总流数不到容量 25%）连续 30 秒每 10 秒减 1 条。
-	// 默认 min 4、max 16；须满足 1 <= min <= size <= max <= 16。
+	// 默认 min 4、max 32（v4.25 由 16 放宽：条带扩宽+交互
+	// 预留+多条大流并行时 16 偏紧；起始大小仍 8，空闲自动
+	// 缩回，不常驻大池）；配置钳制上限 64。
 	PoolMinSize int `yaml:"pool_min_size"`
 	PoolMaxSize int `yaml:"pool_max_size"`
 
@@ -186,10 +191,15 @@ type Config struct {
 	// 在 pool_max_size 内自动扩容；设 0 表示不预留（只做
 	// 落点分离、不为此扩池）。指针区分不填与填 0。
 	InteractiveReserveConns *int `yaml:"interactive_reserve_conns"`
-	// BulkHostSuffixes：预判大流的域名后缀表。不写默认
-	// ["googlevideo.com"]；写了完全按配置（空列表 = 不用
-	// 后缀预判，只靠同 host 历史大流缓存）。
+	// BulkHostSuffixes：预判大流的域名后缀表（旧字段）。不写用
+	// 内置表（googlevideo/youtube/fast.com/Netflix CDN 等，见
+	// flowclass.go）；写了完全按配置（空列表 = 不用后缀预判，
+	// 只靠同 host 历史大流缓存）。
 	BulkHostSuffixes []string `yaml:"bulk_host_suffixes"`
+	// BulkDomains：用户追加的预判大流域名后缀（v4.25），与生效
+	// 的后缀表（内置或 bulk_host_suffixes）合并。命中即建流
+	// 立即条带化。下载站/测速站域名往这里加。
+	BulkDomains []string `yaml:"bulk_domains"`
 
 	// Batch B 节点质量（v4.22，见 nodequality.go）：控制台展示
 	// 每节点分数与扣分原因（拨号/建流/坏帧/大流吞吐等）。
@@ -208,9 +218,14 @@ type Config struct {
 	// 即默认开；服务端不支持时协商自动降级单连接。stripe_enabled:
 	// false 整体关闭（回到 v4.22 行为）。
 	StripeEnabled *bool `yaml:"stripe_enabled"`
-	// StripeWidth 条带宽度（成员连接数含主连接），默认 4，范围 2-8；
-	// 实际宽度取与池可用连接数、服务端上限的最小值。
+	// StripeWidth 条带初始宽度（成员连接数含主连接），默认 4，
+	// 范围 2-8；实际取与池可用连接数、服务端上限的最小值。
 	StripeWidth int `yaml:"stripe_width"`
+	// StripeMaxWidth 自适应扩宽上限（v4.25），默认 8，范围 2-8。
+	// 初始宽度起步，丢包/排队压力/速率爬升时逐步扩到此上限
+	// （服务端上限取小，老服务端封顶 4 时自动停在 4）；空闲
+	// 回落到初始宽度。设与 stripe_width 相同即固定宽度。
+	StripeMaxWidth int `yaml:"stripe_max_width"`
 	// StripeThresholdKB 累计上下行达到此 KiB 数触发升级，默认 1024，
 	// 范围 64-65536。预判大流（googlevideo 等）不等阈值、立即升级。
 	StripeThresholdKB int `yaml:"stripe_threshold_kb"`
@@ -707,6 +722,11 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 			return nil, fmt.Errorf("bulk_host_suffixes: invalid suffix %q", suf)
 		}
 	}
+	for _, suf := range cfg.BulkDomains {
+		if strings.TrimSpace(suf) == "" || strings.ContainsAny(suf, " /\\:@") {
+			return nil, fmt.Errorf("bulk_domains: invalid suffix %q", suf)
+		}
+	}
 	if cfg.NodeQualityCheckSec < 0 || cfg.NodeQualityCheckSec > 600 || (cfg.NodeQualityCheckSec > 0 && cfg.NodeQualityCheckSec < 10) {
 		return nil, errors.New("node_quality_check_sec must be 0 (default 30) or 10-600")
 	}
@@ -721,6 +741,9 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	if cfg.StripeWidth < 0 || cfg.StripeWidth > 8 || cfg.StripeWidth == 1 {
 		return nil, fmt.Errorf("stripe_width %d out of range 2-8 (0 = default 4)", cfg.StripeWidth)
+	}
+	if cfg.StripeMaxWidth < 0 || cfg.StripeMaxWidth > 8 || cfg.StripeMaxWidth == 1 {
+		return nil, fmt.Errorf("stripe_max_width %d out of range 2-8 (0 = default 8)", cfg.StripeMaxWidth)
 	}
 	if cfg.StripeThresholdKB < 0 || cfg.StripeThresholdKB > 65536 || (cfg.StripeThresholdKB > 0 && cfg.StripeThresholdKB < 64) {
 		return nil, fmt.Errorf("stripe_threshold_kb %d out of range 64-65536 (0 = default 1024)", cfg.StripeThresholdKB)
@@ -753,11 +776,11 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = DefaultPoolSize
 	}
-	if cfg.PoolSize > 16 {
-		cfg.PoolSize = 16
+	if cfg.PoolSize > 64 {
+		cfg.PoolSize = 64
 	}
-	// v4.5 自适应上下限：未配置用默认值，钳在 1-16，并保证
-	// 1 <= min <= size <= max <= 16。
+	// v4.5 自适应上下限：未配置用默认值，钳在 1-64（v4.25），并保证
+	// 1 <= min <= size <= max <= 64。
 	if cfg.PoolMinSize <= 0 {
 		cfg.PoolMinSize = DefaultPoolMinSize
 	}
@@ -767,14 +790,14 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if cfg.PoolMinSize < 1 {
 		cfg.PoolMinSize = 1
 	}
-	if cfg.PoolMinSize > 16 {
-		cfg.PoolMinSize = 16
+	if cfg.PoolMinSize > 64 {
+		cfg.PoolMinSize = 64
 	}
 	if cfg.PoolMaxSize < 1 {
 		cfg.PoolMaxSize = 1
 	}
-	if cfg.PoolMaxSize > 16 {
-		cfg.PoolMaxSize = 16
+	if cfg.PoolMaxSize > 64 {
+		cfg.PoolMaxSize = 64
 	}
 	if cfg.PoolMinSize > cfg.PoolSize {
 		cfg.PoolMinSize = cfg.PoolSize

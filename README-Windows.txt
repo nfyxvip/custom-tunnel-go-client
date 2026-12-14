@@ -1,4 +1,4 @@
-自定义加密隧道 - Go 客户端（Windows 版）v4.24
+自定义加密隧道 - Go 客户端（Windows 版）v4.25
 
 client.yaml 已填好你的真实配置（lax1 / sgtx / sgun / sanfo /
 sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
@@ -14,6 +14,19 @@ sanfo-native / cloudcone / lsj33，当前节点 lax1，YouTube 规则
 - cacert.pem CA 证书包（验证服务端证书）
 - README-Windows.txt 本说明
 
+
+v4.25 改了什么（预判大流 + 自适应宽度，服务端已升级 v2.10.1）：
+- 看视频/下载/测速一开始就用多连接：YouTube/googlevideo/
+  fast.com/Netflix 等域名建流立即条带化，不等跑满 1MiB；
+  普通下载速率达标 256KiB 提前升级。日志出现
+  stripe: upgraded ... preemptive=true 即预判生效。
+- 条带宽度自适应：初始 4 条，丢包/排队时自动扩到最多
+  8 条（日志 stripe: width grown），空闲缩回。干净线路
+  不乱扩。
+- 连接池上限默认 16→32（起始仍 8，空闲自动缩回）；
+  本包 client.yaml 已更新 pool_max_size: 32 与
+  YouTube 规则 bulk: true，覆盖 exe + 用新 client.yaml
+  （或只覆盖 exe、旧配置也兼容，默认值即新行为）。
 
 v4.24 改了什么（节点质量评分重校准）：
 - 节点分数改为速度优先：实测下行吞吐占 55 分，延迟只占

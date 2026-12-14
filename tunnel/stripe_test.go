@@ -20,7 +20,7 @@ import (
 func TestStripeReassemblyOutOfOrderDup(t *testing.T) {
 	s := &Stream{recv: make(chan []byte, 64), done: make(chan struct{}),
 		mc: &MuxConn{serverName: "test"}}
-	sess := newStripeSession(s, "tok", 4, 4<<20, 2<<20)
+	sess := newStripeSession(s, "tok", 4, 8, 4<<20, 2<<20)
 	sess.ackReceived = true
 	s.stripePtr.Store(sess)
 	go sess.deliveryLoop()
@@ -64,7 +64,7 @@ func TestStripeReassemblyOutOfOrderDup(t *testing.T) {
 func TestStripeDeliveryGateBeforeAck(t *testing.T) {
 	s := &Stream{recv: make(chan []byte, 64), done: make(chan struct{}),
 		mc: &MuxConn{serverName: "test"}}
-	sess := newStripeSession(s, "tok", 4, 4<<20, 2<<20)
+	sess := newStripeSession(s, "tok", 4, 8, 4<<20, 2<<20)
 	s.stripePtr.Store(sess)
 	go sess.deliveryLoop()
 	defer sess.abortLocal()
@@ -90,7 +90,7 @@ func TestStripeDeliveryGateBeforeAck(t *testing.T) {
 func TestStripeUplinkWindowBackpressure(t *testing.T) {
 	s := &Stream{recv: make(chan []byte, 64), done: make(chan struct{}),
 		mc: &MuxConn{serverName: "test"}}
-	sess := newStripeSession(s, "tok", 2, 4<<20, 64<<10) // 上行窗口 64KiB
+	sess := newStripeSession(s, "tok", 2, 8, 4<<20, 64<<10) // 上行窗口 64KiB
 	s.stripePtr.Store(sess)
 	defer sess.abortLocal()
 

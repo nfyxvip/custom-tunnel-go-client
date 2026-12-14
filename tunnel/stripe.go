@@ -38,6 +38,14 @@ func (c *Config) stripeWidth() int {
 	return 4
 }
 
+// stripeMaxWidth 自适应扩宽上限（v4.25，默认 8）。
+func (c *Config) stripeMaxWidth() int {
+	if c != nil && c.StripeMaxWidth >= 2 {
+		return c.StripeMaxWidth
+	}
+	return 8
+}
+
 func (c *Config) stripeThresholdBytes() int64 {
 	kb := 1024
 	if c != nil && c.StripeThresholdKB > 0 {
@@ -63,6 +71,13 @@ func (c *Config) stripeUpWindow() int64 {
 }
 
 const (
+	// v4.25 持续速率触发：累计达 256KiB 且平均速率够高即升级，
+	// 不等 1MiB 绝对阈值（下载/测速起步更快）；慢速涓流不触发。
+	stripeSustainedBytes   = 256 << 10
+	stripeSustainedRateBps = 512 << 10 // 512KiB/s ≈ 4Mbps
+	// v4.25 自适应宽度采样间隔与扩宽步长。
+	stripeAdaptInterval     = 500 * time.Millisecond
+	stripeGrowStep          = 2
 	stripeJoinTimeout       = 5 * time.Second
 	stripeBeginRetryEvery   = time.Second
 	stripeUpgradeCooldown   = 10 * time.Second
@@ -91,9 +106,16 @@ type cliShard struct {
 type stripeSession struct {
 	stream  *Stream
 	tok     string
-	width   int
+	width   int // 初始宽度（空闲缩宽的目标）
+	maxW    int // 自适应扩宽上限（已与服务端 grant 取小）
 	downWin int64
 	upWin   int64
+	// v4.25 自适应宽度采样状态（adaptLoop 独占，无锁）。
+	adaptLastBytes  int64
+	adaptLastAt     time.Time
+	adaptLastRate   float64
+	adaptIdleRounds int
+	adaptLastRetx   int64
 
 	mu      sync.Mutex
 	notify  chan struct{}
@@ -135,9 +157,12 @@ type stripeSession struct {
 	lastUpProgress time.Time
 }
 
-func newStripeSession(s *Stream, tok string, width int, downWin, upWin int64) *stripeSession {
+func newStripeSession(s *Stream, tok string, width, maxW int, downWin, upWin int64) *stripeSession {
+	if maxW < width {
+		maxW = width
+	}
 	return &stripeSession{
-		stream: s, tok: tok, width: width, downWin: downWin, upWin: upWin,
+		stream: s, tok: tok, width: width, maxW: maxW, downWin: downWin, upWin: upWin,
 		notify:         make(chan struct{}),
 		members:        make(map[*MuxConn]*stripeMember),
 		downBuf:        make(map[uint32][]byte),
@@ -202,11 +227,18 @@ func (s *Stream) maybeTriggerStripe() {
 	if s.stripePtr.Load() != nil {
 		return
 	}
-	if !s.likelyBulk && s.bytesUp.Load()+s.bytesDown.Load() < cfg.stripeThresholdBytes() {
-		return
+	if !s.likelyBulk {
+		total := s.bytesUp.Load() + s.bytesDown.Load()
+		if total < cfg.stripeThresholdBytes() && !s.sustainedBulkRate(total) {
+			return
+		}
+	}
+	cooldown := stripeUpgradeCooldown
+	if s.likelyBulk {
+		cooldown = 2 * time.Second // 预判大流失败多为池未热，尽快重试
 	}
 	if last := s.stripeLastTry.Load(); last != 0 &&
-		time.Since(time.Unix(0, last)) < stripeUpgradeCooldown {
+		time.Since(time.Unix(0, last)) < cooldown {
 		return
 	}
 	if !s.stripeTried.CompareAndSwap(false, true) {
@@ -215,10 +247,32 @@ func (s *Stream) maybeTriggerStripe() {
 	go s.upgradeStripe()
 }
 
+// sustainedBulkRate 持续速率判定（v4.25）：累计字节达
+// 256KiB 且自建流平均速率 >=512KiB/s，视为下载/测速类持续
+// 大流，提前升级不等 1MiB。CONNECT 阶段看不到响应头
+// （Content-Length 在 TLS 内），域名预判 + 本速率判定是
+// 可行的最早信号。
+func (s *Stream) sustainedBulkRate(total int64) bool {
+	if total < stripeSustainedBytes || s.openedAt.IsZero() {
+		return false
+	}
+	elapsed := time.Since(s.openedAt).Seconds()
+	if elapsed <= 0 {
+		return false
+	}
+	return float64(total)/elapsed >= stripeSustainedRateBps
+}
+
 // stripeCandidates 从池里选辅助成员：优先已有 bulk 连接（不污染干净
 // 连接），其次最闲；软性保留 interactive 预留的干净连接（已选够
 // 1 条辅助后不再吃最后的干净连接）。只选已协商条带能力的连接。
 func (p *Pool) stripeCandidates(primary *MuxConn, maxAux int) []*MuxConn {
+	return p.stripeCandidatesExcluding(primary, maxAux, nil)
+}
+
+// stripeCandidatesExcluding 同 stripeCandidates，另排除已是
+// 条带成员的连接（自适应扩宽时用）。
+func (p *Pool) stripeCandidatesExcluding(primary *MuxConn, maxAux int, exclude map[*MuxConn]bool) []*MuxConn {
 	if maxAux <= 0 {
 		return nil
 	}
@@ -227,7 +281,7 @@ func (p *Pool) stripeCandidates(primary *MuxConn, maxAux int) []*MuxConn {
 	var usable []*MuxConn
 	cleanCount := 0
 	for _, mc := range p.conns {
-		if mc == nil || mc == primary || mc.isDead() || !mc.stripeCap {
+		if mc == nil || mc == primary || exclude[mc] || mc.isDead() || !mc.stripeCap {
 			continue
 		}
 		if !mc.drainingAt.IsZero() || mc.overAge(p.maxAge, now) || mc.inboundStale(now) {
@@ -293,14 +347,24 @@ func (s *Stream) upgradeStripe() {
 		log.Printf("stripe: upgrade aborted (%s) host=%s server=%s", reason, TargetTag(s.host, s.port), s.mc.serverName)
 	}
 	width := cfg.stripeWidth()
-	if s.mc.stripeMaxWidth > 0 && width > s.mc.stripeMaxWidth {
-		width = s.mc.stripeMaxWidth
+	maxW := cfg.stripeMaxWidth()
+	if s.mc.stripeMaxWidth > 0 {
+		if width > s.mc.stripeMaxWidth {
+			width = s.mc.stripeMaxWidth
+		}
+		if maxW > s.mc.stripeMaxWidth {
+			maxW = s.mc.stripeMaxWidth
+		}
 	}
-	// 冷池时辅助连接可能还没补齐：主动扩池并短等（流继续单连接跑，
-	// 不阻塞数据）。等满宽度或 3 秒超时，有至少 1 条辅助就升级。
+	if maxW < width {
+		maxW = width
+	}
+	// v4.25 快速 BEGIN：有至少 1 条辅助就立即升级，不等满初始
+	// 宽度（旧行为冷池最多等 3 秒，前段全程单连接）；缺的成员
+	// 由自适应扩宽在后台补。零候选时才短等扩池（上限 1 秒）。
 	candidates := s.mc.pool.stripeCandidates(s.mc, width-1)
-	waitDeadline := time.Now().Add(3 * time.Second)
-	for len(candidates) < width-1 && time.Now().Before(waitDeadline) && !s.closed.Load() {
+	waitDeadline := time.Now().Add(time.Second)
+	for len(candidates) == 0 && time.Now().Before(waitDeadline) && !s.closed.Load() {
 		// 候选被交互预留挡住时扩池补连接（至 pool_max_size），
 		// 而不是吃预留；扩出的连接空闲后自适应缩池回收。
 		s.mc.pool.bumpSizeForStripe()
@@ -325,7 +389,7 @@ func (s *Stream) upgradeStripe() {
 	if s.mc.stripeUpWin > 0 && int64(s.mc.stripeUpWin) < upWin {
 		upWin = int64(s.mc.stripeUpWin)
 	}
-	sess := newStripeSession(s, tok, width, downWin, upWin)
+	sess := newStripeSession(s, tok, width, maxW, downWin, upWin)
 	if !s.stripePtr.CompareAndSwap(nil, sess) {
 		return
 	}
@@ -376,7 +440,10 @@ func (s *Stream) upgradeStripe() {
 	sess.mu.Lock()
 	sess.beginSent = true
 	sess.mu.Unlock()
-	beginBody, _ := json.Marshal(stripeBeginData{Tok: tok, Width: width})
+	// BEGIN 宽度报上限 maxW：服务端据此封顶成员数，后续自适应
+	// 扩宽的晚 JOIN 才不会被当超宽摘除（老服务端 grant=4 时
+	// maxW 已钳到 4，行为与旧版一致）。
+	beginBody, _ := json.Marshal(stripeBeginData{Tok: tok, Width: maxW})
 	err := s.mc.writeFrame(FrameStripeBegin, s.id, beginBody)
 	s.writeMu.Unlock()
 	if err != nil {
@@ -385,10 +452,15 @@ func (s *Stream) upgradeStripe() {
 		return
 	}
 	if cfg != nil {
-		cfg.ensureFlow().stripeSessions.Add(1)
+		f := cfg.ensureFlow()
+		f.stripeSessions.Add(1)
+		if s.likelyBulk {
+			f.stripePreemptive.Add(1)
+		}
 	}
-	log.Printf("stripe: upgraded width=%d members=%d host=%s server=%s",
-		width, joined+1, TargetTag(s.host, s.port), s.mc.serverName)
+	log.Printf("stripe: upgraded width=%d members=%d max=%d preemptive=%v host=%s server=%s",
+		width, joined+1, maxW, s.likelyBulk, TargetTag(s.host, s.port), s.mc.serverName)
+	go sess.adaptLoop()
 	// 等 ACK：丢失则重发 BEGIN（服务端幂等）。不持 writeMu，
 	// 上行分片可先行（服务端 BEGIN 处理后才交付，顺序由服务端保证）。
 	for {
@@ -1024,4 +1096,155 @@ func (sess *stripeSession) downDrained() bool {
 	defer sess.mu.Unlock()
 	return sess.downEndTotal != nil && sess.downNext >= *sess.downEndTotal &&
 		len(sess.deliverQ) == 0
+}
+
+// adaptLoop 自适应宽度监控（v4.25）：初始宽度起步，每 500ms
+// 采样。扩宽条件（任一）：本周期有条带重传、乱序缓冲堆积
+// （成员间速率差/丢包）、下行队列压力过半、或速率仍在爬升
+// 且单成员速率已高（起步 ramp 需要更多并行度）。干净高速
+// 路径稳态无重传/无乱序堆积则不扩宽，不白占池连接。空闲
+// （速率持续低）缩回初始宽度，释放辅助成员回池。扩宽成员
+// 仍走 stripeCandidates（bulk 连接优先、交互预留不吃），
+// 池扩容受 pool_max_size 上限约束。
+func (sess *stripeSession) adaptLoop() {
+	s := sess.stream
+	sess.adaptLastBytes = s.bytesUp.Load() + s.bytesDown.Load()
+	sess.adaptLastAt = time.Now()
+	if cfg := s.mc.cfgOrNil(); cfg != nil {
+		sess.adaptLastRetx = cfg.ensureFlow().stripeRetransmit.Load()
+	}
+	ticker := time.NewTicker(stripeAdaptInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		if s.closed.Load() {
+			return
+		}
+		sess.mu.Lock()
+		closed := sess.closed
+		alive := sess.aliveCountLocked()
+		downBuf := sess.downBufBytes
+		queued := sess.downBufBytes + sess.deliverBytes
+		sess.mu.Unlock()
+		if closed {
+			return
+		}
+		now := time.Now()
+		total := s.bytesUp.Load() + s.bytesDown.Load()
+		dt := now.Sub(sess.adaptLastAt).Seconds()
+		rate := 0.0
+		if dt > 0 {
+			rate = float64(total-sess.adaptLastBytes) / dt
+		}
+		sess.adaptLastBytes = total
+		sess.adaptLastAt = now
+		var retxDelta int64
+		if cfg := s.mc.cfgOrNil(); cfg != nil {
+			cur := cfg.ensureFlow().stripeRetransmit.Load()
+			retxDelta = cur - sess.adaptLastRetx
+			sess.adaptLastRetx = cur
+		}
+		// 空闲缩宽：持续低速 2 秒且宽于初始宽度。
+		if rate < 128<<10 {
+			sess.adaptIdleRounds++
+			if sess.adaptIdleRounds >= 4 && alive > sess.width {
+				sess.shrinkTo(sess.width)
+				sess.adaptIdleRounds = 0
+			}
+			sess.adaptLastRate = rate
+			continue
+		}
+		sess.adaptIdleRounds = 0
+		if alive < sess.maxW && rate >= 1<<20 {
+			perMember := rate / float64(alive)
+			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 1<<20
+			pressure := sess.downWin > 0 && queued*2 > sess.downWin
+			gap := downBuf > 256<<10
+			if retxDelta > 0 || gap || pressure || rising {
+				reason := "rising"
+				switch {
+				case retxDelta > 0:
+					reason = "retransmit"
+				case gap:
+					reason = "reorder-queue"
+				case pressure:
+					reason = "queue-pressure"
+				}
+				sess.growBy(stripeGrowStep, reason)
+			}
+		}
+		sess.adaptLastRate = rate
+	}
+}
+
+// growBy 扩宽：从池选新辅助成员 JOIN（至多 step 条、不超 maxW）。
+func (sess *stripeSession) growBy(step int, reason string) {
+	s := sess.stream
+	sess.mu.Lock()
+	alive := sess.aliveCountLocked()
+	exclude := make(map[*MuxConn]bool, len(sess.members))
+	for mc := range sess.members {
+		exclude[mc] = true
+	}
+	closed := sess.closed
+	sess.mu.Unlock()
+	if closed || alive >= sess.maxW {
+		return
+	}
+	want := step
+	if alive+want > sess.maxW {
+		want = sess.maxW - alive
+	}
+	candidates := s.mc.pool.stripeCandidatesExcluding(s.mc, want, exclude)
+	if len(candidates) < want {
+		// 候选不足先扩池（有界），下个采样周期再补。
+		s.mc.pool.bumpSizeForStripe()
+		go func() { _, _ = s.mc.pool.growOneWait(false) }()
+	}
+	joined := 0
+	for _, mc := range candidates {
+		if _, ok := sess.joinAux(mc); ok {
+			joined++
+		}
+	}
+	if joined == 0 {
+		return
+	}
+	if cfg := s.mc.cfgOrNil(); cfg != nil {
+		cfg.ensureFlow().stripeWidthGrow.Add(1)
+	}
+	sess.mu.Lock()
+	nowAlive := sess.aliveCountLocked()
+	sess.mu.Unlock()
+	log.Printf("stripe: width grown %d->%d max=%d reason=%s host=%s server=%s",
+		alive, nowAlive, sess.maxW, reason, TargetTag(s.host, s.port), s.mc.serverName)
+}
+
+// shrinkTo 缩宽到 target：摘除多余辅助成员（发 CLOSE，服务端
+// 辅助成员离开不影响会话），主连接永不摘。
+func (sess *stripeSession) shrinkTo(target int) {
+	s := sess.stream
+	sess.mu.Lock()
+	alive := sess.aliveCountLocked()
+	var excess []*stripeMember
+	for _, m := range sess.members {
+		if alive-len(excess) <= target {
+			break
+		}
+		if m.aux && !m.dead {
+			excess = append(excess, m)
+		}
+	}
+	sess.mu.Unlock()
+	if len(excess) == 0 {
+		return
+	}
+	for _, m := range excess {
+		_ = m.mc.writeFrame(FrameClose, m.id, nil)
+		sess.detachMember(m.mc, false)
+	}
+	if cfg := s.mc.cfgOrNil(); cfg != nil {
+		cfg.ensureFlow().stripeWidthShrink.Add(1)
+	}
+	log.Printf("stripe: width shrunk %d->%d (idle) host=%s server=%s",
+		alive, alive-len(excess), TargetTag(s.host, s.port), s.mc.serverName)
 }

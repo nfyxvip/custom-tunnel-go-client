@@ -55,10 +55,19 @@ const (
 	writeBulkStarveLimit = 8
 )
 
-// defaultBulkHostSuffixes 预判大流的域名后缀（配置未写时用）。
-// 只放确定性极高的大流量域名：视频分片 CDN。写了
-// bulk_host_suffixes（含空列表）即完全按配置来。
-var defaultBulkHostSuffixes = []string{"googlevideo.com"}
+// defaultBulkHostSuffixes 预判大流的域名后缀（配置未写时用，
+// v4.25 扩表）。只放确定性极高的大流量域名：视频分片 CDN、
+// 视频站、测速站。命中即建流立即条带化（不等累计阈值），
+// 起播/测速第一秒就多连接并行。写了 bulk_host_suffixes
+// （含空列表）即完全按配置来；bulk_domains 在生效表上追加。
+var defaultBulkHostSuffixes = []string{
+	"googlevideo.com", // YouTube 视频分片
+	"youtube.com",     // YouTube 页面/API（SABR 分片也走此域）
+	"fast.com",        // Netflix 测速
+	"nflxvideo.net",   // Netflix 视频 CDN
+	"nflxext.com",     // Netflix 静态/分片
+	"netflix.com",
+}
 
 // flowState 流分配的共享状态（挂在 Config 上，指针共享）：
 // 大流 host 缓存 + 计数器。手工构造 Config 时懒建。
@@ -82,6 +91,9 @@ type flowState struct {
 	bytesInteractive    atomic.Int64
 	// Batch C 条带化计数
 	stripeSessions      atomic.Int64
+	stripePreemptive    atomic.Int64 // 预判大流建流即条带化次数（v4.25）
+	stripeWidthGrow     atomic.Int64 // 自适应扩宽次数（v4.25）
+	stripeWidthShrink   atomic.Int64 // 空闲缩宽次数（v4.25）
 	stripeUpgradeFailed atomic.Int64
 	stripeShardsDown    atomic.Int64
 	stripeShardsUp      atomic.Int64
@@ -147,30 +159,58 @@ func (c *Config) interactiveReserve(poolSize int) int {
 	return r
 }
 
-// bulkHostSuffixes 生效的预判大流域名后缀表。
+// bulkHostSuffixes 生效的预判大流域名后缀表：bulk_host_suffixes
+// 写了按配置、没写用内置表；bulk_domains 始终追加合并。
 func (c *Config) bulkHostSuffixes() []string {
-	if c == nil || c.BulkHostSuffixes == nil {
-		return defaultBulkHostSuffixes
+	base := defaultBulkHostSuffixes
+	if c != nil && c.BulkHostSuffixes != nil {
+		base = c.BulkHostSuffixes
 	}
-	return c.BulkHostSuffixes
+	if c == nil || len(c.BulkDomains) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(c.BulkDomains))
+	out = append(out, base...)
+	out = append(out, c.BulkDomains...)
+	return out
+}
+
+// isBulkDomain host 是否命中预判大流域名表（后缀匹配）。
+func (c *Config) isBulkDomain(host string) bool {
+	h := NormalizeTargetHost(host)
+	if h == "" {
+		return false
+	}
+	for _, suf := range c.bulkHostSuffixes() {
+		suf = strings.TrimPrefix(NormalizeTargetHost(suf), ".")
+		if suf != "" && (h == suf || strings.HasSuffix(h, "."+suf)) {
+			return true
+		}
+	}
+	return false
 }
 
 // classifyFlowAtOpen 建流时预判流类别：命中大流域名后缀、或同一
 // host 近期产生过已确认大流 → 预判大流；其余按交互流。
 // 分配关闭时恒为交互（pick 退回旧行为）。
 func (c *Config) classifyFlowAtOpen(host string) int {
+	return c.classifyFlowAtOpenBulk(host, false)
+}
+
+// classifyFlowAtOpenBulk 同 classifyFlowAtOpen，ruleBulk 为规则
+// bulk: true 标记（v4.25）：直接预判大流。注意条带预判不依赖
+// 流分配开关——flow_allocation: false 时域名/规则预判仍生效
+// （条带化是独立功能），只是落点分离关闭。
+func (c *Config) classifyFlowAtOpenBulk(host string, ruleBulk bool) int {
+	if ruleBulk || c.isBulkDomain(host) {
+		return flowClassBulk
+	}
 	if !c.FlowAllocationEnabled() {
 		return flowClassInteractive
 	}
 	h := NormalizeTargetHost(host)
 	if h == "" {
 		return flowClassInteractive
-	}
-	for _, suf := range c.bulkHostSuffixes() {
-		suf = strings.TrimPrefix(NormalizeTargetHost(suf), ".")
-		if suf != "" && (h == suf || strings.HasSuffix(h, "."+suf)) {
-			return flowClassBulk
-		}
 	}
 	f := c.ensureFlow()
 	f.mu.Lock()
@@ -254,6 +294,9 @@ type FlowStats struct {
 	WriteWaitBulkAvgMs  float64 `json:"writeWaitBulkAvgMs"`
 	WriteWaitBulkMaxMs  float64 `json:"writeWaitBulkMaxMs"`
 	StripeSessions      int64   `json:"stripeSessions"`
+	StripePreemptive    int64   `json:"stripePreemptive"`
+	StripeWidthGrow     int64   `json:"stripeWidthGrow"`
+	StripeWidthShrink   int64   `json:"stripeWidthShrink"`
 	StripeUpgradeFailed int64   `json:"stripeUpgradeFailed"`
 	StripeShardsDown    int64   `json:"stripeShardsDown"`
 	StripeShardsUp      int64   `json:"stripeShardsUp"`
@@ -290,6 +333,9 @@ func (c *Config) FlowStats() FlowStats {
 		WriteWaitBulkAvgMs:  avg(f.writeWaitBulkCount.Load(), f.writeWaitBulkNanos.Load()),
 		WriteWaitBulkMaxMs:  float64(f.writeWaitBulkMax.Load()) / 1e6,
 		StripeSessions:      f.stripeSessions.Load(),
+		StripePreemptive:    f.stripePreemptive.Load(),
+		StripeWidthGrow:     f.stripeWidthGrow.Load(),
+		StripeWidthShrink:   f.stripeWidthShrink.Load(),
 		StripeUpgradeFailed: f.stripeUpgradeFailed.Load(),
 		StripeShardsDown:    f.stripeShardsDown.Load(),
 		StripeShardsUp:      f.stripeShardsUp.Load(),

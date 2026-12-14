@@ -62,8 +62,13 @@ func TestBatchBClassifyAndHostCache(t *testing.T) {
 	if got := cfg.classifyFlowAtOpen("rr1---sn.googlevideo.com"); got != flowClassBulk {
 		t.Fatalf("googlevideo classify = %d, want bulk", got)
 	}
-	if got := cfg.classifyFlowAtOpen("www.youtube.com"); got != flowClassInteractive {
-		t.Fatalf("youtube page classify = %d, want interactive", got)
+	// v4.25：youtube.com 进内置预判表（SABR 分片走此域），
+	// 建流即大流立即条带化。
+	if got := cfg.classifyFlowAtOpen("www.youtube.com"); got != flowClassBulk {
+		t.Fatalf("youtube classify = %d, want bulk (v4.25 builtin)", got)
+	}
+	if got := cfg.classifyFlowAtOpen("example.com"); got != flowClassInteractive {
+		t.Fatalf("example classify = %d, want interactive", got)
 	}
 	// 动态分类：累计达到阈值（默认 1MiB）标记大流+bulk 连接，
 	// 同 host 后续流预判大流。
@@ -88,11 +93,13 @@ func TestBatchBClassifyAndHostCache(t *testing.T) {
 	if mc.isBulkConn() {
 		t.Fatal("conn should be clean again after bulk stream ends")
 	}
-	// 关闭分配：不分类、不预判。
+	// 关闭分配：不动态分类；域名预判仍保留（v4.25 条带预判
+	// 与流分配开关独立，stripe_enabled 才是条带开关），但
+	// pick 退回最少流数、不占 bulk 名额。
 	off := false
 	cfg.FlowAllocation = &off
-	if got := cfg.classifyFlowAtOpen("rr1.googlevideo.com"); got != flowClassInteractive {
-		t.Fatal("allocation off should disable likely-bulk")
+	if got := cfg.classifyFlowAtOpen("rr1.googlevideo.com"); got != flowClassBulk {
+		t.Fatal("allocation off should keep domain bulk prediction for striping")
 	}
 	s2 := &Stream{mc: mc, id: 2, host: "x.example.com", openedAt: time.Now(),
 		recv: make(chan []byte, 1), openDone: make(chan error, 1), done: make(chan struct{})}
