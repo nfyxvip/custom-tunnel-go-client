@@ -44,8 +44,38 @@ func TestHasVideoPinNoSubstringFalsePositive(t *testing.T) {
 		t.Fatal("direct rule is not a pin")
 	}
 	cfg = &Config{Rules: []Rule{{Pattern: "*.googlevideo.com", Action: "proxy", Server: "sgun"}}}
+	if cfg.hasVideoPin() {
+		t.Fatal("googlevideo-only pin must not silence warning (youtube unpinned)")
+	}
+	cfg = &Config{Rules: []Rule{
+		{Pattern: "*.youtube.com", Action: "proxy", Server: "sgun"},
+		{Pattern: "*.googlevideo.com", Action: "proxy", Server: "sgun"},
+	}}
 	if !cfg.hasVideoPin() {
-		t.Fatal("real googlevideo pin must be detected")
+		t.Fatal("both video pins must be detected")
+	}
+}
+
+// v4.36 外部审计第二轮：bulk_pin_default 逐域名兜底。只给部分
+// 视频域名写显式指定规则时，未被规则命中的视频域名仍走
+// bulk_pin_default（不是整体退出）；Bulk 标记随决策带出，
+// classifyFlowAtOpenBulk 据此预判大流（建流/选连接/条带升级
+// 全链路的入口判定）。
+func TestBulkPinPartialExplicitRule(t *testing.T) {
+	cfg := &Config{BulkPinDefault: "sgun", DefaultAction: "proxy", Rules: []Rule{
+		{Pattern: "www.youtube.com", Action: "proxy", Server: "lax1", Bulk: true},
+	}}
+	if d := cfg.RouteDecision("www.youtube.com"); d.Server != "lax1" || !d.Bulk {
+		t.Fatalf("explicit rule domain: %+v, want lax1 bulk", d)
+	}
+	for _, host := range []string{"m.youtube.com", "rr1---sn.googlevideo.com", "youtube.com"} {
+		d := cfg.RouteDecision(host)
+		if d.Server != "sgun" || !d.Bulk || d.Source != "bulk-pin-default" {
+			t.Fatalf("%s: %+v, want bulk_pin_default sgun bulk", host, d)
+		}
+		if cfg.classifyFlowAtOpenBulk(host, d.Bulk) != flowClassBulk {
+			t.Fatalf("%s: Bulk flag must classify as bulk flow at open", host)
+		}
 	}
 }
 

@@ -41,27 +41,39 @@ func (c *Config) Route(host string) string {
 // 不命中就落到下一条规则；geoip:CN 规则：IP 目标直接查内置 CN 段；域名目标
 // 先用 DoH 解析（有缓存），DoH 失败/超时时该规则视为不匹配，落到下一条
 // 规则/默认动作，绝不阻塞连接。
-// hasVideoPin 是否已有 youtube/googlevideo 指定节点规则。
+// hasVideoPin youtube 与 googlevideo 是否都已有指定节点规则。
 // v4.33 审计 Batch3：此前子串匹配，*.notyoutube.com、
 // youtube.evil.example 这类根本不覆盖视频域名的 pattern 也被
-// 当成已指定，bulk_pin_default 与启动警告被误关。现按 pattern
-// 实际匹配判定：须命中视频域名本身或其典型子域，且为 proxy
-// 指定节点规则（direct 规则不是 pin）。
+// 当成已指定，启动警告被误关。现按 pattern 实际匹配判定：
+// 须命中视频域名本身或其典型子域，且为 proxy 指定节点规则
+// （direct 规则不是 pin）。v4.36 外部审计第二轮：只指定其中
+// 一个域名（如只有 googlevideo）时另一个仍跟当前节点，警告
+// 不应被关——须两组探针都被覆盖才算已指定。注意这只影响
+// 启动警告：bulk_pin_default 本身逐域名兜底（见 RouteDecision，
+// 显式规则命中哪个域名就只覆盖哪个，未命中的视频域名仍走
+// bulk_pin_default），不依赖本函数。
 func (c *Config) hasVideoPin() bool {
-	for _, r := range c.Rules {
-		if r.Server == "" || r.Action == "direct" {
-			continue
-		}
-		for _, probe := range []string{
-			"youtube.com", "www.youtube.com",
-			"googlevideo.com", "rr1---sn.example.googlevideo.com",
-		} {
-			if matchPattern(r.Pattern, probe) {
-				return true
+	groups := [][]string{
+		{"youtube.com", "www.youtube.com"},
+		{"googlevideo.com", "rr1---sn.example.googlevideo.com"},
+	}
+	for _, probes := range groups {
+		covered := false
+		for _, r := range c.Rules {
+			if r.Server == "" || r.Action == "direct" {
+				continue
+			}
+			for _, probe := range probes {
+				if matchPattern(r.Pattern, probe) {
+					covered = true
+				}
 			}
 		}
+		if !covered {
+			return false
+		}
 	}
-	return false
+	return true
 }
 
 // isBulkPinHost bulk_pin_default 覆盖的视频域名。

@@ -2,6 +2,17 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.36 — 2026-12-15 — 外部审计第二轮核实（bulk_pin 逐域名）
+
+- **bulk_pin_default 逐域名兜底确认+回归测试**：显式规则只覆盖
+  命中的域名，未命中的 youtube/googlevideo 域名仍走
+  bulk_pin_default 并带 Bulk 标记（v4.33 起即如此，外部审计
+  描述的是 v4.30 旧顺序）；新增部分指定场景测试，含 Bulk 标记
+  到建流预判（classifyFlowAtOpenBulk）的传递断言。
+- **启动警告按双域名判定**：hasVideoPin 须 youtube 与
+  googlevideo 都被指定规则覆盖才关警告，只指定一个时另一个
+  仍跟当前节点、警告保留。
+
 ## v4.35 — 2026-12-15 — Windows CI 根因修复（WSA errno）
 
 - **negcache errno 判定真修复**：Windows 上 syscall.ECONNREFUSED
