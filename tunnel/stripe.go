@@ -425,7 +425,32 @@ func (p *Pool) stripeCandidatesExcluding(primary *MuxConn, maxAux int, exclude m
 			cleanCount++
 		}
 	}
+	canGrow := !p.closed && p.size < p.maxSize && !p.serverSlowLocked()
 	p.mu.Unlock()
+	// v4.43 修复 B（反向守卫）：混合模式下辅助成员不落到载有
+	// 真实 plain 大流（>=256KiB 且达计数口径）的连接——plain
+	// 流摊开独占连接，条带分片叠上去同样是队头阻塞（集成
+	// 测试实测 JOIN 落到 plain 连接）。无其它候选且池还能扩
+	// 时返回空让 upgradeStripe 扩池；扩无望才回落 plain 连接
+	// 保宽度。hybrid 关闭时行为不变。
+	var plainHeavy map[*MuxConn]bool
+	if p.cfg != nil && p.cfg.hybridEnabled() {
+		plainHeavy = make(map[*MuxConn]bool)
+		for _, mc := range usable {
+			mc.mu.Lock()
+			for _, s := range mc.streams {
+				if s.stripeAux || s.closed.Load() || s.stripePtr.Load() != nil {
+					continue
+				}
+				if s.bytesUp.Load()+s.bytesDown.Load() >= stripeSustainedBytes &&
+					s.countsAsBulk(p.cfg) {
+					plainHeavy[mc] = true
+					break
+				}
+			}
+			mc.mu.Unlock()
+		}
+	}
 	sort.Slice(usable, func(i, j int) bool {
 		bi, bj := usable[i].isBulkConn(), usable[j].isBulkConn()
 		if bi != bj {
@@ -437,23 +462,40 @@ func (p *Pool) stripeCandidatesExcluding(primary *MuxConn, maxAux int, exclude m
 	if p.cfg != nil {
 		reserve = p.cfg.interactiveReserve(p.size)
 	}
-	var out []*MuxConn
-	for _, mc := range usable {
-		if len(out) >= maxAux {
-			break
-		}
-		if !mc.isBulkConn() {
-			// 严格保留交互预留的干净连接（Batch B 保证优先于条带
-			// 宽度）：小池时宁可宽度降为 1/2，也不让交互流落到
-			// bulk 连接。候选不足时 upgradeStripe 会扩池补连接。
-			if cleanCount-1 < reserve {
-				continue
+	selectFrom := func(cands []*MuxConn, cleanLeft int) []*MuxConn {
+		var out []*MuxConn
+		for _, mc := range cands {
+			if len(out) >= maxAux {
+				break
 			}
-			cleanCount--
+			if !mc.isBulkConn() {
+				// 严格保留交互预留的干净连接（Batch B 保证优先于条带
+				// 宽度）：小池时宁可宽度降为 1/2，也不让交互流落到
+				// bulk 连接。候选不足时 upgradeStripe 会扩池补连接。
+				if cleanLeft-1 < reserve {
+					continue
+				}
+				cleanLeft--
+			}
+			out = append(out, mc)
 		}
-		out = append(out, mc)
+		return out
 	}
-	return out
+	if len(plainHeavy) == 0 {
+		return selectFrom(usable, cleanCount)
+	}
+	var preferred, heavy []*MuxConn
+	for _, mc := range usable {
+		if plainHeavy[mc] {
+			heavy = append(heavy, mc)
+		} else {
+			preferred = append(preferred, mc)
+		}
+	}
+	if out := selectFrom(preferred, cleanCount); len(out) > 0 || canGrow {
+		return out
+	}
+	return selectFrom(heavy, cleanCount)
 }
 
 func randomTokenB64() string {
@@ -576,10 +618,12 @@ func (s *Stream) upgradeStripe() {
 		}
 	}
 	if s.closed.Load() {
+		sess.closeAuxBeforeAbort()
 		sess.abortLocal()
 		return
 	}
 	if joined == 0 {
+		sess.closeAuxBeforeAbort()
 		sess.abortLocal()
 		s.stripePtr.Store(nil)
 		fail("all joins failed")
@@ -587,9 +631,11 @@ func (s *Stream) upgradeStripe() {
 	}
 	// v4.42 混合模式 BEGIN 前最后复查：JOIN 期间并发大流涨到
 	// 聚合阈值则放弃升级走普通 mux——BEGIN 未发出，放弃安全
-	// （普通帧字节序未动），辅助占位由 abortLocal 清理、名额
-	// 随会话释放。已 BEGIN 的存量会话不杀，adaptLoop 降宽。
+	// （普通帧字节序未动），辅助占位先发 FrameClose 通知服务
+	// 端回收 pending 会话（v4.43 修复 C）再 abortLocal 清理、
+	// 名额随会话释放。已 BEGIN 的存量会话不杀，adaptLoop 降宽。
 	if cfg != nil && cfg.hybridEnabled() && !s.mc.pool.hybridAllowStripe(s) {
+		sess.closeAuxBeforeAbort()
 		sess.abortLocal()
 		s.stripePtr.Store(nil)
 		s.hybridRecheck.Store(time.Now().Add(hybridPlainRecheck).UnixNano())
@@ -605,6 +651,7 @@ func (s *Stream) upgradeStripe() {
 	s.writeMu.Lock()
 	if s.closed.Load() {
 		s.writeMu.Unlock()
+		sess.closeAuxBeforeAbort()
 		sess.abortLocal()
 		return
 	}
@@ -621,6 +668,7 @@ func (s *Stream) upgradeStripe() {
 		// BEGIN 没发出去（主连接已死）：普通尾巴已随主连接
 		// 丢失，整流失败——此前只 abortLocal 不 fail 流，
 		// Read 挂到 30 分钟空闲超时（僵尸流，v4.32 修）。
+		sess.closeAuxBeforeAbort()
 		sess.abortLocal()
 		s.fail(io.EOF)
 		return
@@ -808,6 +856,32 @@ func (sess *stripeSession) detachMember(mc *MuxConn, connDied bool) {
 		_ = beginSent
 		sess.sendResetAll()
 		sess.stream.fail(io.EOF)
+	}
+}
+
+// closeAuxBeforeAbort BEGIN 发出前放弃升级时，先给每个辅助
+// 占位发 FrameClose 再 abortLocal（v4.43 修复 C）。v4.42 只
+// abortLocal 不发帧：服务端 pending 会话（已 JOIN 的辅助
+// 成员+配额）要等 30s TTL 才回收，期间占成员名额与流配额，
+// 聚合期反复放弃升级时 pending 会话堆积。FrameClose 到服务
+// 端走 closeStream->detachMember，最后一个辅助离开即 abort
+// pending 会话立即回收。同步发（控制帧优先通道，不被 DATA
+// 堵）；连接已死的成员 writeFrame 直接报错忽略。
+func (sess *stripeSession) closeAuxBeforeAbort() {
+	sess.mu.Lock()
+	var aux []*stripeMember
+	for _, m := range sess.members {
+		if m.aux && !m.dead && m.placeholder != nil {
+			aux = append(aux, m)
+		}
+	}
+	sess.mu.Unlock()
+	for _, m := range aux {
+		_ = m.mc.writeFrame(FrameClose, m.id, nil)
+	}
+	if len(aux) > 0 {
+		log.Printf("stripe: upgrade aborted before BEGIN, closed %d aux placeholder(s) host=%s server=%s",
+			len(aux), TargetTag(sess.stream.host, sess.stream.port), sess.stream.mc.serverName)
 	}
 }
 

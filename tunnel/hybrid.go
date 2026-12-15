@@ -14,8 +14,9 @@
 //   - 池内并发大流 >= hybridEnterBulkFlows（3）：聚合模式，
 //     新大流走普通 mux（不条带、无 BBR/pacing 整形，流控全交
 //     内核 TCP，与对照工具同构），落点在池连接间摊开；
-//     存量条带会话不杀，降宽到 hybridAggregateWidth（2）让出
-//     连接，跑完自然结束；
+//     存量条带会话不杀，降宽到 hybridAggregateWidth（4，v4.43
+//     由 2 抬回：真机 fast 崩塌证明降到 2 是放大器，plain 摊开
+//     靠扩池而非挤压存量会话）让出连接，跑完自然结束；
 //   - 并发大流 <= hybridExitBulkFlows（1）且聚合模式已持续
 //     >= hybridMinDwell（5s）：退出聚合，单/双大流照旧条带化
 //     （含 youtube/googlevideo 指定节点池——与测速池互不影响）；
@@ -47,7 +48,12 @@ const (
 	hybridPlainRecheck = 2 * time.Second
 	// hybridAggregateWidth 聚合模式存量条带会话降宽目标：
 	// 不杀会话（字节序/尾部完整），只让出辅助连接给普通流摊开。
-	hybridAggregateWidth = 2
+	// v4.43 修复 D：2 -> 4。2026-12-15 真机 sanfo fast 下行
+	// 59/130Kbps 崩塌中，存量会话被压到宽 2 后重传 37% 仍在
+	// 灌、plain 流又叠到成员连接上，降宽成了放大器；plain
+	// 摊开改由 pick 扩池保证（mux.go），存量会话保宽 4 下限，
+	// 待 plain 摊开真机证实后再议是否收紧。
+	hybridAggregateWidth = 4
 )
 
 // hybridEnabled 混合模式开关（默认开，hybrid_enabled: false 关闭）。
@@ -80,9 +86,26 @@ func hybridDecide(aggregate bool, activeBulk int, now, since time.Time) (bool, b
 	return true, false
 }
 
-// bulkFlowCounts 扫描池内真实大流构成：bulk=预判/已确认大流
-// 总数（不含条带辅助占位），plain=其中未条带化，striped=
-// 已升级/升级中。扫描式计数无注册表泄漏，流结束即自然消失。
+// countsAsBulk 本流是否计入混合模式并发大流数（v4.43 修复 A）：
+// 预判/已确认大流，或已达条带升级触发口径（累计达
+// stripeThresholdBytes，或 256KiB 持续速率 sustainedBulkRate）。
+// v4.42 只认 likelyBulk||bulk（1MiB 分类阈值），而条带触发是
+// 256KiB 持续速率——TUN 路径拨 IP 字面量、域名预判失效时，
+// 前几条流在被计数前就已全部条带化，聚合模式永远等不到第
+// 3 条（真机 fast 崩塌主因之一）。计数口径与触发口径必须
+// 同步：谁有资格升级条带，谁就先占一个聚合名额。
+func (s *Stream) countsAsBulk(cfg *Config) bool {
+	if s.likelyBulk || s.bulk.Load() {
+		return true
+	}
+	total := s.bytesUp.Load() + s.bytesDown.Load()
+	return total >= cfg.stripeThresholdBytes() || s.sustainedBulkRate(total)
+}
+
+// bulkFlowCounts 扫描池内真实大流构成：bulk=大流总数（不含
+// 条带辅助占位，口径见 countsAsBulk），plain=其中未条带化，
+// striped=已升级/升级中。扫描式计数无注册表泄漏，流结束即
+// 自然消失。
 func (p *Pool) bulkFlowCounts() (bulk, plain, striped int) {
 	if p == nil {
 		return 0, 0, 0
@@ -101,7 +124,7 @@ func (p *Pool) bulkFlowCounts() (bulk, plain, striped int) {
 			if s.stripeAux || s.closed.Load() {
 				continue
 			}
-			if !s.likelyBulk && !s.bulk.Load() {
+			if !s.countsAsBulk(p.cfg) {
 				continue
 			}
 			bulk++
@@ -161,8 +184,13 @@ func (p *Pool) hybridAllowStripe(self *Stream) bool {
 		return true
 	}
 	extra := 0
-	if self != nil && !self.likelyBulk && !self.bulk.Load() {
-		extra = 1 // 候选流已达条带触发条件但扫描尚未计入
+	if self != nil && !self.countsAsBulk(p.cfg) {
+		// 候选流已达条带触发条件但扫描尚未计入（如预判大流
+		// 建流瞬间字节为 0 时 countsAsBulk 靠 likelyBulk 已计入，
+		// 这里兜的是触发口径与计数口径的边界竞态）。调用方
+		// self 均已在池流表中，countsAsBulk 为真时扫描已含它，
+		// 不重复计。
+		extra = 1
 	}
 	if p.hybridEvaluate(extra) {
 		p.cfg.ensureFlow().hybridPlainHeld.Add(1)

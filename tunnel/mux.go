@@ -2645,11 +2645,20 @@ func (p *Pool) pickExcluding(exclude map[*MuxConn]bool) *MuxConn {
 //
 // 选中即预留 pendingOpens（中-9），语义与 pick 相同。
 func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
+	return p.pickForClassStack(exclude, class, false)
+}
+
+// pickForClassStack 同 pickForClass；allowStack=false 时，混合
+// 模式下 plain 大流无处摊开（无 roomy 非成员连接、干净连接
+// 只剩交互预留）且池还能扩（size<maxSize、服务端不慢）则
+// 返回 nil 让 DialStream 先扩池再重拾——plain 大流绝不叠到
+// 条带成员连接上（v4.43 修复 B）。allowStack=true 是扩池
+// 失败/达上限后的兜底：非成员连接优先、成员连接最后。
+func (p *Pool) pickForClassStack(exclude map[*MuxConn]bool, class int, allowStack bool) *MuxConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	var usable []*MuxConn
-	cleanCount := 0
 	for _, mc := range p.conns {
 		if mc == nil || mc.isDead() || exclude[mc] {
 			continue
@@ -2664,9 +2673,6 @@ func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
 			continue
 		}
 		usable = append(usable, mc)
-		if !mc.isBulkConn() {
-			cleanCount++
-		}
 	}
 	if len(usable) == 0 {
 		return nil
@@ -2704,29 +2710,14 @@ func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
 	switch {
 	case p.cfg == nil || !p.cfg.FlowAllocationEnabled():
 		best = leastLoad(usable)
-	case class == flowClassBulk:
-		capPerConn := p.cfg.bulkMaxStreamsPerConn()
-		// v4.42 混合模式聚合落点：池内已有 >=2 条真实大流时
-		// 本流即第 3 条起的聚合流，普通 mux 靠连接级并行——
-		// 每连接只放 1 条大流、优先新开 bulk 连接摊开（交互
-		// 预留仍不动），不再按软上限 4 堆同一连接排队头阻塞。
-		// hybrid 关闭时 cap 不变、行为与 v4.41 一致。
-		if p.cfg.hybridEnabled() {
-			realBulk := 0
-			for _, mc := range usable {
-				mc.mu.Lock()
-				for _, s := range mc.streams {
-					if !s.stripeAux && !s.closed.Load() &&
-						(s.likelyBulk || s.bulk.Load()) {
-						realBulk++
-					}
-				}
-				mc.mu.Unlock()
-			}
-			if realBulk >= hybridEnterBulkFlows-1 {
-				capPerConn = 1
-			}
+	case class == flowClassBulk && p.cfg.hybridEnabled():
+		best = p.pickBulkHybridLocked(usable, clean, bulk, leastLoad, allowStack)
+		if best == nil {
+			return nil // 扩池信号（见 pickForClassStack 注释）
 		}
+	case class == flowClassBulk:
+		// hybrid 关闭：v4.41 原逻辑（软上限堆叠、不扩池）。
+		capPerConn := p.cfg.bulkMaxStreamsPerConn()
 		var roomy []*MuxConn
 		for _, mc := range bulk {
 			if int(mc.bulkStreams.Load()) < capPerConn {
@@ -2761,6 +2752,157 @@ func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
 		best.reservePendingOpen()
 	}
 	return best
+}
+
+// pickBulkHybridLocked 混合模式下预判大流落点（v4.43 修复 B，
+// 调用方持 p.mu；返回 nil = 请先扩池，allowStack 时恒非 nil
+// 除非 usable 为空）。
+//
+// v4.42 的 roomy 判定是死代码：聚合期 capPerConn=1，但 roomy
+// 按 mc.bulkStreams（含条带辅助占位 markBulk）<1 筛 bulk
+// 连接——bulk 连接 bulkStreams 恒 >=1，roomy 恒空；干净连接
+// 被辅助占位吃到只剩交互预留后，leastBulk 把 plain 流叠到
+// 条带成员连接上（真机 fast 崩塌：plain 流与条带分片同连接
+// 排队头阻塞、服务端出站队列爆炸）。新口径：
+//   - 每连接真实大流数 effBulk = max(扫描真实大流,
+//     bulkStreams-辅助占位数)：辅助占位不算真实大流，但已
+//     标记的预判/确认大流不因扫描边界漏计；
+//   - 条带成员连接（有辅助占位、或主流已升级条带）不进
+//     roomy、堆叠兜底也排最后；
+//   - 聚合期（已聚合或池内真实大流 >=2，本流即第 3 条起）
+//     cap=1：plain 流独占一条非成员连接；无处摊开且能扩池
+//     先扩池（至 pool_max_size/服务端上限认知），不动交互
+//     预留、不叠成员连接；
+//   - 非聚合期 cap=软上限：roomy 非成员 bulk 连接优先；都满
+//     时干净连接超预留则新开；只剩预留时，非成员 bulk 连接
+//     可超软上限堆叠（旧行为），只有成员连接可叠时才扩池。
+func (p *Pool) pickBulkHybridLocked(usable, clean, bulk []*MuxConn, leastLoad func([]*MuxConn) *MuxConn, allowStack bool) *MuxConn {
+	type connStat struct {
+		effBulk int  // 真实大流数（不含辅助占位）
+		member  bool // 条带成员连接（辅助占位或已升级主流）
+	}
+	stats := make(map[*MuxConn]connStat, len(usable))
+	totalReal := 0
+	for _, mc := range usable {
+		var st connStat
+		aux := 0
+		mc.mu.Lock()
+		for _, s := range mc.streams {
+			if s.closed.Load() {
+				continue
+			}
+			if s.stripeAux {
+				aux++
+				st.member = true
+				continue
+			}
+			if s.stripePtr.Load() != nil {
+				st.member = true
+			}
+			if s.countsAsBulk(p.cfg) {
+				st.effBulk++
+			}
+		}
+		mc.mu.Unlock()
+		if marked := int(mc.bulkStreams.Load()) - aux; marked > st.effBulk {
+			st.effBulk = marked
+		}
+		if st.effBulk < 0 {
+			st.effBulk = 0
+		}
+		totalReal += st.effBulk
+		stats[mc] = st
+	}
+	aggregate := p.hybridAggregate.Load() || totalReal >= hybridEnterBulkFlows-1
+	capPerConn := p.cfg.bulkMaxStreamsPerConn()
+	if aggregate {
+		capPerConn = 1
+	}
+	leastEff := func(cands []*MuxConn) *MuxConn {
+		var best *MuxConn
+		bestB, bestN := -1, -1
+		for _, mc := range cands {
+			b, n := stats[mc].effBulk, mc.loadCount()
+			if best == nil || b < bestB || (b == bestB && n < bestN) {
+				best, bestB, bestN = mc, b, n
+			}
+		}
+		return best
+	}
+	var roomyBulk, nonMemberBulk, memberConns []*MuxConn
+	for _, mc := range bulk {
+		st := stats[mc]
+		if st.member {
+			memberConns = append(memberConns, mc)
+			continue
+		}
+		nonMemberBulk = append(nonMemberBulk, mc)
+		if st.effBulk < capPerConn {
+			roomyBulk = append(roomyBulk, mc)
+		}
+	}
+	// 干净连接里的条带成员（辅助占位未 markBulk 的竞态窗口）
+	// 同样不当摊开落点。
+	var cleanNonMember []*MuxConn
+	for _, mc := range clean {
+		if stats[mc].member {
+			memberConns = append(memberConns, mc)
+		} else {
+			cleanNonMember = append(cleanNonMember, mc)
+		}
+	}
+	canGrow := !p.closed && p.size < p.maxSize && !p.serverSlowLocked()
+	switch {
+	case len(roomyBulk) > 0:
+		return leastEff(roomyBulk)
+	case len(cleanNonMember) > p.cfg.interactiveReserve(p.size):
+		return leastLoad(cleanNonMember) // 新开 bulk 连接摊开，保留交互预留
+	case aggregate && !allowStack && canGrow && len(usable) > 1:
+		return nil // 聚合 plain 流无处摊开：先扩池，不叠不吃预留
+	case !aggregate && len(nonMemberBulk) > 0:
+		return leastEff(nonMemberBulk) // 超软上限堆非成员连接（旧行为）
+	case !allowStack && canGrow && len(usable) > 1 && len(memberConns) > 0:
+		return nil // 只剩成员连接可叠：先扩池
+	case len(nonMemberBulk) > 0:
+		return leastEff(nonMemberBulk)
+	case len(memberConns) > 0:
+		return leastEff(memberConns) // 扩池无望的最后兜底
+	case len(cleanNonMember) > 0:
+		// 无 bulk/成员连接且干净连接只剩预留：硬预留（v4.26），
+		// 扩池信号或兜底落干净连接（单连接池例外同旧逻辑）。
+		if !allowStack && canGrow && len(usable) > 1 {
+			return nil
+		}
+		if !allowStack && len(usable) > 1 &&
+			len(cleanNonMember) <= p.cfg.interactiveReserve(p.size) {
+			return nil
+		}
+		return leastLoad(cleanNonMember)
+	default:
+		return leastLoad(usable)
+	}
+}
+
+// bumpSizeForBulkSpread plain 大流摊开扩池（v4.43 修复 B）：
+// pick 因无非成员落点返回 nil 时，DialStream 调本函数把目标
+// 池大小 +1（至 maxSize，服务端每 IP 上限认知已钳进 maxSize）
+// 再 growOneWait。只在池满员时扩（未满员先补满）；服务端慢
+// 时不扩（堆叠兜底，防扩池风暴打慢节点）。
+func (p *Pool) bumpSizeForBulkSpread() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.size >= p.maxSize || p.serverSlowLocked() {
+		return false
+	}
+	if p.usableCountLocked() < p.size {
+		return false
+	}
+	p.size++
+	if p.cfg != nil {
+		p.cfg.ensureFlow().poolGrewForClean.Add(1)
+	}
+	log.Printf("pool: size -> %d (plain bulk spread, server %s)", p.size, p.serverName())
+	return true
 }
 
 // connClassCounts 返回池内（干净连接数，bulk 连接数）——只数
@@ -3099,6 +3241,11 @@ func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (
 	flowClass := cfg.classifyFlowAtOpenBulk(host, ruleBulk)
 	grewForClean := false
 	cleanGrowAttempts := 0
+	// v4.43 修复 B：plain 大流摊开扩池状态。pick 因无非成员
+	// 落点返回 nil 时先扩池（至 pool_max_size）再重拾；扩池
+	// 失败/达上限/尝试耗尽才 allowStack 堆叠兜底。
+	bulkGrowAttempts := 0
+	bulkAllowStack := false
 	for {
 		// C-1：池已关闭（切节点/断开丢弃旧池）时立即返回，不再紧循环。
 		if pool.isClosed() {
@@ -3141,7 +3288,7 @@ func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (
 			}
 		}
 		// 先看池里有没有可用的复用连接（busy 过的连接本轮跳过，严-1）
-		if mc := pool.pickForClass(triedBusy, flowClass); mc != nil {
+		if mc := pool.pickForClassStack(triedBusy, flowClass, bulkAllowStack); mc != nil {
 			wasBulkConn := mc.isBulkConn()
 			openStart := time.Now()
 			s, err := mc.openStreamClass(host, port, overallDeadline, flowClass)
@@ -3211,6 +3358,30 @@ func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (
 			}
 			// 往下走，看是扩容还是等空位。
 		} else {
+			// v4.43 修复 B：预判大流 pick 返回 nil 且池里有可用
+			// 连接 = 无非成员摊开落点（或硬预留）的扩池信号。
+			// 先扩池一条再重拾（至 pool_max_size）；扩不动
+			// （达上限/服务端慢/拨号失败/尝试耗尽）才置
+			// bulkAllowStack 堆叠兜底，不无限等、不回落 v2。
+			if flowClass == flowClassBulk && !bulkAllowStack {
+				if clean, bulk := pool.connClassCounts(); clean+bulk > 0 {
+					usable, size := pool.poolState()
+					if bulkGrowAttempts < 8 && (usable < size || pool.bumpSizeForBulkSpread()) {
+						bulkGrowAttempts++
+						grew, gerr := pool.growOneWaitDeadline(true, overallDeadline)
+						if gerr == nil && grew {
+							continue // 新连接入池，重拾 pick 摊开
+						}
+						if gerr == nil && bulkGrowAttempts < 8 {
+							// 扩池在途被别人占名额：等它入池再试。
+							time.Sleep(50 * time.Millisecond)
+							continue
+						}
+					}
+					bulkAllowStack = true
+					continue
+				}
+			}
 			// 池里没有可选中连接，但可用连接已满员，说明需求超过容量。
 			if usable, size := pool.poolState(); usable >= size {
 				pool.noteWait()

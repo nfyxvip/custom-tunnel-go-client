@@ -148,13 +148,28 @@ func TestBatchBPickAllocation(t *testing.T) {
 	} else {
 		got.releasePendingOpen()
 	}
-	// 干净连接只剩预留数（2）：预判大流宁可超软上限也不动预留。
+	// 干净连接只剩预留数（2）：hybrid 关闭时预判大流宁可超
+	// 软上限也不动预留（v4.41 旧行为）。
+	// v4.43 修复 B：hybrid 开启时 fullBulk 上已有 4 条真实
+	// 大流（聚合期），新大流无非成员落点且池可扩 -> 返回
+	// nil 扩池信号，不堆叠、不吃预留；allowStack 兜底才堆。
 	p3 := batchBPool(cfg, 8, 16, fullBulk, clean1, clean2)
-	if got := p3.pickForClass(nil, flowClassBulk); got != fullBulk {
-		t.Fatal("bulk should exceed soft cap rather than take reserved clean conns")
+	if got := p3.pickForClass(nil, flowClassBulk); got != nil {
+		t.Fatal("hybrid aggregate bulk with no spread target should signal pool grow (nil)")
+	}
+	if got := p3.pickForClassStack(nil, flowClassBulk, true); got != fullBulk {
+		t.Fatal("allowStack fallback should stack on non-member bulk conn")
 	} else {
 		got.releasePendingOpen()
 	}
+	hybridOff := false
+	cfg.HybridEnabled = &hybridOff
+	if got := p3.pickForClass(nil, flowClassBulk); got != fullBulk {
+		t.Fatal("hybrid off: bulk should exceed soft cap rather than take reserved clean conns")
+	} else {
+		got.releasePendingOpen()
+	}
+	cfg.HybridEnabled = nil
 	// 全是 bulk 连接：交互流选大流最少的那条。
 	b1 := batchBConn(cfg, "sgun", 3, 3)
 	b2 := batchBConn(cfg, "sgun", 1, 1)

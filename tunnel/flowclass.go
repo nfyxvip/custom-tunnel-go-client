@@ -428,6 +428,17 @@ func (c *Config) classifyFlowAtOpenBulk(host string, ruleBulk bool) int {
 	return flowClassInteractive
 }
 
+// BulkHintForHost 导出预判大流判定（v4.43 修复 A）：TUN 路径
+// 拨 IP 字面量时域名后缀/同 host 历史预判全部失效（fast.com
+// 流被当交互流、混合模式计数迟到），安卓 netstack 用 DNS
+// 反查到的域名调本函数，把 likelyBulk 标记带进
+// DialStreamViaBulk——拨号仍走 IP（不重解析、CDN 边缘不变），
+// 只借域名的分类。命中口径与 classifyFlowAtOpenBulk 一致
+// （大流域名后缀表 + 近期已确认大流 host 缓存）。
+func (c *Config) BulkHintForHost(host string) bool {
+	return c.classifyFlowAtOpenBulk(host, false) == flowClassBulk
+}
+
 // noteBulkHost 记录某 host 产生过已确认大流（后续同 host 流预判大流）。
 func (c *Config) noteBulkHost(host string) {
 	h := NormalizeTargetHost(host)
