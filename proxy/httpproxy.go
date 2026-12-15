@@ -22,6 +22,10 @@ import (
 	"tunnel-client/tunnel"
 )
 
+// dialStreamViaBulk 隧道建流入口（变量供测试断言 Bulk 标记
+// 从路由决策传到建流；生产即 tunnel.DialStreamViaBulk）。
+var dialStreamViaBulk = tunnel.DialStreamViaBulk
+
 // ServeHTTPProxy 在 addr 上监听 HTTP 代理（accept 退避与 handler
 // panic 恢复见 proxy/accept.go，中-22）。
 func ServeHTTPProxy(cfg *tunnel.Config, addr string) error {
@@ -317,7 +321,7 @@ func dialByRoute(cfg *tunnel.Config, host string, port int, timeout time.Duratio
 		c, err := cfg.DialDirect(host, port, timeout)
 		return c, dec.Action, "direct", err
 	}
-	tun, err := tunnel.DialStreamViaBulk(cfg, dec.Server, host, port, dec.Bulk)
+	tun, err := dialStreamViaBulk(cfg, dec.Server, host, port, dec.Bulk)
 	if err != nil {
 		return nil, dec.Action, routeLabel(dec, nil), err
 	}

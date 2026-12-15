@@ -260,7 +260,7 @@ type Config struct {
 	StripeBBREnabled *bool `yaml:"stripe_bbr_enabled"`
 	// StripePacingEnabled 条带分片 pacing（v4.27，默认开）：令牌桶
 	// 按 1.15×BtlBw 整形上行分片发送（下行由服务端同开关整形），
-	// 突发额度 128KiB。false 只关整形、保留 BBR cap。
+	// 突发额度 256KiB（bbrBurstBytes）。false 只关整形、保留 BBR cap。
 	StripePacingEnabled *bool `yaml:"stripe_pacing_enabled"`
 	// StripeBBRCapGain 聚合 inflight 上限系数（v4.29 共享估计器）：
 	// 聚合 cap = gain × 聚合 BDP，默认 1.5，范围 1.0-2.5。

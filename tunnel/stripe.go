@@ -477,30 +477,9 @@ func (s *Stream) upgradeStripe() {
 	// （abortLocal 释放），其余路径 defer 释放，恰好一次。
 	slotHold := &stripeSlotHold{pool: s.mc.pool, probe: probe, bypass: bypass}
 	defer slotHold.releaseIfHeld()
-	width := cfg.stripeWidth()
-	maxW := cfg.stripeMaxWidth()
-	if probe {
-		// 熔断探针：窄宽度试探，干净才恢复正常宽度。
-		if width > stripeProbeWidth {
-			width = stripeProbeWidth
-		}
-		maxW = stripeProbeWidth
-	}
-	if bypass {
-		// v4.30 熔断旁路：预判大流窄宽 2，不扩宽。
-		width, maxW = 2, 2
-	}
-	if s.mc.stripeMaxWidth > 0 {
-		if width > s.mc.stripeMaxWidth {
-			width = s.mc.stripeMaxWidth
-		}
-		if maxW > s.mc.stripeMaxWidth {
-			maxW = s.mc.stripeMaxWidth
-		}
-	}
-	if maxW < width {
-		maxW = width
-	}
+	// 探针/旁路/服务端上限的宽度钳制见 stripeSlotWidth
+	// （旁路窄宽 2 不扩宽，v4.30）。
+	width, maxW := stripeSlotWidth(cfg, probe, bypass, s.mc.stripeMaxWidth)
 	// v4.25 快速 BEGIN：有至少 1 条辅助就立即升级，不等满初始
 	// 宽度（旧行为冷池最多等 3 秒，前段全程单连接）；缺的成员
 	// 由自适应扩宽在后台补。零候选时才短等扩池（上限 1 秒）。
@@ -1533,6 +1512,48 @@ func adaptGrowDecision(reorderBytes, deliveryBytes, downCapEst int64, rising boo
 	return want, reason, false
 }
 
+// downCapEstimate adaptLoop 扩宽 BDP 门的下行 cap 估计：
+// 到达速率 × RTprop × capGain，钳 [bbrMinCapBytes, downWin]。
+func downCapEstimate(bw float64, rtprop time.Duration, capGain float64, downWin int64) int64 {
+	est := int64(bw * rtprop.Seconds() * capGain)
+	if est < bbrMinCapBytes {
+		est = bbrMinCapBytes
+	}
+	if est > downWin {
+		est = downWin
+	}
+	return est
+}
+
+// stripeSlotWidth 按名额类型定会话初始/最大宽度：探针钳
+// stripeProbeWidth，熔断旁路窄宽 2 且不扩宽（v4.30），再受
+// 服务端 grant 上限钳制（serverMax<=0 表示未知/不限）。
+func stripeSlotWidth(cfg *Config, probe, bypass bool, serverMax int) (width, maxW int) {
+	width = cfg.stripeWidth()
+	maxW = cfg.stripeMaxWidth()
+	if probe {
+		if width > stripeProbeWidth {
+			width = stripeProbeWidth
+		}
+		maxW = stripeProbeWidth
+	}
+	if bypass {
+		width, maxW = 2, 2
+	}
+	if serverMax > 0 {
+		if width > serverMax {
+			width = serverMax
+		}
+		if maxW > serverMax {
+			maxW = serverMax
+		}
+	}
+	if maxW < width {
+		maxW = width
+	}
+	return width, maxW
+}
+
 // adaptLoop 自适应宽度监控（v4.25）：初始宽度起步，每 500ms
 // 采样。扩宽条件（任一）：本周期有条带重传、乱序缓冲堆积
 // （成员间速率差/丢包）、下行队列压力过半、或速率仍在爬升
@@ -1568,13 +1589,11 @@ func (sess *stripeSession) adaptLoop() {
 		if rtprop <= 0 {
 			rtprop = 100 * time.Millisecond
 		}
-		downCapEst := int64(sess.downArrival.bw * rtprop.Seconds() * bbrCapGain)
-		if downCapEst < bbrMinCapBytes {
-			downCapEst = bbrMinCapBytes
-		}
-		if downCapEst > sess.downWin {
-			downCapEst = sess.downWin
-		}
+		// v4.37：cap 系数用配置 stripe_bbr_cap_gain（此前写死
+		// 默认 1.5，改配置时 adaptLoop 的 BDP 门与 BBR cap 口径
+		// 不一致）。cfgOrNil 为 nil 时 stripeBBRCapGain 回默认。
+		downCapEst := downCapEstimate(sess.downArrival.bw, rtprop,
+			s.mc.cfgOrNil().stripeBBRCapGain(), sess.downWin)
 		bbrOn := sess.bbrOn
 		sess.mu.Unlock()
 		if closed {

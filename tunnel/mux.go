@@ -3012,6 +3012,9 @@ func (c *Config) fallbackOrder(preferred string, includePreferred bool) []*Serve
 		add(pref)
 	}
 	for _, srv := range snapshot {
+		if !includePreferred && srv.Name == preferred {
+			continue // 刚失败的指定节点不在原位重试，末尾兜底（见下）
+		}
 		add(srv)
 	}
 	if !includePreferred {

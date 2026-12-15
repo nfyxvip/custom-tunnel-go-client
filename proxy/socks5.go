@@ -135,7 +135,7 @@ func handleSOCKS5(cfg *tunnel.Config, c net.Conn) {
 		target = fc
 		route = "direct"
 	} else {
-		tun, err := tunnel.DialStreamViaBulk(cfg, dec.Server, host, port, dec.Bulk)
+		tun, err := dialStreamViaBulk(cfg, dec.Server, host, port, dec.Bulk)
 		tunnel.NoteDialResult(route, err == nil)
 		if err != nil {
 			log.Printf("[socks] %s proxy failed: %s", tunnel.TargetTag(host, port), tunnel.DialErrorCategory(err))
