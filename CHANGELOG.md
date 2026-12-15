@@ -2,6 +2,28 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.38 — 2026-12-15 — 多会话聚合吞吐固定点修复（配服务端 v2.10.12）
+
+- **根因**：多条带会话共享 BBR 估计时探宽只在单会话开启、
+  带宽边界采样被信用大跳 bound 住、Startup 过早退出、
+  RTprop 被重传覆盖的 lastSentAt 中毒，聚合锁死低估固定点。
+- **BBR 修复（与服务端同源）**：探宽轮 2/8 周期、多会话
+  cap ×1.15（单会话 ×1.3）、探宽轮 pacing 1.25；
+  Δdelivered/Δt 采样入 max 滤波（物理上限钳制、单样本
+  至多翻倍）；Startup 退出门槛 max(1MiB, 3×BDP)；
+  firstSentAt 采样边界防 RTprop 中毒；陈旧会话过期不占份额。
+- **WINDOW 信用批 32KiB→16KiB**：信用回告更细，服务端
+  BBR 交付采样粒度更小、等信用停顿更短。
+- **接收投递门 16→32 帧**：窗口外缓冲上限放宽，减少
+  deliveryLoop 背压误伤聚合吞吐。
+- **扩宽阈值放宽**：交付积压抑制门 256KiB→512KiB、rising
+  判定交付上限同步 512KiB；adaptLoop 扩宽速率门
+  1MiB/s→512KiB/s、每成员 rising 门 1MiB/s→256KiB/s，
+  高 RTT 路径更早扩到合适宽度。
+- **回归测试**：bbr_fixpoint_test.go（多会话探宽 +
+  Δdelivered 采样）；batch2 仿真阈值随新门更新。
+  协议/配置不变，cap gain 仍 1.5。
+
 ## v4.37 — 2026-12-15 — 审计第三轮核实小缺口（配服务端 v2.10.11）
 
 - **adaptLoop cap 系数口径**：扩宽 BDP 门的 downCapEst 改用

@@ -131,16 +131,18 @@ type bbrEstimator struct {
 	start   time.Time
 	shared  *bbrShared
 
-	delivered    int64 // 已观察到的累计交付（信用绝对量）
-	lastSampleAt time.Time
-	startup      bool // 本会话是否还在 Startup（与共享状态同步展示）
-	samples      []bbrBwSample
-	bw           float64 // 本会话交付速率 max 滤波 bytes/s，0=未知
-	rtprop       time.Duration
-	rtpropAt     time.Time
-	capBytes     int64
-	paceRate     float64 // 聚合 pacing 速率（展示/测试用）
-	inflight     int64   // 本会话已发送未交付近似量（份额借用计算）
+	delivered       int64 // 已观察到的累计交付（信用绝对量）
+	prevDelivered   int64 // 上次信用推进量（Δdelivered/Δt 采样）
+	prevDeliveredAt time.Time
+	lastSampleAt    time.Time
+	startup         bool // 本会话是否还在 Startup（与共享状态同步展示）
+	samples         []bbrBwSample
+	bw              float64 // 本会话交付速率 max 滤波 bytes/s，0=未知
+	rtprop          time.Duration
+	rtpropAt        time.Time
+	capBytes        int64
+	paceRate        float64 // 聚合 pacing 速率（展示/测试用）
+	inflight        int64   // 本会话已发送未交付近似量（份额借用计算）
 	// lastProgress 最近一次交付推进时刻（停滞看门狗/活跃判定）。
 	lastProgress time.Time
 	closed       bool
@@ -193,6 +195,31 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 		return
 	}
 	delta := delivered - e.delivered
+	// Δdelivered/Δt 采样（2026-12-15 聚合固定点修复）：边界
+	// 采样在信用大跳（乱序缺口释放/WINDOW 合并）时被
+	// (cap-D)/RTprop  bound 住，估计无法增长、多会话又无探宽，
+	// 聚合锁死在低估值（sanfo 实测 23 vs 简单 mux 96 Mbps）。
+	// 信用推进速率本身是交付速率的直接观测，与边界采样取
+	// max 滤波后者。
+	if !e.prevDeliveredAt.IsZero() {
+		if dt := now.Sub(e.prevDeliveredAt); dt >= 20*time.Millisecond && delta > 0 {
+			rate := float64(delta) / dt.Seconds()
+			// 物理上限：交付突发不能超过在途量/RTprop 量级，
+			// 防缺口释放的信用跳变把估计打爆、cap 顶窗排队。
+			if e.rtprop > 0 {
+				if maxRate := float64(delta+inflight) / e.rtprop.Seconds(); rate > maxRate {
+					rate = maxRate
+				}
+			}
+			if e.bw > 0 && rate > 2*e.bw {
+				rate = 2 * e.bw // 单样本至多翻倍，防突发打爆
+			}
+			e.samples = append(e.samples, bbrBwSample{at: now, rate: rate})
+			e.pruneSamples(now)
+		}
+	}
+	e.prevDelivered = delivered
+	e.prevDeliveredAt = now
 	e.delivered = delivered
 	e.lastProgress = now
 	e.inflight = inflight
@@ -201,7 +228,7 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 			rate := float64(delivered-boundaryDeliveredAtSend) / interval.Seconds()
 			// 物理上限 inflight/RTprop 兜底钳制。
 			if e.rtprop > 0 && inflight > 0 {
-				if maxRate := float64(inflight) / e.rtprop.Seconds(); rate > maxRate {
+				if maxRate := float64(inflight+delta) / e.rtprop.Seconds(); rate > maxRate {
 					rate = maxRate
 				}
 			}
@@ -222,10 +249,21 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 // RTprop 检查一次，聚合 bw 增长 <25% 连续 3 轮即退出 Startup。
 // 调用方持 shared.mu。
 func (s *bbrShared) checkStartupExitLocked(now time.Time) {
-	if !s.startup || s.aggDelivered < 1<<20 {
+	if !s.startup {
 		return
 	}
 	aggBw, rtprop, _ := s.aggregateLocked(now)
+	// 退出门槛随 BDP 缩放：1MiB 在 240ms/96Mbps 下不足半个
+	// BDP，720ms 平台就退出会把 cap 砍到低估 BDP 上锁死。
+	need := int64(1 << 20)
+	if aggBw > 0 && rtprop > 0 {
+		if b := int64(3 * aggBw * rtprop.Seconds()); b > need {
+			need = b
+		}
+	}
+	if s.aggDelivered < need {
+		return
+	}
 	if aggBw <= 0 {
 		return
 	}
@@ -309,8 +347,8 @@ func (s *bbrShared) aggregateLocked(now time.Time) (aggBw float64, rtprop time.D
 		if !m.enabled || m.closed {
 			continue
 		}
-		if now.Sub(m.lastProgress) > bbrActiveWindow && m.inflight <= 0 {
-			continue // 停滞/空闲会话不占聚合份额
+		if now.Sub(m.lastProgress) > bbrActiveWindow {
+			continue // 停滞/空闲会话不占聚合份额（陈旧 inflight 不保活）
 		}
 		active++
 		aggBw += m.bw
@@ -354,8 +392,14 @@ func (s *bbrShared) aggCapLocked(now time.Time) (aggCap int64, aggBw float64, ac
 		// 补满管道、其余轮回 1.5 排队，平均 gain≈1.72。多会话
 		// 时他人流量已补满，不探宽（只剩排队）。
 		factor := 1.0
-		if s.probe && active == 1 && int64(now.UnixNano()/int64(rtprop))%8 < 4 {
-			factor = 1.3
+		if s.probe && int64(now.UnixNano()/int64(rtprop))%8 < 2 {
+			// 多会话探宽幅度收窄：仿真中 1.3 在已饱和多流
+			// 场景只加排队；1.15 足够打破固定点（增长因子
+			// 每轮 >1），单会话保持 1.3。
+			factor = 1.15
+			if active == 1 {
+				factor = 1.3
+			}
 		}
 		aggCap = int64(aggBw * rtprop.Seconds() * s.capGain * factor)
 	} else {
@@ -393,6 +437,12 @@ func (e *bbrEstimator) recomputeLocked(now time.Time) {
 		gain := s.pacingGain
 		if s.startup {
 			gain = 2.89
+		} else if s.probe {
+			// 探宽轮 pacing 同步放宽，否则 cap 探宽被 pacing
+			// 1.15×低估 bw 钳住、探不出新带宽。
+			if _, rt, _ := s.aggregateLocked(now); rt > 0 && int64(now.UnixNano()/int64(rt))%8 < 2 {
+				gain = 1.25
+			}
 		}
 		e.paceRate = aggBw * gain
 	} else {
@@ -414,7 +464,7 @@ func (e *bbrEstimator) recomputeLocked(now time.Time) {
 		if !m.enabled || m.closed {
 			continue
 		}
-		if now.Sub(m.lastProgress) > bbrActiveWindow && m.inflight <= 0 && m != e {
+		if now.Sub(m.lastProgress) > bbrActiveWindow && m != e {
 			continue
 		}
 		w := m.bw

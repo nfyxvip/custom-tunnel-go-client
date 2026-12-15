@@ -113,14 +113,14 @@ const (
 	stripeGapNackMax   = 1200 * time.Millisecond
 	// v4.27：信用批处理 128KiB→32KiB，BBR 交付速率/RTT 采样
 	// 更细，服务端等信用的粒度也更小（WINDOW 帧小、控制优先）。
-	stripeWindowUpdateBytes = 32 << 10
+	stripeWindowUpdateBytes = 16 << 10
 	// stripeWindowResendInterval WINDOW 信用周期重发间隔
 	// （v4.32，见 tickLocked）。
 	stripeWindowResendInterval = time.Second
 	stripeCloseDrainTimeout    = 10 * time.Second
 	// stripeRecvGateFrames deliveryLoop 投递深度门（v4.27，见
 	// deliveryLoop 注释）：16 帧约 256KB 窗口外缓冲上限。
-	stripeRecvGateFrames = 16
+	stripeRecvGateFrames = 32
 	// stripeMaxBufferedShards 下行重组缓冲条目上限（v4.31
 	// 审计 M5）：字节上限挡不住小分片——4MiB 窗口塞 1 字节
 	// 分片可达数百万 map 条目。服务端分片 16000B、窗口内
@@ -148,7 +148,8 @@ type cliShard struct {
 	body            []byte // 含序号头的完整帧体，发送零拷贝
 	assigned        []*stripeMember
 	lastRequeue     time.Time
-	lastSentAt      time.Time // v4.27：最近发送时刻（ack RTT 样本）
+	lastSentAt      time.Time // 最近发送时刻（年龄门）
+	firstSentAt     time.Time // 首发时刻（RTT/BBR 边界采样，重传不覆盖防 RTprop 中毒）
 	deliveredAtSend int64     // v4.27：首发时已交付量（BBR 交付速率采样）
 }
 
@@ -1164,8 +1165,8 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 					}
 					am.ackedAccum += share
 				}
-				if sh.lastSentAt.After(lastSent) {
-					lastSent = sh.lastSentAt
+				if sh.firstSentAt.After(lastSent) {
+					lastSent = sh.firstSentAt
 					boundaryDeliveredAtSend = sh.deliveredAtSend
 				}
 				delete(sess.upUnacked, seq)
@@ -1290,6 +1291,7 @@ func (sess *stripeSession) memberSender(m *stripeMember) {
 		shard.assigned = append(shard.assigned, m)
 		if shard.lastSentAt.IsZero() {
 			shard.deliveredAtSend = sess.upDelivered
+			shard.firstSentAt = time.Now()
 		}
 		shard.lastSentAt = time.Now()
 		paceWait := sess.upEst.paceWait(len(shard.data), shard.lastSentAt)
@@ -1492,12 +1494,12 @@ func (sess *stripeSession) downDrained() bool {
 //
 // 返回 (wantGrow, reason, suppressed)。
 func adaptGrowDecision(reorderBytes, deliveryBytes, downCapEst int64, rising bool, retxRate float64) (bool, string, bool) {
-	if deliveryBytes > 256<<10 && deliveryBytes > reorderBytes {
+	if deliveryBytes > 512<<10 && deliveryBytes > reorderBytes {
 		return false, "", true
 	}
 	gap := reorderBytes > 256<<10
 	pressure := downCapEst > 0 && reorderBytes*2 > downCapEst
-	rise := rising && deliveryBytes < 256<<10
+	rise := rising && deliveryBytes < 512<<10
 	want := (gap || pressure || rise) && retxRate < 0.05
 	if !gap && downCapEst > 0 && reorderBytes*2 < downCapEst && !rise {
 		want = false
@@ -1647,9 +1649,9 @@ func (sess *stripeSession) adaptLoop() {
 		} else {
 			sess.adaptDeliveryRounds = 0
 		}
-		if alive < sess.maxW && rate >= 1<<20 {
+		if alive < sess.maxW && rate >= 512<<10 {
 			perMember := rate / float64(alive)
-			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 1<<20
+			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 256<<10
 			capEst := downCapEst
 			if !bbrOn {
 				capEst = sess.downWin

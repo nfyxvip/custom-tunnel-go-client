@@ -125,7 +125,7 @@ func TestBatch2SlowAppReaderSim(t *testing.T) {
 	if !want {
 		t.Fatal("rising with low delivery should grow")
 	}
-	want, _, suppressed = adaptGrowDecision(0, 512<<10, 1<<20, true, 0)
+	want, _, suppressed = adaptGrowDecision(0, 768<<10, 1<<20, true, 0)
 	if want || !suppressed {
 		t.Fatalf("rising with delivery backlog want=%v suppressed=%v", want, suppressed)
 	}
