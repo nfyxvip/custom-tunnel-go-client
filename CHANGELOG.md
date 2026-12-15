@@ -2,6 +2,20 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.41 — 2026-12-15 — 阻尼修正（配服务端 v2.10.15）
+
+- **背景**：同服务端 v2.10.15——v4.40/v2.10.14 阻尼真机 DL
+  塌到 1.7-2.1Mbps（delivFloor ratchet + bwPeak 线性归零 +
+  drain 永久重触发），已回滚 v2.10.13。
+- **BBR 修正（与服务端同源）**：floor 首片>半窗丢弃、下降
+  0.85/0.15 慢跟随（上升保 1.6×钳+半混合）；bwPeak 指数
+  衰减 0.85^(elapsed/rtprop)；rtprop 钳 1.5×min+50ms、
+  min 过期慢升 +10%+5ms、stale 重置清 min；underEst 探宽
+  3/8 轮、因子 1.22、pacing 1.5、探宽轮 cap 下限 384KiB；
+  drain 触发 2×rtprop+250ms、时长 rtprop/2、因子 0.9、
+  冷却不重触发。cap gain 维持 1.5；协议/配置不变。
+- trap3/poison100 回归测试入 tunnel/bbr_cluster_test.go。
+
 ## v4.40 — 2026-12-15 — 稳定性阻尼（配服务端 v2.10.14）
 
 - **背景**：同服务端 v2.10.14——sanfo 两轮 DL22/loaded502

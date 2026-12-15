@@ -29,6 +29,7 @@
 package tunnel
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -260,10 +261,21 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 	}
 	sh.delivWinBytes += delta
 	if dt := now.Sub(sh.delivWinAt); dt >= 200*time.Millisecond && sh.delivWinBytes > sh.delivWinFirst {
+		if sh.delivWinFirst*2 > sh.delivWinBytes && sh.delivFloor > 0 {
+			// 首片占窗大半（HOL trickle 窗）：raw=(bytes-first)/dt
+			// 是扣除假象而非真实交付速率，丢弃该窗保 floor。
+			// v2.10.14 实锤：此类窗把 floor ratchet 塌到
+			// 1.3-4.6Mbps，cap 下限 256KiB 固定点 ~1.7Mbps。
+			sh.delivWinBytes, sh.delivWinFirst = 0, 0
+			sh.delivWinAt = time.Time{}
+			goto floorDone
+		}
 		rawFloor := float64(sh.delivWinBytes-sh.delivWinFirst) / dt.Seconds()
 		// 下限平滑：缺口释放的簇交付会在 200ms 窗内把原始
 		// 下限冲到路径数倍，floor 直接当 aggBw 会过冲排队。
-		// 上升每窗至多 1.6 倍并与旧值各半混合，下降跟随更快。
+		// 上升每窗至多 1.6 倍并与旧值各半混合；下降慢跟随
+		// 0.85/0.15——trickle 窗 raw 是信用节律非路径速率，
+		// 原 0.3/0.7 快速跟随即 ratchet 塌陷（v2.10.15 修正）。
 		if sh.delivFloor > 0 && now.Sub(sh.delivFloorAt) < 2*time.Second {
 			if rawFloor > sh.delivFloor {
 				if cap := sh.delivFloor * 1.6; rawFloor > cap {
@@ -271,7 +283,7 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 				}
 				sh.delivFloor = 0.5*sh.delivFloor + 0.5*rawFloor
 			} else {
-				sh.delivFloor = 0.3*sh.delivFloor + 0.7*rawFloor
+				sh.delivFloor = 0.85*sh.delivFloor + 0.15*rawFloor
 			}
 		} else {
 			sh.delivFloor = rawFloor
@@ -280,6 +292,7 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 		sh.delivWinBytes, sh.delivWinFirst = 0, 0
 		sh.delivWinAt = time.Time{}
 	}
+floorDone:
 	e.prevDelivered = delivered
 	e.prevDeliveredAt = now
 	e.delivered = delivered
@@ -365,8 +378,12 @@ func (e *bbrEstimator) onRTT(rtt time.Duration, now time.Time) {
 	e.shared.mu.Lock()
 	defer e.shared.mu.Unlock()
 	// 排队延迟检测：样本远超 rtprop 说明队列已深，短暂 drain。
-	if e.rtprop > 0 && rtt > 2*e.rtprop+150*time.Millisecond {
-		e.shared.drainUntil = now.Add(e.rtprop)
+	// 触发 2×rtprop+250ms、时长 rtprop/2、冷却期内不重触发
+	// （v2.10.14 trap 场景 drain 占用 0.79-0.83 永久重触发，
+	// cap×0.85 常驻压制；修正后占用与幅度都减半以上）。
+	if e.rtprop > 0 && rtt > 2*e.rtprop+250*time.Millisecond &&
+		now.After(e.shared.drainUntil.Add(e.rtprop)) {
+		e.shared.drainUntil = now.Add(e.rtprop / 2)
 	}
 	switch {
 	case e.rtprop == 0 || rtt < e.rtprop:
@@ -436,8 +453,17 @@ func (s *bbrShared) aggregateLocked(now time.Time) (aggBw float64, rtprop time.D
 	// 上限 = 1.5×min+50ms。排队样本把 rtprop 抬到 726ms
 	// （真机）时 cap=aggBw×rtprop×1.5 自我放大排队。
 	if rtprop > 0 {
-		if s.rtpropMin == 0 || rtprop < s.rtpropMin || now.Sub(s.rtpropMinAt) > 30*time.Second {
+		switch {
+		case s.rtpropMin == 0 || rtprop < s.rtpropMin:
 			s.rtpropMin, s.rtpropMinAt = rtprop, now
+		case now.Sub(s.rtpropMinAt) > 30*time.Second:
+			// 过期慢升 +10%+5ms/周期，不跳到当前（多半带排队）
+			// rtprop，否则钳制上限一步放开、cap 正反馈。
+			s.rtpropMin += s.rtpropMin/10 + 5*time.Millisecond
+			if s.rtpropMin > rtprop {
+				s.rtpropMin = rtprop
+			}
+			s.rtpropMinAt = now
 		}
 		if cap := s.rtpropMin*3/2 + 50*time.Millisecond; rtprop > cap {
 			rtprop = cap
@@ -452,13 +478,12 @@ func (s *bbrShared) aggregateLocked(now time.Time) (aggBw float64, rtprop time.D
 		s.bwPeakAt = now
 	} else if s.bwPeak > aggBw {
 		// 峰值记忆衰减：旧实现整窗持有峰值，冲高后 cap/pacing
-		// 数秒不回落（loaded 1.2s）；每 RTprop 衰减 15%。
+		// 数秒不回落（loaded 1.2s）。指数衰减 0.85^(elapsed/
+		// rtprop)：v2.10.14 线性衰减 6.67 RTprop 归零，把
+		// floor 塌陷时唯一的桥也拆了；指数尾巴保留桥接。
 		decay := 1.0
 		if rtprop > 0 {
-			decay -= 0.15 * float64(now.Sub(s.bwPeakAt)) / float64(rtprop)
-		}
-		if decay < 0 {
-			decay = 0
+			decay = math.Pow(0.85, float64(now.Sub(s.bwPeakAt))/float64(rtprop))
 		}
 		if v := s.bwPeak * decay; v > aggBw {
 			aggBw = v
@@ -473,7 +498,10 @@ func (s *bbrShared) probeRoundLocked(now time.Time, rtprop time.Duration) bool {
 	if rtprop <= 0 {
 		return false
 	}
-	rounds := int64(2) // underEst 也不再加轮：强探是震荡源之一
+	rounds := int64(2)
+	if s.underEst {
+		rounds = 3 // 确证低估 3/8 轮探宽（v2.10.14 收窄到 2 轮探不出固定点）
+	}
 	return int64(now.UnixNano()/int64(rtprop))%8 < rounds
 }
 
@@ -511,14 +539,14 @@ func (s *bbrShared) aggCapLocked(now time.Time) (aggCap int64, aggBw float64, ac
 			if s.underEst {
 				// 确证低估才加强探宽；饱和路径强探只加队列
 				// （仿真 multiflow probe p50 变差实锤）。
-				factor = 1.18
+				factor = 1.22
 				if active == 1 {
 					factor = 1.3
 				}
 			}
 		}
 		if now.Before(s.drainUntil) {
-			factor *= 0.85 // 排队过深：本轮收 cap 排空
+			factor *= 0.9 // 排队过深：本轮收 cap 排空
 		}
 		aggCap = int64(aggBw * rtprop.Seconds() * s.capGain * factor)
 	} else {
@@ -533,6 +561,12 @@ func (s *bbrShared) aggCapLocked(now time.Time) (aggCap int64, aggBw float64, ac
 	}
 	if aggCap < bbrMinCapBytes {
 		aggCap = bbrMinCapBytes
+		if s.underEst && rtprop > 0 && s.probeRoundLocked(now, rtprop) {
+			// 低估探宽轮聚合 cap 下限 256→384KiB：256KiB 在
+			// 250ms 路径即 ~8Mbps 固定点天花板，探宽轮抬高
+			// 下限让交付样本能证明更高带宽（cap gain 仍 1.5）。
+			aggCap = bbrMinCapBytes * 3 / 2
+		}
 	}
 	return aggCap, aggBw, active
 }
@@ -566,7 +600,7 @@ func (e *bbrEstimator) recomputeLocked(now time.Time) {
 				// loaded 不重演 pacing-off 的 ~980ms。
 				gain = 1.25
 				if s.underEst {
-					gain = 1.35 // 原 1.6 过冲：真机 loaded 1.2s
+					gain = 1.5 // v2.10.14 的 1.35 探不出低估固定点；1.6 过冲，取 1.5
 				}
 			}
 		}
@@ -777,6 +811,7 @@ func (s *bbrShared) resetAggIfStaleLocked(now time.Time) bool {
 	s.lastPace = now
 	s.delivWinBytes, s.delivWinFirst, s.delivFloor = 0, 0, 0
 	s.drainUntil = time.Time{}
+	s.rtpropMin, s.rtpropMinAt = 0, time.Time{} // 毒化/过期 min 不跨重置残留
 	s.delivWinAt, s.delivFloorAt = time.Time{}, time.Time{}
 	s.lastProgress = now // 下一轮停滞 3 秒后再重置，不忙转
 	return true

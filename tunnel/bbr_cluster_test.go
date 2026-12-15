@@ -134,3 +134,142 @@ func TestStripeRetxGateAndWidthCap(t *testing.T) {
 		}
 	}
 }
+
+// v2.10.14 阻尼回归 trap3（HOL trickle 信用，3s 周期）：首片占窗
+// 大半的 trickle 窗 raw=(bytes-first)/dt 是扣除假象，旧不对称平滑
+// （升 max1.3x/窗、降 0.3/0.7）把 delivFloor ratchet 塌到
+// 1.3-4.6Mbps，cap 下限 256KiB 固定点 ~1.7Mbps（真机 DL1.7-2.1）。
+// 修正：此类窗丢弃保 floor；合法低窗下降慢跟随 0.85/0.15。
+func TestBBRFloorTrap3TrickleRatchet(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	shared := newBBRShared(1.5, base)
+	e := newBBREstimatorIn(shared, true, true, 4<<20, base)
+	e.rtprop = 250 * time.Millisecond
+	shared.startup = false
+	// 建立 floor ~9.6MB/s（78Mbps 路径量级）。
+	var d int64 = 100 << 10
+	e.onDelivered(d, base, time.Time{}, 0, 1<<20)
+	d += 2400 << 10
+	e.onDelivered(d, base.Add(250*time.Millisecond), time.Time{}, 0, 1<<20)
+	floor0 := shared.delivFloor
+	if floor0 < 8e6 {
+		t.Fatalf("initial floor=%.0f want ~9.6MB/s", floor0)
+	}
+	// 8 个 trickle 窗：首片 128KiB、窗尾只多 16KiB（首片 > 半窗）。
+	now := base.Add(250 * time.Millisecond)
+	for i := 0; i < 8; i++ {
+		now = now.Add(10 * time.Millisecond)
+		d += 128 << 10
+		e.onDelivered(d, now, time.Time{}, 0, 1<<20)
+		now = now.Add(210 * time.Millisecond)
+		d += 16 << 10
+		e.onDelivered(d, now, time.Time{}, 0, 1<<20)
+	}
+	if shared.delivFloor < floor0*0.9 {
+		t.Fatalf("trap3 floor collapsed %.0f -> %.0f, want retained >=90%%",
+			floor0, shared.delivFloor)
+	}
+	// 合法低窗（首片小）下降慢跟随：一窗至多掉 ~15%，旧 0.3/0.7
+	// 一窗掉 ~65%。
+	now = now.Add(10 * time.Millisecond)
+	d += 16 << 10
+	e.onDelivered(d, now, time.Time{}, 0, 1<<20)
+	now = now.Add(210 * time.Millisecond)
+	d += 100 << 10
+	e.onDelivered(d, now, time.Time{}, 0, 1<<20)
+	if shared.delivFloor < floor0*0.8 {
+		t.Fatalf("slow-fall floor=%.0f want >=80%% of %.0f", shared.delivFloor, floor0)
+	}
+}
+
+// v2.10.14 阻尼回归 poison100：首个 RTT 样本被毒化到 100ms（真
+// RTprop 250ms）时 rtpropMin 钳制、bwPeak 线性衰减归零、drain
+// 永久重触发、探宽收窄叠加放大塌陷。修正后逐项断言：
+// 钳制 1.5×min+50ms、过期慢升、stale 重置清 min、峰值指数衰减
+// 保留桥、drain 冷却不重触发、underEst 探宽 3/8 轮且聚合 cap
+// 下限探宽轮 384KiB。
+func TestBBRPoison100DampingRecovery(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	shared := newBBRShared(1.5, base)
+	e := newBBREstimatorIn(shared, true, true, 4<<20, base)
+	shared.startup = false
+	e.bw = 1e6
+	e.lastProgress = base
+	// 毒化样本：rtpropMin=100ms，随后真实 rtprop 回到 250ms，
+	// cap 口径钳到 200ms（不塌到 100，也不放任排队样本）。
+	e.rtprop = 100 * time.Millisecond
+	shared.aggregateLocked(base)
+	e.rtprop = 250 * time.Millisecond
+	e.lastProgress = base.Add(time.Second)
+	if _, rt, _ := shared.aggregateLocked(base.Add(time.Second)); rt != 200*time.Millisecond {
+		t.Fatalf("poison clamp rt=%v want 200ms", rt)
+	}
+	// 30s 过期慢升 +10%+5ms：min 100->115ms，钳制 222.5ms，
+	// 不一步跳到 250ms（旧实现过期直接接受当前值）。
+	e.lastProgress = base.Add(31 * time.Second)
+	_, rt, _ := shared.aggregateLocked(base.Add(31 * time.Second))
+	if shared.rtpropMin > 120*time.Millisecond || rt >= 240*time.Millisecond {
+		t.Fatalf("expiry slow-rise min=%v rt=%v want min<=120ms rt<240ms", shared.rtpropMin, rt)
+	}
+	// bwPeak 指数衰减：6.67 RTprop 后仍剩 0.85^6.67≈34% 桥接
+	// （旧线性衰减此时归零）。
+	shared.bwPeak, shared.bwPeakAt = 10e6, base
+	shared.delivFloor = 0
+	e.lastProgress = base.Add(1667 * time.Millisecond)
+	agg, _, _ := shared.aggregateLocked(base.Add(1667 * time.Millisecond))
+	if agg < 2.5e6 {
+		t.Fatalf("peak bridge agg=%.0f want >=2.5MB/s (exponential decay)", agg)
+	}
+	// drain：触发 2×rtprop+250ms、时长 rtprop/2、冷却不重触发。
+	e.rtprop = 250 * time.Millisecond
+	e.onRTT(900*time.Millisecond, base.Add(10*time.Second))
+	drain1 := shared.drainUntil
+	if !drain1.Equal(base.Add(10*time.Second + 125*time.Millisecond)) {
+		t.Fatalf("drainUntil=%v want +125ms", drain1)
+	}
+	e.onRTT(900*time.Millisecond, base.Add(10*time.Second+200*time.Millisecond))
+	if !shared.drainUntil.Equal(drain1) {
+		t.Fatalf("drain retriggered in cooldown: %v -> %v", drain1, shared.drainUntil)
+	}
+	// underEst 探宽 3/8 轮（非低估 2/8）。
+	count := func(under bool) int {
+		shared.underEst = under
+		n := 0
+		for k := 0; k < 8; k++ {
+			if shared.probeRoundLocked(base.Add(time.Duration(k)*250*time.Millisecond), 250*time.Millisecond) {
+				n++
+			}
+		}
+		return n
+	}
+	if count(true) != 3 || count(false) != 2 {
+		t.Fatalf("probe rounds underEst=%d normal=%d want 3/2", count(true), count(false))
+	}
+	// underEst 探宽轮聚合 cap 下限 384KiB，非探宽轮 256KiB。
+	e.bw = 100e3
+	shared.delivFloor = 200e3
+	saw384, saw256 := false, false
+	for k := 0; k < 200; k++ {
+		now := base.Add(20*time.Second + time.Duration(k)*10*time.Millisecond)
+		e.lastProgress = now
+		shared.delivFloorAt = now
+		capBytes, _, _ := shared.aggCapLocked(now)
+		switch capBytes {
+		case 384 << 10:
+			saw384 = true
+		case 256 << 10:
+			saw256 = true
+		}
+	}
+	if !saw384 || !saw256 {
+		t.Fatalf("min-cap escape saw384=%v saw256=%v want both", saw384, saw256)
+	}
+	// stale 重置清 rtpropMin，毒化 min 不跨重置残留。
+	shared.lastProgress = base
+	if !shared.resetAggIfStaleLocked(base.Add(time.Minute)) {
+		t.Fatal("stale reset did not fire")
+	}
+	if shared.rtpropMin != 0 || !shared.rtpropMinAt.IsZero() {
+		t.Fatalf("rtpropMin not cleared: %v %v", shared.rtpropMin, shared.rtpropMinAt)
+	}
+}
