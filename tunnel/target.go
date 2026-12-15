@@ -268,7 +268,7 @@ func DialErrorCategory(err error) string {
 		return "connection-reset"
 	case hasErrno(err, syscall.ENETUNREACH, 10051), // WSAENETUNREACH
 		hasErrno(err, syscall.EHOSTUNREACH, 10065), // WSAEHOSTUNREACH
-		hasErrno(err, syscall.ENETDOWN, 10050): // WSAENETDOWN
+		hasErrno(err, syscall.ENETDOWN, 10050):     // WSAENETDOWN
 		return "unreachable"
 	case hasErrno(err, syscall.ETIMEDOUT, 10060): // WSAETIMEDOUT
 		return "timeout"
