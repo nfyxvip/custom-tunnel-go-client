@@ -1,8 +1,8 @@
-// 自定义加密隧道 - Go 客户端：版本与协议常量（v4.34 集中定义）。
+// 自定义加密隧道 - Go 客户端：版本与协议常量（v4.35 集中定义）。
 //
 // 发布构建用 -ldflags 注入：
 //
-//	-X tunnel-client/tunnel.ClientVersion=v4.34
+//	-X tunnel-client/tunnel.ClientVersion=v4.35
 //	-X tunnel-client/tunnel.ClientCommit=<short>
 //
 // 不注入时用源码默认值 + Go VCS 戳。安卓内核版本（tunnel-mobile
@@ -16,7 +16,7 @@ import (
 )
 
 // ClientVersion 客户端版本号（与 git tag 一致）。
-var ClientVersion = "v4.34"
+var ClientVersion = "v4.35"
 
 // ClientCommit 构建 commit 短哈希（ldflags 注入，空=读 VCS 戳）。
 var ClientCommit = ""

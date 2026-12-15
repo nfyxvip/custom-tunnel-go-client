@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -179,5 +180,17 @@ func TestAuditBatch1ErrnoCategory(t *testing.T) {
 	}
 	if isNegCacheableDirectErr(errors.New("some other failure")) {
 		t.Fatal("unknown error must not be neg-cacheable")
+	}
+	// Windows 真实 socket 错误是 WSA 数字码 10061，不是
+	// syscall.ECONNREFUSED 合成值（v4.35 CI 根因回归）。
+	if runtime.GOOS == "windows" {
+		wsa := &net.OpError{Op: "dial", Net: "tcp",
+			Err: &os.SyscallError{Syscall: "connectex", Err: syscall.Errno(10061)}}
+		if cat := DialErrorCategory(wsa); cat != "connection-refused" {
+			t.Fatalf("WSAECONNREFUSED category = %q, want connection-refused", cat)
+		}
+		if !isNegCacheableDirectErr(wsa) {
+			t.Fatal("WSAECONNREFUSED must be neg-cacheable")
+		}
 	}
 }

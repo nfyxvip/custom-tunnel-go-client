@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -200,6 +201,21 @@ func NoteDialResult(route string, ok bool) {
 	}
 }
 
+// hasErrno 判断错误链是否含指定 errno：Unix 用 syscall 常量
+// errors.Is；Windows 真实 socket 错误是 WSA 数字码（syscall
+// 常量为 Go 合成值，匹配不上），故 Windows 上再按数字码比对
+// 链中的 syscall.Errno。
+func hasErrno(err error, unix syscall.Errno, wsa uintptr) bool {
+	if errors.Is(err, unix) {
+		return true
+	}
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	var errno syscall.Errno
+	return errors.As(err, &errno) && uintptr(errno) == wsa
+}
+
 // DialErrorCategory 把拨号错误归类成不含地址的类别字符串（Batch 4）：
 // 原始 net 错误含目标 host:port，记进日志等于记录浏览历史；类别
 // （超时/拒绝/DNS/RESET 原因等）足够排障。
@@ -238,27 +254,30 @@ func DialErrorCategory(err error) string {
 	// v4.31 审计修复（CI negcache）：按 errno 判定，不再匹配
 	// 英文错误串——Windows 的 WSA 错误文本（且随系统语言
 	// 本地化）不含 "connection refused"，旧判定在 Windows
-	// 上直连被拒永不入负缓存、TestBatchADirectNegCache 在
-	// Windows CI 上必挂。syscall 常量在 Windows 上即对应
-	// WSA 码（ECONNREFUSED=WSAECONNREFUSED 等），errors.Is
-	// 沿 OpError/SyscallError 链匹配。字符串匹配仅作兜底
-	// （无 errno 的包装错误）。
+	// 上直连被拒永不入负缓存。v4.35 再修：Windows 上
+	// syscall.ECONNREFUSED 是 Go 合成的 APPLICATION_ERROR
+	// 偏移值，不是真实 WSA 码 10061，errors.Is 永远匹配
+	// 不上真实 socket 错误（v4.31–v4.34 Windows CI 仍红的
+	// 根因）。hasErrno 同时匹配 Unix 常量与 WSA 数字码。
+	// 字符串匹配仅作兜底（无 errno 的包装错误）。
 	switch {
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case hasErrno(err, syscall.ECONNREFUSED, 10061): // WSAECONNREFUSED
 		return "connection-refused"
-	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED):
+	case hasErrno(err, syscall.ECONNRESET, 10054), // WSAECONNRESET
+		hasErrno(err, syscall.ECONNABORTED, 10053): // WSAECONNABORTED
 		return "connection-reset"
-	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH),
-		errors.Is(err, syscall.ENETDOWN):
+	case hasErrno(err, syscall.ENETUNREACH, 10051), // WSAENETUNREACH
+		hasErrno(err, syscall.EHOSTUNREACH, 10065), // WSAEHOSTUNREACH
+		hasErrno(err, syscall.ENETDOWN, 10050): // WSAENETDOWN
 		return "unreachable"
-	case errors.Is(err, syscall.ETIMEDOUT):
+	case hasErrno(err, syscall.ETIMEDOUT, 10060): // WSAETIMEDOUT
 		return "timeout"
-	case errors.Is(err, syscall.EPIPE):
+	case hasErrno(err, syscall.EPIPE, 10058): // WSAESHUTDOWN
 		return "closed"
 	}
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "connection refused"):
+	case strings.Contains(msg, "connection refused"), strings.Contains(msg, "actively refused"):
 		return "connection-refused"
 	case strings.Contains(msg, "connection reset"):
 		return "connection-reset"

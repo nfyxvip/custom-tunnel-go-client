@@ -2,6 +2,14 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.35 — 2026-12-15 — Windows CI 根因修复（WSA errno）
+
+- **negcache errno 判定真修复**：Windows 上 syscall.ECONNREFUSED
+  是 Go 合成值而非 WSA 10061，v4.31 的 errors.Is 判定匹配不上
+  真实 socket 错误，Windows 直连被拒仍不入负缓存、CI 仍红。
+  hasErrno 同时匹配 WSA 数字码（10061/10054/10053/10051/10065/
+  10050/10060/10058），字符串兜底补 "actively refused"。
+
 ## v4.34 — 2026-12-14 — 全代码审计第四批（运维/小项，配服务端 v2.10.10）
 
 - **版本嵌入**：tunnel.ClientVersion/ClientCommit 可 ldflags
