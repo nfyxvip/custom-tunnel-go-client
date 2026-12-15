@@ -299,3 +299,4 @@ pool_max_age_sec: 300
 # stripe_bbr_cap_gain: 1.5      # 聚合 cap 系数（v4.29，默认 1.5，范围 1.0-2.5）：调小降满载延迟、可能降峰值吞吐
 # stripe_pacing_enabled: true   # 分片 pacing（v4.27，默认开）：令牌桶 1.15×BtlBw 整形上行分片；false 只关整形
 # bulk_pin_default: "node-a"    # 无 youtube/googlevideo 指定规则时的默认指定节点（v4.30，opt-in）
+# hybrid_enabled: true          # 混合模式（v4.42，默认开）：每池并发大流 >=3 时新大流走普通 mux（无条带/BBR/pacing，多流聚合靠流级并行+连接摊开），单/双大流照旧条带化（视频单流）；false 精确恢复 v4.41 行为（回滚开关）

@@ -316,6 +316,24 @@ func (s *Stream) maybeTriggerStripe() {
 	if s.stripeGiveUp.Load() {
 		return
 	}
+	// v4.42 混合模式门控：池内并发大流 >=3 时本流走普通 mux
+	// （无条带/BBR/pacing），每 hybridPlainRecheck 复查——聚合
+	// 退出后长流仍可升级。plain 决策每流只打一条日志。
+	if cfg.hybridEnabled() {
+		if next := s.hybridRecheck.Load(); next != 0 && time.Now().UnixNano() < next {
+			return
+		}
+		if !s.mc.pool.hybridAllowStripe(s) {
+			s.hybridRecheck.Store(time.Now().Add(hybridPlainRecheck).UnixNano())
+			if s.hybridPlainLogged.CompareAndSwap(false, true) {
+				bulk, plain, striped := s.mc.pool.bulkFlowCounts()
+				log.Printf("hybrid: plain mux flow (aggregate) host=%s server=%s active_bulk=%d plain=%d striped=%d",
+					TargetTag(s.host, s.port), s.mc.serverName, bulk, plain, striped)
+			}
+			return
+		}
+		s.hybridPlainLogged.Store(false)
+	}
 	// v4.28：名额拒绝指数退避（stripeNextTry），不再每 2 秒重试。
 	if next := s.stripeNextTry.Load(); next != 0 && time.Now().UnixNano() < next {
 		return
@@ -458,6 +476,17 @@ func (s *Stream) upgradeStripe() {
 		}
 		log.Printf("stripe: upgrade aborted (%s) host=%s server=%s", reason, TargetTag(s.host, s.port), s.mc.serverName)
 	}
+	// v4.42 混合模式复查（升级 goroutine 启动时池内大流数可能
+	// 已涨到聚合阈值）：走普通 mux，不占条带名额。
+	if cfg != nil && cfg.hybridEnabled() && !s.mc.pool.hybridAllowStripe(s) {
+		s.hybridRecheck.Store(time.Now().Add(hybridPlainRecheck).UnixNano())
+		if s.hybridPlainLogged.CompareAndSwap(false, true) {
+			log.Printf("hybrid: plain mux flow (aggregate, upgrade skipped) host=%s server=%s",
+				TargetTag(s.host, s.port), s.mc.serverName)
+		}
+		s.stripeTried.Store(false)
+		return
+	}
 	// v4.26：并发会话上限 + 重传熔断。名额满/熔断冷却中不升级，
 	// 流留在单连接 bulk 连接（测速多流不再全员扩宽抢池）。
 	probe, bypass, slotOK, denyReason := s.mc.pool.acquireStripeSlotPriority(s.likelyBulk)
@@ -554,6 +583,21 @@ func (s *Stream) upgradeStripe() {
 		sess.abortLocal()
 		s.stripePtr.Store(nil)
 		fail("all joins failed")
+		return
+	}
+	// v4.42 混合模式 BEGIN 前最后复查：JOIN 期间并发大流涨到
+	// 聚合阈值则放弃升级走普通 mux——BEGIN 未发出，放弃安全
+	// （普通帧字节序未动），辅助占位由 abortLocal 清理、名额
+	// 随会话释放。已 BEGIN 的存量会话不杀，adaptLoop 降宽。
+	if cfg != nil && cfg.hybridEnabled() && !s.mc.pool.hybridAllowStripe(s) {
+		sess.abortLocal()
+		s.stripePtr.Store(nil)
+		s.hybridRecheck.Store(time.Now().Add(hybridPlainRecheck).UnixNano())
+		if s.hybridPlainLogged.CompareAndSwap(false, true) {
+			log.Printf("hybrid: plain mux flow (aggregate, upgrade aborted before BEGIN) host=%s server=%s",
+				TargetTag(s.host, s.port), s.mc.serverName)
+		}
+		s.stripeTried.Store(false)
 		return
 	}
 	// BEGIN 必须与普通 Write 互斥：持 writeMu 发出并置 beginSent，
@@ -1696,6 +1740,18 @@ func (sess *stripeSession) adaptLoop() {
 		if s.mc.pool != nil && s.mc.pool.stripeBreakerTripped() {
 			if alive > stripeProbeWidth {
 				sess.shrinkTo(stripeProbeWidth)
+			}
+			sess.adaptPressureRounds = 0
+			sess.adaptLastRate = rate
+			continue
+		}
+		// v4.42 混合模式聚合期：存量条带会话降宽到
+		// hybridAggregateWidth 让出连接给普通流摊开，不扩宽、
+		// 不杀会话（跑完自然结束；聚合退出后恢复自适应）。
+		if s.mc.pool != nil && s.mc.cfgOrNil().hybridEnabled() &&
+			s.mc.pool.hybridAggregateNow() {
+			if alive > hybridAggregateWidth {
+				sess.shrinkTo(hybridAggregateWidth)
 			}
 			sess.adaptPressureRounds = 0
 			sess.adaptLastRate = rate

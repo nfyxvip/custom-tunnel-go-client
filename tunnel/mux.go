@@ -270,7 +270,11 @@ type Stream struct {
 	stripeNextTry atomic.Int64
 	stripeDenials atomic.Int32
 	stripeGiveUp  atomic.Bool
-	writeMu       sync.Mutex
+	// v4.42 混合模式：聚合模式下本流走普通 mux 的复查时刻
+	// 与已打过 plain 决策日志标记（防每帧/每复查刷日志）。
+	hybridRecheck     atomic.Int64
+	hybridPlainLogged atomic.Bool
+	writeMu           sync.Mutex
 }
 
 // noteBytes 记录流字节并做动态分类（Batch B）：累计上下行达到
@@ -1898,6 +1902,11 @@ type Pool struct {
 	// bbrSharedMu 保护指针本身；估计状态由 bbrShared.mu 保护）。
 	bbrSharedMu sync.Mutex
 	bbrUp       *bbrShared
+	// v4.42 混合模式（hybrid.go）：聚合模式标志（atomic，pick
+	// 持 mu 时可读）+ 进入时刻（hybridMu 保护状态机切换）。
+	hybridMu        sync.Mutex
+	hybridAggregate atomic.Bool
+	hybridSince     time.Time
 }
 
 // bbrSharedUp 取本池上行共享估计器（懒创建）。capGain 仅首次
@@ -2697,6 +2706,27 @@ func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
 		best = leastLoad(usable)
 	case class == flowClassBulk:
 		capPerConn := p.cfg.bulkMaxStreamsPerConn()
+		// v4.42 混合模式聚合落点：池内已有 >=2 条真实大流时
+		// 本流即第 3 条起的聚合流，普通 mux 靠连接级并行——
+		// 每连接只放 1 条大流、优先新开 bulk 连接摊开（交互
+		// 预留仍不动），不再按软上限 4 堆同一连接排队头阻塞。
+		// hybrid 关闭时 cap 不变、行为与 v4.41 一致。
+		if p.cfg.hybridEnabled() {
+			realBulk := 0
+			for _, mc := range usable {
+				mc.mu.Lock()
+				for _, s := range mc.streams {
+					if !s.stripeAux && !s.closed.Load() &&
+						(s.likelyBulk || s.bulk.Load()) {
+						realBulk++
+					}
+				}
+				mc.mu.Unlock()
+			}
+			if realBulk >= hybridEnterBulkFlows-1 {
+				capPerConn = 1
+			}
+		}
 		var roomy []*MuxConn
 		for _, mc := range bulk {
 			if int(mc.bulkStreams.Load()) < capPerConn {

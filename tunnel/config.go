@@ -266,6 +266,11 @@ type Config struct {
 	// 聚合 cap = gain × 聚合 BDP，默认 1.5，范围 1.0-2.5。
 	// 调小降满载延迟、可能降峰值吞吐；调大反之。
 	StripeBBRCapGain float64 `yaml:"stripe_bbr_cap_gain"`
+	// HybridEnabled 混合模式（v4.42，见 hybrid.go）：每池并发
+	// 大流 >=3 时新大流走普通 mux（无条带/BBR/pacing 整形，
+	// 多流聚合靠流级并行），单/双大流照旧条带化（视频单流）。
+	// 默认开；hybrid_enabled: false 精确恢复 v4.41 行为（回滚）。
+	HybridEnabled *bool `yaml:"hybrid_enabled"`
 
 	// pools：每节点一个 v3 复用连接池（懒创建，Batch A）。
 	// 当前节点与被规则指定的节点各有自己的池并行维护；切当前节点
@@ -937,6 +942,14 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	// 美国节点走连接速度 <2Mbps 且不易察觉。
 	if cfg.BulkPinDefault == "" && !cfg.hasVideoPin() && len(cfg.Servers) > 1 {
 		log.Printf("WARNING: no per-rule node pin for youtube/googlevideo and bulk_pin_default unset; video will follow the current node (evening US nodes may be <2Mbps). Add server: <node> rules or bulk_pin_default: <node>")
+	}
+	// v4.42 混合模式启动日志：模式与阈值明示，A/B 时先核这行
+	// 确认开关真生效（关条带配置曾静默未生效的教训）。
+	if cfg.hybridEnabled() {
+		log.Printf("hybrid: enabled (per-pool concurrent bulk >=%d -> plain mux aggregate, <=%d -> stripe single-flow, dwell %s; hybrid_enabled: false restores pre-hybrid behavior)",
+			hybridEnterBulkFlows, hybridExitBulkFlows, hybridMinDwell)
+	} else {
+		log.Printf("hybrid: disabled (hybrid_enabled: false, all bulk flows stripe as before)")
 	}
 	return &cfg, nil
 }

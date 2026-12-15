@@ -193,6 +193,12 @@ async function refresh() {
         '，loaded RTT ' + (f.rttLoadedAvgMs || 0).toFixed(0) + 'ms/RTprop ' + (f.rtpropAvgMs || 0).toFixed(0) + 'ms' +
         '，乱序队列 ' + (f.reorderQueueBytes || 0) + 'B/交付队列 ' + (f.deliveryQueueBytes || 0) + 'B' +
         (flows ? '；活跃流：' + flows : '');
+      const hp = (f.hybridPools || []).map(x =>
+        (x.server || '默认') + ':' + x.mode + ' 大流' + x.activeBulk +
+        '(普通' + x.plain + '/条带' + x.striped + ')').join('；');
+      fs.textContent += '；混合模式 ' + (f.hybridEnabled ? '开' : '关(hybrid_enabled: false)') +
+        '，进聚合 ' + (f.hybridEnter || 0) + ' 次/退聚合 ' + (f.hybridExit || 0) +
+        ' 次，普通mux门控 ' + (f.hybridPlainHeld || 0) + ' 次' + (hp ? '；' + hp : '');
     }
     const nd = document.getElementById('negDoh');
     if (state.negCache && state.doh) {
