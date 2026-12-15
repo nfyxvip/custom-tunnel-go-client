@@ -395,3 +395,10 @@ func (p *Pool) stripeServerName() string {
 	}
 	return "?"
 }
+
+// stripeActiveCount 当前并发条带会话数（多流限宽判定，v4.39）。
+func (p *Pool) stripeActiveCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stripeActiveSessions
+}

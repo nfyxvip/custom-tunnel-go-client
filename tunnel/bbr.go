@@ -90,6 +90,18 @@ type bbrShared struct {
 	lastPace time.Time
 	// lastProgress 最近一次任一会话交付推进（聚合停滞看门狗）。
 	lastProgress time.Time
+	// 聚合交付速率下限（v2.10.13/v4.39）：200ms 窗内聚合实际
+	// 交付字节/时长。aggBw 不得低于已观测到的聚合交付速率
+	// （×0.95）——簇状 WINDOW 下每会话采样可系统性低估，
+	// 但聚合交付量本身不会说谎，下限直接打破低估固定点。
+	delivWinBytes int64
+	delivWinFirst int64
+	delivWinAt    time.Time
+	// underEst 聚合交付下限显著高于会话采样和（估计确证
+	// 低估）：强探宽只在此启用，饱和路径保持温和探宽防队列。
+	underEst     bool
+	delivFloor   float64
+	delivFloorAt time.Time
 	// aggCapBytes/aggInflight 最近一次重算的聚合 cap 与聚合
 	// inflight（pacing 门控用，见 paceWait）。
 	aggCapBytes int64
@@ -134,15 +146,23 @@ type bbrEstimator struct {
 	delivered       int64 // 已观察到的累计交付（信用绝对量）
 	prevDelivered   int64 // 上次信用推进量（Δdelivered/Δt 采样）
 	prevDeliveredAt time.Time
-	lastSampleAt    time.Time
-	startup         bool // 本会话是否还在 Startup（与共享状态同步展示）
-	samples         []bbrBwSample
-	bw              float64 // 本会话交付速率 max 滤波 bytes/s，0=未知
-	rtprop          time.Duration
-	rtpropAt        time.Time
-	capBytes        int64
-	paceRate        float64 // 聚合 pacing 速率（展示/测试用）
-	inflight        int64   // 本会话已发送未交付近似量（份额借用计算）
+	// 累积采样窗（v2.10.13/v4.39）：子间隔交付字节累积不清零，
+	// 攒满 20ms 才采样。旧实现每 call 无条件重置计时并丢弃
+	// <20ms 的字节：簇状 WINDOW（缺口释放后一簇信用帧）只有
+	// 簇首一小片按整段缺口时长采样、其余全丢，估计锁死在
+	// 簇首片/缺口时长（sanfo 实测聚合 ~20Mbps vs 路径 44-96）。
+	accumBytes   int64
+	accumFirst   int64 // 窗首片字节（采样分子扣除，防 off-by-one 高估）
+	accumSince   time.Time
+	lastSampleAt time.Time
+	startup      bool // 本会话是否还在 Startup（与共享状态同步展示）
+	samples      []bbrBwSample
+	bw           float64 // 本会话交付速率 max 滤波 bytes/s，0=未知
+	rtprop       time.Duration
+	rtpropAt     time.Time
+	capBytes     int64
+	paceRate     float64 // 聚合 pacing 速率（展示/测试用）
+	inflight     int64   // 本会话已发送未交付近似量（份额借用计算）
 	// lastProgress 最近一次交付推进时刻（停滞看门狗/活跃判定）。
 	lastProgress time.Time
 	closed       bool
@@ -201,22 +221,42 @@ func (e *bbrEstimator) onDelivered(delivered int64, now, boundarySentAt time.Tim
 	// 聚合锁死在低估值（sanfo 实测 23 vs 简单 mux 96 Mbps）。
 	// 信用推进速率本身是交付速率的直接观测，与边界采样取
 	// max 滤波后者。
-	if !e.prevDeliveredAt.IsZero() {
-		if dt := now.Sub(e.prevDeliveredAt); dt >= 20*time.Millisecond && delta > 0 {
-			rate := float64(delta) / dt.Seconds()
-			// 物理上限：交付突发不能超过在途量/RTprop 量级，
-			// 防缺口释放的信用跳变把估计打爆、cap 顶窗排队。
-			if e.rtprop > 0 {
-				if maxRate := float64(delta+inflight) / e.rtprop.Seconds(); rate > maxRate {
-					rate = maxRate
-				}
-			}
-			if e.bw > 0 && rate > 2*e.bw {
-				rate = 2 * e.bw // 单样本至多翻倍，防突发打爆
-			}
-			e.samples = append(e.samples, bbrBwSample{at: now, rate: rate})
-			e.pruneSamples(now)
+	// 累积 Δdelivered/Δt 采样：字节与计时都累积到满 20ms
+	// 才采样，子间隔字节不丢弃、计时不无条件重置（见
+	// accumBytes 注释）。簇状 WINDOW 的整簇字节按含缺口的
+	// 真实时长计速率，不再只剩簇首一小片。
+	if e.accumSince.IsZero() {
+		e.accumSince = now
+		e.accumFirst = delta
+	}
+	e.accumBytes += delta
+	if dt := now.Sub(e.accumSince); dt >= 20*time.Millisecond && e.accumBytes > e.accumFirst {
+		// 分子扣窗首片：首片是窗开始前交付的，计入会把
+		// 速率高估一个片/窗长（10ms 间隔时高估 50%）。
+		rate := float64(e.accumBytes-e.accumFirst) / dt.Seconds()
+		// 突发守卫：单样本至多 4×当前估计（旧 2× 在低估
+		// 固定点爬升太慢，簇间隔 ~250ms 时翻倍要数秒）；
+		// 无估计时不钳，首样本即真实交付速率。
+		if e.bw > 0 && rate > 4*e.bw {
+			rate = 4 * e.bw
 		}
+		e.samples = append(e.samples, bbrBwSample{at: now, rate: rate})
+		e.pruneSamples(now)
+		e.accumBytes, e.accumFirst = 0, 0
+		e.accumSince = time.Time{}
+	}
+	// 聚合交付下限窗：200ms 聚合实际交付速率（见 delivFloor）。
+	sh := e.shared
+	if sh.delivWinAt.IsZero() {
+		sh.delivWinAt = now
+		sh.delivWinFirst = delta
+	}
+	sh.delivWinBytes += delta
+	if dt := now.Sub(sh.delivWinAt); dt >= 200*time.Millisecond && sh.delivWinBytes > sh.delivWinFirst {
+		sh.delivFloor = float64(sh.delivWinBytes-sh.delivWinFirst) / dt.Seconds()
+		sh.delivFloorAt = now
+		sh.delivWinBytes, sh.delivWinFirst = 0, 0
+		sh.delivWinAt = time.Time{}
 	}
 	e.prevDelivered = delivered
 	e.prevDeliveredAt = now
@@ -356,6 +396,16 @@ func (s *bbrShared) aggregateLocked(now time.Time) (aggBw float64, rtprop time.D
 			rtprop = m.rtprop
 		}
 	}
+	// 聚合交付下限：aggBw 不低于近期已观测聚合交付速率。
+	s.underEst = false
+	if s.delivFloor > 0 && now.Sub(s.delivFloorAt) < 2*time.Second {
+		if aggBw > 0 && s.delivFloor > aggBw*1.15 {
+			s.underEst = true
+		}
+		if f := s.delivFloor * 0.95; f > aggBw {
+			aggBw = f
+		}
+	}
 	win := 10 * rtprop
 	if win < 2*time.Second {
 		win = 2 * time.Second
@@ -367,6 +417,19 @@ func (s *bbrShared) aggregateLocked(now time.Time) (aggBw float64, rtprop time.D
 		aggBw = s.bwPeak
 	}
 	return aggBw, rtprop, active
+}
+
+// probeRoundLocked 探宽轮判定：8 轮中 2 轮，确证低估时
+// 3 轮（更长探宽打破固定点，饱和时不额外加队列）。
+func (s *bbrShared) probeRoundLocked(now time.Time, rtprop time.Duration) bool {
+	if rtprop <= 0 {
+		return false
+	}
+	rounds := int64(2)
+	if s.underEst {
+		rounds = 3
+	}
+	return int64(now.UnixNano()/int64(rtprop))%8 < rounds
 }
 
 // aggCapLocked 聚合 inflight 上限。调用方持 shared.mu。
@@ -392,13 +455,21 @@ func (s *bbrShared) aggCapLocked(now time.Time) (aggCap int64, aggBw float64, ac
 		// 补满管道、其余轮回 1.5 排队，平均 gain≈1.72。多会话
 		// 时他人流量已补满，不探宽（只剩排队）。
 		factor := 1.0
-		if s.probe && int64(now.UnixNano()/int64(rtprop))%8 < 2 {
+		if s.probe && s.probeRoundLocked(now, rtprop) {
 			// 多会话探宽幅度收窄：仿真中 1.3 在已饱和多流
 			// 场景只加排队；1.15 足够打破固定点（增长因子
 			// 每轮 >1），单会话保持 1.3。
 			factor = 1.15
 			if active == 1 {
 				factor = 1.3
+			}
+			if s.underEst {
+				// 确证低估才加强探宽；饱和路径强探只加队列
+				// （仿真 multiflow probe p50 变差实锤）。
+				factor = 1.25
+				if active == 1 {
+					factor = 1.35
+				}
 			}
 		}
 		aggCap = int64(aggBw * rtprop.Seconds() * s.capGain * factor)
@@ -440,8 +511,15 @@ func (e *bbrEstimator) recomputeLocked(now time.Time) {
 		} else if s.probe {
 			// 探宽轮 pacing 同步放宽，否则 cap 探宽被 pacing
 			// 1.15×低估 bw 钳住、探不出新带宽。
-			if _, rt, _ := s.aggregateLocked(now); rt > 0 && int64(now.UnixNano()/int64(rt))%8 < 2 {
+			if _, rt, _ := s.aggregateLocked(now); rt > 0 && s.probeRoundLocked(now, rt) {
+				// 探宽 pacing：确证低估时 1.6× 强探（pacing
+				// 不得把聚合硬钳在路径之下），否则 1.25×；
+				// cap gain 仍 1.5 钳住 inflight 队列上界，
+				// loaded 不重演 pacing-off 的 ~980ms。
 				gain = 1.25
+				if s.underEst {
+					gain = 1.6
+				}
 			}
 		}
 		e.paceRate = aggBw * gain
@@ -598,7 +676,7 @@ func (e *bbrEstimator) paceWait(n int, now time.Time) time.Duration {
 	// 不足聚合 cap 一半时（启动爬升/缺口恢复/交互小流）再
 	// pacing 只是叠加延迟、拖慢 ramp（双重限速）。此时不扣
 	// 令牌直接放行，突发量仍被 cap 本身有界约束。
-	if !s.paceGateOff && s.aggCapBytes > 0 && s.aggInflight < s.aggCapBytes/2 {
+	if !s.paceGateOff && s.aggCapBytes > 0 && s.aggInflight < s.aggCapBytes*2/3 {
 		if dt := now.Sub(s.lastPace).Seconds(); dt > 0 {
 			s.tokens += dt * rate
 			if s.tokens > bbrBurstBytes {
@@ -649,6 +727,8 @@ func (s *bbrShared) resetAggIfStaleLocked(now time.Time) bool {
 	s.roundCheck = time.Time{}
 	s.tokens = bbrBurstBytes
 	s.lastPace = now
+	s.delivWinBytes, s.delivWinFirst, s.delivFloor = 0, 0, 0
+	s.delivWinAt, s.delivFloorAt = time.Time{}, time.Time{}
 	s.lastProgress = now // 下一轮停滞 3 秒后再重置，不忙转
 	return true
 }
@@ -668,6 +748,7 @@ func (e *bbrEstimator) resetIfStale(now time.Time) bool {
 	if !e.lastProgress.IsZero() && now.Sub(e.lastProgress) >= bbrStaleAfter {
 		e.samples = nil
 		e.bw = 0
+		e.accumBytes, e.accumFirst, e.accumSince = 0, 0, time.Time{}
 		e.startup = true
 		e.lastProgress = now // 下一轮停滞 3 秒后再重置，不忙转
 		reset = true

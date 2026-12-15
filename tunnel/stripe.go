@@ -151,6 +151,7 @@ type cliShard struct {
 	lastSentAt      time.Time // 最近发送时刻（年龄门）
 	firstSentAt     time.Time // 首发时刻（RTT/BBR 边界采样，重传不覆盖防 RTprop 中毒）
 	deliveredAtSend int64     // v4.27：首发时已交付量（BBR 交付速率采样）
+	retransmitCt    int       // v4.39：重传次数退避（服务端镜像）
 }
 
 type stripeSession struct {
@@ -928,6 +929,74 @@ func (sess *stripeSession) downReceive(seq uint32, payload []byte) {
 // 300ms，按观测缺口填补时长 EMA 放大到 2 倍、上限 1.2s。
 // 乱序越重等越久，避免迟到分片被误判丢失引发重传风暴；
 // 真丢包时恢复延迟相应增加，但聚合吞吐不塌。调用方持锁。
+// stripeRetxGate/stripeRetxAllowed/stripeWidthCapForSessions
+// 与服务端 v2.10.13 同名同逻辑：重传门随 RTprop 缩放
+// （max(base,1.5×RTprop) 钳 900ms）+ retransmitCt 退避
+// （≥2 门×2、≥4 门×4）；多流限宽单流保 8、多会话钳 6/4/2。
+func stripeRetxGate(base, rtprop time.Duration) time.Duration {
+	g := base
+	if d := rtprop * 3 / 2; d > g {
+		g = d
+	}
+	if g > 900*time.Millisecond {
+		g = 900 * time.Millisecond
+	}
+	return g
+}
+
+func stripeRetxAllowed(now, lastSent, lastRequeue time.Time, retransmitCt int, base, rtprop time.Duration) bool {
+	g := stripeRetxGate(base, rtprop)
+	switch {
+	case retransmitCt >= 4:
+		g *= 4
+	case retransmitCt >= 2:
+		g *= 2
+	}
+	return now.Sub(lastSent) >= g && now.Sub(lastRequeue) >= g
+}
+
+func stripeWidthCapForSessions(maxW, active int) int {
+	capW := maxW
+	switch {
+	case active >= 8:
+		capW = 2
+	case active >= 4:
+		capW = 4
+	case active >= 2:
+		capW = 6
+	}
+	if capW > maxW {
+		capW = maxW
+	}
+	if capW < 1 {
+		capW = 1
+	}
+	return capW
+}
+
+// assignedSlowLocked 上行队头分片所在成员慢/未知才 dup
+// （服务端 assignedSlowLocked 镜像）。持 sess.mu。
+func (sess *stripeSession) assignedSlowLocked(sh *cliShard) bool {
+	var sum float64
+	var n int
+	for _, m := range sess.members {
+		if !m.dead && m.rateEWMA > 0 {
+			sum += m.rateEWMA
+			n++
+		}
+	}
+	if n == 0 {
+		return true
+	}
+	avg := sum / float64(n)
+	for _, am := range sh.assigned {
+		if am.dead || am.rateEWMA <= 0 || am.rateEWMA < avg/2 {
+			return true
+		}
+	}
+	return len(sh.assigned) == 0
+}
+
 func (sess *stripeSession) gapNackDelayLocked() time.Duration {
 	// v4.32 NACK 时序仿真（batch2_sim_test.go）：RTprop
 	// 相对等待 max(300ms,1.5×RTprop) 在 223/400ms 两档
@@ -1063,8 +1132,12 @@ func (sess *stripeSession) tickLocked() {
 	// 上行无进展重传：最旧未确认分片久未推进（BEGIN/分片帧被坏帧
 	// 丢弃等），回队经任意成员重发。
 	if len(sess.upUnacked) > 0 && now.Sub(sess.lastUpProgress) >= 750*time.Millisecond {
-		if sh, ok := sess.upUnacked[sess.upAckNext]; ok && !sess.queued[sess.upAckNext] {
+		if sh, ok := sess.upUnacked[sess.upAckNext]; ok && !sess.queued[sess.upAckNext] &&
+			stripeRetxAllowed(now, sh.lastSentAt, sh.lastRequeue, sh.retransmitCt,
+				750*time.Millisecond, sess.upEst.rtpropValue()) &&
+			sess.assignedSlowLocked(sh) {
 			sh.lastRequeue = now
+			sh.retransmitCt++
 			sess.reQ = append(sess.reQ, sess.upAckNext)
 			sess.queued[sess.upAckNext] = true
 			sess.lastUpProgress = now
@@ -1197,15 +1270,17 @@ func (sess *stripeSession) upWindow(ackNext uint32, delivered uint64, nack uint3
 	sess.sampleMemberRatesLocked(now)
 	if nack != stripeNackNone && nack >= sess.upAckNext && nack < sess.upNextSeq {
 		if sh, ok := sess.upUnacked[nack]; ok && !sess.queued[nack] &&
-			time.Since(sh.lastRequeue) >= sess.gapNackDelayLocked() {
+			stripeRetxAllowed(now, sh.lastSentAt, sh.lastRequeue, sh.retransmitCt,
+				sess.gapNackDelayLocked(), sess.upEst.rtpropValue()) {
 			aliveAssigned := 0
 			for _, am := range sh.assigned {
 				if !am.dead {
 					aliveAssigned++
 				}
 			}
-			if aliveAssigned < sess.aliveCountLocked() {
+			if aliveAssigned < sess.aliveCountLocked() && sess.assignedSlowLocked(sh) {
 				sh.lastRequeue = time.Now()
+				sh.retransmitCt++
 				sess.reQ = append(sess.reQ, nack)
 				sess.queued[nack] = true
 				if cfg := sess.stream.mc.cfgOrNil(); cfg != nil {
@@ -1649,7 +1724,16 @@ func (sess *stripeSession) adaptLoop() {
 		} else {
 			sess.adaptDeliveryRounds = 0
 		}
-		if alive < sess.maxW && rate >= 512<<10 {
+		// 多流限宽（v4.39）：并发会话多时不扩宽、存量超宽
+		// 缩回钳值；单流视频保 maxW（8）。
+		effMaxW := sess.maxW
+		if s.mc.pool != nil {
+			effMaxW = stripeWidthCapForSessions(sess.maxW, s.mc.pool.stripeActiveCount())
+		}
+		if alive > effMaxW {
+			sess.shrinkTo(effMaxW)
+		}
+		if alive < effMaxW && rate >= 512<<10 {
 			perMember := rate / float64(alive)
 			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 256<<10
 			capEst := downCapEst
