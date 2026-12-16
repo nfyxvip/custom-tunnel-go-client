@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -155,6 +156,10 @@ func TestStripeNegotiationParseReady(t *testing.T) {
 
 func stripeTestConfig(t *testing.T, serverPort string, extraClient string) *Config {
 	t.Helper()
+	// mux-pilot 默认关条带；条带集成测试显式开（extra 已写则不重复）。
+	if !strings.Contains(extraClient, "stripe_enabled") {
+		extraClient += "stripe_enabled: true\nstripe_bbr_enabled: true\nstripe_pacing_enabled: true\n"
+	}
 	dir := t.TempDir()
 	yaml := fmt.Sprintf(`servers:
   - name: "itest"

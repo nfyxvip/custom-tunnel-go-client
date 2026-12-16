@@ -111,6 +111,8 @@ func TestBatchBClassifyAndHostCache(t *testing.T) {
 
 func TestBatchBPickAllocation(t *testing.T) {
 	cfg := batchBConfig()
+	on := true
+	cfg.StripeEnabled = &on // 条带模式旧分配语义；mux 摊开见 mux_pilot_test.go
 	// bulk 连接只有 1 条流（旧 pick 最爱），干净连接有 4 条小流。
 	bulkConn := batchBConn(cfg, "sgun", 1, 1)
 	cleanConn := batchBConn(cfg, "sgun", 4, 0)

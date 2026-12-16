@@ -23,26 +23,29 @@ import (
 	"time"
 )
 
-// StripeEnabled 条带化是否启用（默认开，stripe_enabled: false 关闭）。
+// StripeEnabled 条带化是否启用。mux-pilot 分支默认关（纯 mux 试点，
+// 以 v4.37 为底）；配置 stripe_enabled: true 可显式恢复条带做 A/B，
+// mux 配置写 false 与默认一致。服务端 v2.10.11 不变：客户端不发
+// BEGIN，服务端条带/BBR/pacing 整形自然不触发。
 func (c *Config) stripeEnabled() bool {
 	if c == nil || c.StripeEnabled == nil {
-		return true
+		return false
 	}
 	return *c.StripeEnabled
 }
 
-// stripeBBREnabled BBR 自适应流控开关（v4.27，默认开）。
+// stripeBBREnabled BBR 自适应流控开关（mux-pilot 默认关）。
 func (c *Config) stripeBBREnabled() bool {
 	if c == nil || c.StripeBBREnabled == nil {
-		return true
+		return false
 	}
 	return *c.StripeBBREnabled
 }
 
-// stripePacingEnabled 分片 pacing 开关（v4.27，默认开）。
+// stripePacingEnabled 分片 pacing 开关（mux-pilot 默认关）。
 func (c *Config) stripePacingEnabled() bool {
 	if c == nil || c.StripePacingEnabled == nil {
-		return true
+		return false
 	}
 	return *c.StripePacingEnabled
 }

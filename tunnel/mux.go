@@ -2695,6 +2695,32 @@ func (p *Pool) pickForClass(exclude map[*MuxConn]bool, class int) *MuxConn {
 	switch {
 	case p.cfg == nil || !p.cfg.FlowAllocationEnabled():
 		best = leastLoad(usable)
+	case class == flowClassBulk && !p.cfg.stripeEnabled():
+		// mux-pilot 纯 mux：大流摊到不同连接（least-bulk），不像
+		// 条带模式那样堆到已有 bulk 连接等升级。候选 = 已有 bulk
+		// 连接 + 超出交互预留的干净连接；预留内的干净连接不动。
+		var cands []*MuxConn
+		cands = append(cands, bulk...)
+		if extra := len(clean) - p.cfg.interactiveReserve(p.size); extra > 0 {
+			// 干净连接按负载升序取 extra 条，避免总挑同一条。
+			sorted := append([]*MuxConn(nil), clean...)
+			for i := 0; i < len(sorted); i++ {
+				for j := i + 1; j < len(sorted); j++ {
+					if sorted[j].loadCount() < sorted[i].loadCount() {
+						sorted[i], sorted[j] = sorted[j], sorted[i]
+					}
+				}
+			}
+			cands = append(cands, sorted[:extra]...)
+		}
+		if len(cands) == 0 {
+			if len(usable) > 1 {
+				return nil // 只剩交互预留：扩池/等待，不污染
+			}
+			best = leastLoad(usable)
+		} else {
+			best = leastBulk(cands)
+		}
 	case class == flowClassBulk:
 		capPerConn := p.cfg.bulkMaxStreamsPerConn()
 		var roomy []*MuxConn
