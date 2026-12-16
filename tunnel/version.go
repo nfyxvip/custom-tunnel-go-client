@@ -16,7 +16,7 @@ import (
 )
 
 // ClientVersion 客户端版本号（与 git tag 一致）。
-var ClientVersion = "v4.37-mux1"
+var ClientVersion = "v4.46"
 
 // ClientCommit 构建 commit 短哈希（ldflags 注入，空=读 VCS 戳）。
 var ClientCommit = ""

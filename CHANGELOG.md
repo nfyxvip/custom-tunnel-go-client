@@ -2,6 +2,19 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.46 — 2026-12-16 — 纯 mux 正式版（配服务端 v2.11.0）
+
+- **生产线切换**：从 `mux-pilot` 分支发布（回滚基底 v4.37）。
+  默认关 `stripe_enabled`/`stripe_bbr_enabled`/
+  `stripe_pacing_enabled`，不发 stripe BEGIN，流控全交内核
+  TCP；纯 mux 大流摊到不同连接，交互预留保留。分流指定
+  （youtube/googlevideo→sgun）、安全修复、DoH、负缓存保留。
+  显式 `stripe_enabled: true` 可恢复条带做 A/B。
+- **弃用 main 混合链**：v4.38–v4.45 因真机回归回滚，本版
+  取代之；main 历史保留、不合并。
+- **真机依据**：试点 5G fast.com sgun 190、lax1 170、
+  sanfo 120/loaded 271ms，对回滚版 76/54。
+
 ## v4.37 — 2026-12-15 — 审计第三轮核实小缺口（配服务端 v2.10.11）
 
 - **adaptLoop cap 系数口径**：扩宽 BDP 门的 downCapEst 改用
