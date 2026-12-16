@@ -224,6 +224,8 @@ type Config struct {
 	// 即默认开；服务端不支持时协商自动降级单连接。stripe_enabled:
 	// false 整体关闭（回到 v4.22 行为）。
 	StripeEnabled *bool `yaml:"stripe_enabled"`
+	// PaddingEnabled stealth-padding pilot: bucket padding small frames.
+	PaddingEnabled *bool `yaml:"padding_enabled"`
 	// StripeWidth 条带初始宽度（成员连接数含主连接），默认 4，
 	// 范围 2-8；实际取与池可用连接数、服务端上限的最小值。
 	StripeWidth int `yaml:"stripe_width"`
@@ -703,6 +705,7 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		}
 	}
 	cfg.mu = &sync.RWMutex{}
+	SetPaddingEnabled(cfg.PaddingEnabled == nil || *cfg.PaddingEnabled)
 	cfg.poolMu = &sync.Mutex{}
 	if cfg.SOCKSListen == "" && cfg.HTTPListen == "" {
 		return nil, errors.New("at least one of socks_listen / http_listen is required")

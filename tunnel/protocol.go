@@ -42,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -317,14 +318,61 @@ func buildPaddedPlaintext(payload []byte) ([]byte, error) {
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, err
 	}
-	padLen := int(rnd[0]) // 0-255
+	padLen := paddingLen(len(payload), rnd[:])
 	pt := make([]byte, 0, 2+padLen+len(payload))
 	var tmp [2]byte
 	binary.BigEndian.PutUint16(tmp[:], uint16(padLen))
 	pt = append(pt, tmp[:]...)
-	pt = append(pt, rnd[1:1+padLen]...)
+	pt = append(pt, rnd[3:3+padLen]...)
 	pt = append(pt, payload...)
 	return pt, nil
+}
+
+// stealth-padding pilot: bucket padding for small frames, minimal for bulk.
+// Wire format unchanged: padLen is u16 and baseline unpad accepts any padLen
+// that fits the frame, so old peers decode padded frames without negotiation.
+var paddingEnabled atomic.Bool
+
+func SetPaddingEnabled(v bool) { paddingEnabled.Store(v) }
+func PaddingEnabled() bool     { return paddingEnabled.Load() }
+func paddingLen(bodyLen int, rnd []byte) int {
+	if !paddingEnabled.Load() {
+		return int(rnd[0])
+	}
+	pick := func(buckets []int) int {
+		var cand []int
+		for _, b := range buckets {
+			if b > bodyLen {
+				cand = append(cand, b)
+			}
+		}
+		if len(cand) == 0 {
+			return int(rnd[0]) % 64
+		}
+		target := cand[int(rnd[1])%len(cand)]
+		// jitter inside bucket gap so exact sizes are not a new fingerprint
+		pad := target - bodyLen
+		if pad > 32 {
+			pad -= int(rnd[2]) % 32
+		}
+		if pad < 0 {
+			pad = 0
+		}
+		if pad > 1024 {
+			pad = 1024
+		}
+		return pad
+	}
+	switch {
+	case bodyLen <= 256:
+		return pick([]int{256, 384, 512})
+	case bodyLen <= 1024:
+		return pick([]int{1024, 1280, 1536})
+	case bodyLen <= 4096:
+		return int(rnd[0]) // baseline 0-255
+	default:
+		return int(rnd[0]) % 64 // bulk: avg 31.5 vs baseline 127.5
+	}
 }
 
 // unpadPlaintext 去掉填充，返回载荷。
