@@ -299,3 +299,7 @@ pool_max_age_sec: 300
 # stripe_bbr_cap_gain: 1.5      # 聚合 cap 系数（v4.29，默认 1.5，范围 1.0-2.5）：调小降满载延迟、可能降峰值吞吐
 # stripe_pacing_enabled: true   # 分片 pacing（v4.27，默认开）：令牌桶 1.15×BtlBw 整形上行分片；false 只关整形
 # bulk_pin_default: "node-a"    # 无 youtube/googlevideo 指定规则时的默认指定节点（v4.30，opt-in）
+
+# ALPN 一致性试点（v4.47-alpn1）：默认开，offer [h2, http/1.1]；
+# false 只 offer [http/1.1]（协商回试点前，A/B/回滚用）。
+# alpn_h2_enabled: true

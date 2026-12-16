@@ -16,8 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	utls "github.com/refraction-networking/utls"
 )
 
 // TunnelConn 一条已建立的隧道连接。
@@ -138,7 +136,11 @@ func dialTunnelServerInner(cfg *Config, srv *Server, host string, port int) (*Tu
 	}
 	// 外层 TLS 用 uTLS，ClientHello 模仿 Chrome（HelloChrome_Auto），
 	// 证书校验行为与原来一致（verify_peer / ca_file 在 TLSConfig 里）。
-	conn := utls.UClient(raw, tlsCfg, utls.HelloChrome_Auto)
+	conn, err := newUTLSConn(raw, tlsCfg, cfg.alpnH2())
+	if err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("utls spec: %w", err)
+	}
 	deadline := time.Now().Add(time.Duration(cfg.SetupTimeoutSec) * time.Second)
 	_ = conn.SetDeadline(deadline)
 	if err := conn.Handshake(); err != nil {

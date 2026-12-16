@@ -226,6 +226,10 @@ type Config struct {
 	StripeEnabled *bool `yaml:"stripe_enabled"`
 	// PaddingEnabled stealth-padding pilot: bucket padding small frames.
 	PaddingEnabled *bool `yaml:"padding_enabled"`
+	// AlpnH2Enabled ALPN 一致性试点（v4.47-alpn1）：默认开，ALPN
+	// offer [h2, http/1.1]（Chrome 同款，显式设置见 alpn.go）；
+	// 显式 false 只 offer [http/1.1]，协商回试点前，作 A/B/回滚。
+	AlpnH2Enabled *bool `yaml:"alpn_h2_enabled"`
 	// StripeWidth 条带初始宽度（成员连接数含主连接），默认 4，
 	// 范围 2-8；实际取与池可用连接数、服务端上限的最小值。
 	StripeWidth int `yaml:"stripe_width"`

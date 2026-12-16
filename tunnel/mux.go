@@ -26,8 +26,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	utls "github.com/refraction-networking/utls"
 )
 
 const (
@@ -807,7 +805,11 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
-	conn := utls.UClient(raw, tlsCfg, utls.HelloChrome_Auto)
+	conn, err := newUTLSConn(raw, tlsCfg, cfg.alpnH2())
+	if err != nil {
+		_ = raw.Close()
+		return nil, 0, fmt.Errorf("utls spec: %w", err)
+	}
 	deadline := time.Now().Add(time.Duration(cfg.SetupTimeoutSec) * time.Second)
 	_ = conn.SetDeadline(deadline)
 	if err := conn.Handshake(); err != nil {
