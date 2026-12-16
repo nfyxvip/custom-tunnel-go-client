@@ -55,7 +55,7 @@ const (
 	// 主因之一；V2 recv 16 帧。16 帧在 190Mbps 下约 10ms
 	// 缓冲够吸收调度抖动，慢读者更早背压到服务端 plain
 	// 队列上限（服务端 v2.10.18 自适应 cap）而非在本机堆积。
-	streamRecvBufferFrames = 16
+	streamRecvBufferFrames = 32 // v4.45: match V2 recv bytes 512KB (16x32KB), jitter absorption
 )
 
 // 以下时限是 var 而非 const，供测试调小以快速触发超时路径；生产用默认值。
@@ -809,6 +809,7 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
+		applyNotSentLowat(raw) // v4.45 Linux/Android: kernel queue 64KiB, writer priority effective
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}

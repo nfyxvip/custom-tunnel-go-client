@@ -302,8 +302,8 @@ func TestOpenStreamRetryNewStreamID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openStream with lost first ACK: %v", err)
 	}
-	if cap(s.recv) != streamRecvBufferFrames || streamRecvBufferFrames != 16 {
-		t.Fatalf("stream recv buffer = %d (const %d), want 16 (v4.44)", cap(s.recv), streamRecvBufferFrames)
+	if cap(s.recv) != streamRecvBufferFrames || streamRecvBufferFrames != 32 {
+		t.Fatalf("stream recv buffer = %d (const %d), want 32 (v4.45)", cap(s.recv), streamRecvBufferFrames)
 	}
 	if n := mc.streamCount(); n != 1 {
 		t.Fatalf("streamCount after retry = %d, want 1 (no leaked old stream)", n)
@@ -557,8 +557,8 @@ func TestPoolRefillBackoffGateAndReset(t *testing.T) {
 // 每流接收缓冲 16 帧（v4.44，64->16 降队列驻留）；
 // 上行帧大小不变。
 func TestStreamRecvBufferFrames(t *testing.T) {
-	if streamRecvBufferFrames != 16 {
-		t.Fatalf("streamRecvBufferFrames = %d, want 16 (v4.44)", streamRecvBufferFrames)
+	if streamRecvBufferFrames != 32 {
+		t.Fatalf("streamRecvBufferFrames = %d, want 32 (v4.45)", streamRecvBufferFrames)
 	}
 	// Batch 4：上行帧 32768→16000，与服务端下行同口径落单个 TLS 记录。
 	if RelayChunk != 16000 {

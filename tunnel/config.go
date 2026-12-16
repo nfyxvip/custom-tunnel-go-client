@@ -823,10 +823,10 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		return nil, fmt.Errorf("stripe_threshold_kb %d out of range 64-65536 (0 = default 1024)", cfg.StripeThresholdKB)
 	}
 	if cfg.StripeWindowKB < 0 || cfg.StripeWindowKB > 16384 || (cfg.StripeWindowKB > 0 && cfg.StripeWindowKB < 512) {
-		return nil, fmt.Errorf("stripe_window_kb %d out of range 512-16384 (0 = default 4096)", cfg.StripeWindowKB)
+		return nil, fmt.Errorf("stripe_window_kb %d out of range 512-16384 (0 = default 8192)", cfg.StripeWindowKB)
 	}
 	if cfg.StripeUplinkWindowKB < 0 || cfg.StripeUplinkWindowKB > 16384 || (cfg.StripeUplinkWindowKB > 0 && cfg.StripeUplinkWindowKB < 512) {
-		return nil, fmt.Errorf("stripe_uplink_window_kb %d out of range 512-16384 (0 = default 2048)", cfg.StripeUplinkWindowKB)
+		return nil, fmt.Errorf("stripe_uplink_window_kb %d out of range 512-16384 (0 = default 4096)", cfg.StripeUplinkWindowKB)
 	}
 	if cfg.StripeMaxSessions < 0 || cfg.StripeMaxSessions > 16 {
 		return nil, fmt.Errorf("stripe_max_sessions %d out of range 1-16 (0 = default 4)", cfg.StripeMaxSessions)

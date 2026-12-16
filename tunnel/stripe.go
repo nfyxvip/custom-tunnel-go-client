@@ -79,7 +79,7 @@ func (c *Config) stripeThresholdBytes() int64 {
 }
 
 func (c *Config) stripeDownWindow() int64 {
-	kb := 4096
+	kb := 8192 // v4.45: 4MiB/250ms=134Mbps ceiling too low; BBR cap still binds
 	if c != nil && c.StripeWindowKB > 0 {
 		kb = c.StripeWindowKB
 	}
@@ -87,7 +87,7 @@ func (c *Config) stripeDownWindow() int64 {
 }
 
 func (c *Config) stripeUpWindow() int64 {
-	kb := 2048
+	kb := 4096 // v4.45: 2MiB/250ms=67Mbps ceiling
 	if c != nil && c.StripeUplinkWindowKB > 0 {
 		kb = c.StripeUplinkWindowKB
 	}
@@ -603,6 +603,13 @@ func (s *Stream) upgradeStripe() {
 	// 宽度（旧行为冷池最多等 3 秒，前段全程单连接）；缺的成员
 	// 由自适应扩宽在后台补。零候选时才短等扩池（上限 1 秒）。
 	candidates := s.mc.pool.stripeCandidates(s.mc, width-1)
+	if len(candidates) > 0 && len(candidates) < width-1 {
+		// v4.45: partial aux (pool shrunk to min) - start now but
+		// grow pool in background so adaptLoop restore can reach
+		// nominal width; previously no bump, stuck at width 2.
+		s.mc.pool.bumpSizeForStripe()
+		go func() { _, _ = s.mc.pool.growOneWait(false) }()
+	}
 	waitDeadline := time.Now().Add(time.Second)
 	for len(candidates) == 0 && time.Now().Before(waitDeadline) && !s.closed.Load() {
 		// 候选被交互预留挡住时扩池补连接（至 pool_max_size），
@@ -1909,7 +1916,21 @@ func (sess *stripeSession) adaptLoop() {
 		if alive > effMaxW {
 			sess.shrinkTo(effMaxW)
 		}
-		if alive < effMaxW && rate >= 512<<10 {
+		// v4.45: unconditional restore to nominal initial width
+		// (partial-aux start / aggregate shrink / member death):
+		// signal-gated growth alone can park at width 2 on a clean
+		// plateau path. Still respects reserve (candidates),
+		// aggregate/breaker continues above, delivery backlog,
+		// and 2s grow cooldown. Probe/bypass width=2: no-op.
+		restoreTarget := sess.width
+		if restoreTarget > effMaxW {
+			restoreTarget = effMaxW
+		}
+		if alive < restoreTarget && deliveryBytes <= 1<<20 &&
+			time.Since(sess.adaptLastGrowAt) >= 2*time.Second {
+			sess.adaptLastGrowAt = time.Now()
+			sess.growBy(restoreTarget-alive, "restore-initial")
+		} else if alive < effMaxW && rate >= 512<<10 {
 			perMember := rate / float64(alive)
 			rising := sess.adaptLastRate > 0 && rate > sess.adaptLastRate*1.2 && perMember >= 256<<10
 			capEst := downCapEst

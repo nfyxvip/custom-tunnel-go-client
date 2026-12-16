@@ -851,6 +851,9 @@ func (e *bbrEstimator) resetIfStale(now time.Time) bool {
 func memberCapBytes(enabled bool, capBytes, window int64, width int, rate, avgRate float64, oldFloor int64) int64 {
 	if !enabled {
 		c := window / 2
+		if c > 2<<20 {
+			c = 2 << 20 // v4.45: window doubled; BBR-off residency unchanged
+		}
 		if c < oldFloor {
 			c = oldFloor
 		}
