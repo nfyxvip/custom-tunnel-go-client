@@ -180,6 +180,12 @@ stripe_threshold_kb: 64
 		t.Fatal(err)
 	}
 	t.Cleanup(cfg.ClosePool)
+	// v4.44 延迟门：条带机制测试调小门参数（与
+	// stripe_threshold_kb: 64 同目的，快速触发升级）；
+	// TUN 形态测试（tunShapeConfig）保持生产门值。
+	oldDelay, oldMin := stripeUpgradeDelay, stripeUpgradeMinBytes
+	stripeUpgradeDelay, stripeUpgradeMinBytes = 0, 64<<10
+	t.Cleanup(func() { stripeUpgradeDelay, stripeUpgradeMinBytes = oldDelay, oldMin })
 	// 预热池到 8 条连接（真实使用中客户端常驻、池是热的；冷池时
 	// 升级会主动扩池短等，见 upgradeStripe）。
 	pool := cfg.Pool()

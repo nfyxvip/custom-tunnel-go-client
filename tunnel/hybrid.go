@@ -14,9 +14,9 @@
 //   - 池内并发大流 >= hybridEnterBulkFlows（3）：聚合模式，
 //     新大流走普通 mux（不条带、无 BBR/pacing 整形，流控全交
 //     内核 TCP，与对照工具同构），落点在池连接间摊开；
-//     存量条带会话不杀，降宽到 hybridAggregateWidth（4，v4.43
-//     由 2 抬回：真机 fast 崩塌证明降到 2 是放大器，plain 摊开
-//     靠扩池而非挤压存量会话）让出连接，跑完自然结束；
+//     存量条带会话不杀，降宽到 hybridAggregateWidth（2，
+//     v4.44 收回：plain 避成员已证实，早期会话 carried
+//     四成下行须让路）让出连接，跑完自然结束；
 //   - 并发大流 <= hybridExitBulkFlows（1）且聚合模式已持续
 //     >= hybridMinDwell（5s）：退出聚合，单/双大流照旧条带化
 //     （含 youtube/googlevideo 指定节点池——与测速池互不影响）；
@@ -48,12 +48,30 @@ const (
 	hybridPlainRecheck = 2 * time.Second
 	// hybridAggregateWidth 聚合模式存量条带会话降宽目标：
 	// 不杀会话（字节序/尾部完整），只让出辅助连接给普通流摊开。
-	// v4.43 修复 D：2 -> 4。2026-12-15 真机 sanfo fast 下行
-	// 59/130Kbps 崩塌中，存量会话被压到宽 2 后重传 37% 仍在
-	// 灌、plain 流又叠到成员连接上，降宽成了放大器；plain
-	// 摊开改由 pick 扩池保证（mux.go），存量会话保宽 4 下限，
-	// 待 plain 摊开真机证实后再议是否收紧。
-	hybridAggregateWidth = 4
+	// v4.43 曾 2 -> 4（当时 plain 叠成员连接、降宽成放大器）；
+	// v4.44 收回 2：plain 避成员+扩池摊开已真机证实
+	// （v1.0.45 sanfo plain_opens +291、聚合进入），但 2 个
+	// 早期条带会话宽 8/6 仍 carried 约 40% 下行字节、重传
+	// 8.7%、rtt_avg 1638ms 对 rtprop 425ms——聚合期存量会话
+	// 必须真让路。条带升级延迟（下）使早期会话本就稀少，
+	// 降到 2 只影响测速中途涨到聚合的存量会话。
+	hybridAggregateWidth = 2
+	// stripeUpgradeDelay / stripeUpgradeMinBytes 非视频大流
+	// 条带升级延迟门（v4.44）：预判大流（fast.com 等测速/
+	// CDN 后缀、TUN 反查 hint、同 host 历史）与通用大流不再
+	// 建流/256KiB 即条带，须持续满 2s 且累计 >=1MiB、且
+	// 升级时池内并发大流 <3 才升级。测速多流在 2s 内齐集
+	// 计数进聚合、全程 plain；单条下载 2s 后照常条带。
+	// 视频/指定 bulk（youtube/googlevideo 域名、规则
+	// bulk: true、bulk_pin_default）不延迟，建流即条带。
+)
+
+// stripeUpgradeDelay / stripeUpgradeMinBytes 延迟门参数
+// （var 供条带机制集成测试调小，生产用默认值；TUN 形态
+// 集成测试保持生产值验证真门）。
+var (
+	stripeUpgradeDelay          = 2 * time.Second
+	stripeUpgradeMinBytes int64 = 1 << 20
 )
 
 // hybridEnabled 混合模式开关（默认开，hybrid_enabled: false 关闭）。
@@ -175,6 +193,41 @@ func (p *Pool) hybridEvaluate(extraBulk int) bool {
 		_ = since
 	}
 	return agg
+}
+
+// stripeImmediate 本流是否免延迟立即条带（v4.44）：规则
+// bulk: true / bulk_pin_default（ruleBulk，含安卓 TUN 反查
+// 到视频域名的 hint）或目标本身是 youtube/googlevideo。
+// fast.com 等测速后缀、Netflix CDN、TUN hint、同 host
+// 历史预判与通用大流都不在此列，走延迟门。
+func (s *Stream) stripeImmediate() bool {
+	return s.ruleBulk || isBulkPinHost(s.host)
+}
+
+// VideoBulkHost 导出视频域名判定（v4.44）：安卓 TUN 反查
+// 域名为 youtube/googlevideo 时 hint 带立即条带资格
+// （拨号仍走 IP 字面量，host 本身看不出视频域名）。
+func VideoBulkHost(host string) bool { return isBulkPinHost(host) }
+
+// stripeDelayEligible 延迟门纯判定（v4.44）：immediate 或
+// hybrid 关闭恒放行（关闭=精确旧行为）；其余须年龄
+// >=stripeUpgradeDelay、累计 >=stripeUpgradeMinBytes、
+// 并发大流（含本流）<hybridEnterBulkFlows。返回
+// (放行, 还需等待时长——仅年龄未满时 >0，供定时复查)。
+func stripeDelayEligible(immediate, hybridOn bool, age time.Duration, total int64, activeBulk int) (bool, time.Duration) {
+	if immediate || !hybridOn {
+		return true, 0
+	}
+	if total < stripeUpgradeMinBytes {
+		return false, 0
+	}
+	if age < stripeUpgradeDelay {
+		return false, stripeUpgradeDelay - age
+	}
+	if activeBulk >= hybridEnterBulkFlows {
+		return false, 0
+	}
+	return true, 0
 }
 
 // hybridAllowStripe 条带升级门控：聚合模式下新大流走普通 mux

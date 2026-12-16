@@ -50,14 +50,12 @@ const (
 	// （链路丢包/坏帧）不会误杀整条连接上的全部流。
 	maxConsecutiveBadFrames = 32
 	// streamRecvBufferFrames 每条流的下行接收缓冲（帧数）。
-	// Batch 4 评估（64→16？）：服务端下行帧现 16000B，64 帧=约 1MB/流，
-	// 16 帧=约 256KB/流。队列只在本地读者（Relay→浏览器 socket）跟不上
-	// 时才填充；256KB 在 190Mbps 下约 10ms 缓冲，够吸收 goroutine 调度
-	// 抖动，理论上 16 帧可降慢读场景的排队延迟与内存上限。但用户尚在
-	// 做节点基线复测（参数冻结约定），且 16 帧让 readLoop 更早被单条
-	// 慢流顶住、连累同连接其他流（投递超时才 RESET）。本批保持 64，
-	// 基线测完后建议 A/B 16 与 64 再定。
-	streamRecvBufferFrames = 64
+	// v4.44：64 -> 16（约 1MB/流 -> 256KB/流）。真机
+	// v1.0.45 loaded 1.1s 对 V2 524ms，队列驻留约 7MB 是
+	// 主因之一；V2 recv 16 帧。16 帧在 190Mbps 下约 10ms
+	// 缓冲够吸收调度抖动，慢读者更早背压到服务端 plain
+	// 队列上限（服务端 v2.10.18 自适应 cap）而非在本机堆积。
+	streamRecvBufferFrames = 16
 )
 
 // 以下时限是 var 而非 const，供测试调小以快速触发超时路径；生产用默认值。
@@ -252,6 +250,7 @@ type Stream struct {
 	port       int
 	openedAt   time.Time
 	likelyBulk bool // 建流时预判大流（域名后缀/同 host 历史）
+	ruleBulk   bool // 规则 bulk: true / bulk_pin / 视频 hint（v4.44 立即条带资格，见 stripeImmediate）
 	bulk       atomic.Bool
 	bytesUp    atomic.Int64
 	bytesDown  atomic.Int64
@@ -274,6 +273,8 @@ type Stream struct {
 	// 与已打过 plain 决策日志标记（防每帧/每复查刷日志）。
 	hybridRecheck     atomic.Int64
 	hybridPlainLogged atomic.Bool
+	stripeDelayTimer  atomic.Bool // v4.44 延迟门年龄复查定时器已排（防重复排）
+	stripeDelayLogged atomic.Bool // v4.44 延迟决策日志每流一条
 	writeMu           sync.Mutex
 }
 
@@ -1708,7 +1709,13 @@ func (m *MuxConn) openStream(host string, port int) (*Stream, error) {
 // openStreamClass 同 openStreamDeadline，另带建流时预判的流
 // 类别（Batch B）：预判大流建流成功即占 bulk 名额。
 func (m *MuxConn) openStreamClass(host string, port int, deadline time.Time, class int) (*Stream, error) {
-	return m.openStreamDeadlineClass(host, port, deadline, class)
+	return m.openStreamDeadlineClass(host, port, deadline, class, false)
+}
+
+// openStreamClassRule 同 openStreamClass，ruleBulk 为规则
+// bulk: true / bulk_pin / 视频 hint（v4.44 立即条带资格）。
+func (m *MuxConn) openStreamClassRule(host string, port int, deadline time.Time, class int, ruleBulk bool) (*Stream, error) {
+	return m.openStreamDeadlineClass(host, port, deadline, class, ruleBulk)
 }
 
 // openStreamDeadline 同 openStream，但另受调用方总时限约束
@@ -1716,10 +1723,10 @@ func (m *MuxConn) openStreamClass(host string, port int, deadline time.Time, cla
 // 截止取 openTimeout 与调用方时限的较早者，busy 重试与慢目标
 // 等待都不越过总预算。deadline 零值表示只用 openTimeout。
 func (m *MuxConn) openStreamDeadline(host string, port int, deadline time.Time) (*Stream, error) {
-	return m.openStreamDeadlineClass(host, port, deadline, flowClassInteractive)
+	return m.openStreamDeadlineClass(host, port, deadline, flowClassInteractive, false)
 }
 
-func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.Time, class int) (*Stream, error) {
+func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.Time, class int, ruleBulk bool) (*Stream, error) {
 	reservationHeld := true
 	defer func() {
 		if reservationHeld {
@@ -1729,7 +1736,11 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 	if m.dead.Load() {
 		return nil, io.ErrClosedPipe
 	}
-	openBody, err := json.Marshal(MuxOpenData{Host: host, Port: port})
+	// v4.44：OPEN 带 bulk 标记（预判大流），服务端据此定
+	// 下行队列类别——TUN 拨 IP 字面量时服务端域名后缀判定
+	// 失效、测速流曾被当交互流进优先队列。旧服务端忽略
+	// 未知 JSON 字段；旧客户端不带，服务端回落域名判定。
+	openBody, err := json.Marshal(MuxOpenData{Host: host, Port: port, Bulk: class == flowClassBulk})
 	if err != nil {
 		return nil, err
 	}
@@ -1759,6 +1770,7 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 			port:       port,
 			openedAt:   time.Now(),
 			likelyBulk: class == flowClassBulk,
+			ruleBulk:   ruleBulk,
 		}
 		m.streams[id] = s
 		m.mu.Unlock()
@@ -3068,6 +3080,15 @@ func DialStreamViaBulk(cfg *Config, server, host string, port int, bulk bool) (i
 	return dialStreamRouted(cfg, server, host, port, dialOpts{negCache: true, dohRetry: true, bulk: bulk})
 }
 
+// DialStreamViaBulkHint 同 DialStreamViaBulk，hint=true 表示
+// bulk 只是预判 hint（安卓 TUN 反查域名为测速/CDN 大流
+// 域名，v4.44）：预判大流照常（计数/落点/OPEN bulk 标记），
+// 但条带升级走延迟门，不立即条带。视频域名 hint 由调用方
+// 传 hint=false（VideoBulkHost 判定）保立即条带。
+func DialStreamViaBulkHint(cfg *Config, server, host string, port int, bulk, hint bool) (io.ReadWriteCloser, error) {
+	return dialStreamRouted(cfg, server, host, port, dialOpts{negCache: true, dohRetry: true, bulk: bulk, bulkHint: hint})
+}
+
 // dialOpts dialStreamRouted 的开关。DoH 隧道回落拨端点域名时
 // 两者都关：负缓存不能把 DoH 端点本身挡住，DoH IPv4 重试更不能
 // 反过来查 DoH 解析端点域名（与在飞查询 singleflight 死锁）。
@@ -3075,6 +3096,7 @@ type dialOpts struct {
 	negCache bool
 	dohRetry bool
 	bulk     bool // 规则 bulk: true（v4.25 预判大流）
+	bulkHint bool // bulk 仅为预判 hint（v4.44：条带走延迟门）
 }
 
 // dialStreamRouted DialStream/DialStreamVia 的共同实现。
@@ -3094,7 +3116,7 @@ func dialStreamRouted(cfg *Config, server, host string, port int, opts dialOpts)
 		return nil, ErrNegativeCached
 	}
 	start := time.Now()
-	conn, err := dialStreamOnce(cfg, server, host, port, opts.bulk)
+	conn, err := dialStreamOnce(cfg, server, host, port, opts.bulk, opts.bulkHint)
 	// 首试耗时已很长（服务端拨号超时类）说明目标大概率真不可达，
 	// 不再叠加一轮 DoH+OPEN 把失败拖到分钟级；快速 RESET 才重试。
 	if err == nil || !opts.dohRetry || !errors.Is(err, ErrTargetConnectFailed) || !IsDomainHost(host) ||
@@ -3125,7 +3147,7 @@ func dialStreamRouted(cfg *Config, server, host string, port int, opts dialOpts)
 		}
 		stats.dohRetry.Add(1)
 		log.Printf("mux: open %s reset by server, retrying via DoH-resolved IPv4 %s", TargetTag(host, port), TargetTag(ip4.String(), port))
-		conn, rerr := dialStreamOnce(cfg, server, ip4.String(), port, opts.bulk)
+		conn, rerr := dialStreamOnce(cfg, server, ip4.String(), port, opts.bulk, opts.bulkHint)
 		if rerr == nil {
 			stats.dohRetryOK.Add(1)
 			noteRoutedResult(cfg, server, host, port, conn, nil, useNegCache)
@@ -3201,7 +3223,7 @@ func (c *Config) fallbackOrder(preferred string, includePreferred bool) []*Serve
 // server 为规则指定节点（空 = 当前节点，Batch A）：指定节点用它
 // 自己的池；它近期 down 时直接用当前节点池（快速故障转移，不等
 // 超时）；池拨号失败回落 v2 时按 fallbackOrder 试其余节点。
-func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (io.ReadWriteCloser, error) {
+func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk, bulkHint bool) (io.ReadWriteCloser, error) {
 	activeName := cfg.ActiveServerName()
 	preferred := server
 	orderPreferred := preferred
@@ -3291,7 +3313,7 @@ func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (
 		if mc := pool.pickForClassStack(triedBusy, flowClass, bulkAllowStack); mc != nil {
 			wasBulkConn := mc.isBulkConn()
 			openStart := time.Now()
-			s, err := mc.openStreamClass(host, port, overallDeadline, flowClass)
+			s, err := mc.openStreamClassRule(host, port, overallDeadline, flowClass, ruleBulk && !bulkHint)
 			// Batch B 节点质量：建流成败/耗时（busy/target-failed
 			// 在 noteNodeOpenResult 内分开记）。
 			cfg.noteNodeOpenResult(mc.serverName, err, time.Since(openStart))

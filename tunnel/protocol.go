@@ -677,10 +677,13 @@ func ParseResetReason(body []byte) byte {
 
 const MaxStreamsPerConn = 64 // 每条隧道连接的流上限（与服务端一致）
 
-// MuxOpenData OPEN 帧的帧体。
+// MuxOpenData OPEN 帧的帧体。Bulk 为预判大流标记
+// （v4.44，omitempty：旧服务端忽略未知字段，旧客户端
+// 不带时服务端回落目标域名后缀判定）。
 type MuxOpenData struct {
 	Host string `json:"host"`
 	Port int    `json:"port"`
+	Bulk bool   `json:"bulk,omitempty"`
 }
 
 // BuildMuxPayload 把帧类型 + 流 ID + 帧体拼成 v3 载荷（再由 BuildDataFrame 加密打包）。

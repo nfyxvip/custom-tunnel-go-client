@@ -220,10 +220,11 @@ func TestCloseAuxBeforeAbortSendsFrameClose(t *testing.T) {
 	}
 }
 
-// D：聚合降宽目标下限 4。
+// D：聚合降宽目标 2（v4.44 收回：plain 避成员已真机
+// 证实，存量早期会话 carried 四成下行须真让路）。
 func TestHybridAggregateWidthFloor(t *testing.T) {
-	if hybridAggregateWidth != 4 {
-		t.Fatalf("hybridAggregateWidth = %d, want 4 (v4.43: narrowing to 2 suspended)", hybridAggregateWidth)
+	if hybridAggregateWidth != 2 {
+		t.Fatalf("hybridAggregateWidth = %d, want 2 (v4.44)", hybridAggregateWidth)
 	}
 }
 
@@ -270,7 +271,7 @@ console_listen: "off"
 func TestIntegrationHybridTunShapeIPLiteral(t *testing.T) {
 	port := startRealServerPort(t, "")
 	cfg := tunShapeConfig(t, port, "")
-	host, tport, want := downloadTarget(t, 6<<20, 2*time.Millisecond)
+	host, tport, want := downloadTarget(t, 6<<20, 25*time.Millisecond) // v4.44 延迟门：流须活过 2s 验证聚合挡升级
 	if host != "127.0.0.1" {
 		t.Fatalf("target host = %s, want IP literal (TUN shape)", host)
 	}
@@ -386,8 +387,8 @@ func TestIntegrationHybridTunShapeIPLiteral(t *testing.T) {
 	if st.HybridEnter < 1 {
 		t.Fatalf("aggregate never entered on IP-literal flows: pools=%v", st.HybridPools)
 	}
-	if st.StripeSessions > 2 {
-		t.Fatalf("stripe sessions = %d, want <=2 (rest plain); pools=%v", st.StripeSessions, st.HybridPools)
+	if st.StripeSessions > 1 {
+		t.Fatalf("stripe sessions = %d, want <=1 (v4.44 delay gate, rest plain); pools=%v", st.StripeSessions, st.HybridPools)
 	}
 	if st.HybridPlainHeld < 1 {
 		t.Fatalf("plain-held decisions = %d, want >=1", st.HybridPlainHeld)

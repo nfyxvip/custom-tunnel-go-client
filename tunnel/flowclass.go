@@ -131,9 +131,10 @@ type flowState struct {
 	growRising           atomic.Int64 // 扩宽原因：速率爬升
 	growSuppressed       atomic.Int64 // 交付积压抑制扩宽次数
 	// v4.42 混合模式计数（hybrid.go）：模式切换与 plain 决策。
-	hybridEnter     atomic.Int64 // 进入聚合模式次数（全池合计）
-	hybridExit      atomic.Int64 // 退出聚合模式次数
-	hybridPlainHeld atomic.Int64 // 聚合期条带升级被门控走普通 mux 次数
+	hybridEnter         atomic.Int64 // 进入聚合模式次数（全池合计）
+	hybridExit          atomic.Int64 // 退出聚合模式次数
+	hybridPlainHeld     atomic.Int64 // 聚合期条带升级被门控走普通 mux 次数
+	hybridStripeDelayed atomic.Int64 // v4.44 非视频大流条带升级被延迟门拦下流数
 }
 
 // noteGap 记录一次下行缺口填补时长。
@@ -286,7 +287,7 @@ func (c *Config) StartFlowStatsLogger() {
 					agg = float64(bytes-lastBytes) * 8 / now.Sub(lastAt).Seconds() / 1e6
 				}
 				lastAt, lastBytes = now, bytes
-				line := fmt.Sprintf("stats: agg_mbps=%.1f stripe_sessions=%d active_flows=%d join_ok=%d join_fail=%d shards_down=%d shards_up=%d retrans=%d retx_nack=%d retx_mloss=%d dup_shards=%d reorder_rate=%.4f dup_rate=%.4f gap_avg_ms=%.0f gap_hist=%v pace_waits=%d pace_wait_avg_ms=%.1f pace_wait_max_ms=%.1f queue_wait_inter_avg_ms=%.1f queue_wait_bulk_avg_ms=%.1f rtt_loaded_avg_ms=%.0f rtprop_avg_ms=%.0f win_resend=%d breaker_trips=%d grow_reorder=%d grow_pressure=%d grow_rising=%d grow_suppressed=%d reorder_q=%d delivery_q=%d hybrid=%v hybrid_enter=%d hybrid_exit=%d hybrid_plain_held=%d hybrid_pools=%v",
+				line := fmt.Sprintf("stats: agg_mbps=%.1f stripe_sessions=%d active_flows=%d join_ok=%d join_fail=%d shards_down=%d shards_up=%d retrans=%d retx_nack=%d retx_mloss=%d dup_shards=%d reorder_rate=%.4f dup_rate=%.4f gap_avg_ms=%.0f gap_hist=%v pace_waits=%d pace_wait_avg_ms=%.1f pace_wait_max_ms=%.1f queue_wait_inter_avg_ms=%.1f queue_wait_bulk_avg_ms=%.1f rtt_loaded_avg_ms=%.0f rtprop_avg_ms=%.0f win_resend=%d breaker_trips=%d grow_reorder=%d grow_pressure=%d grow_rising=%d grow_suppressed=%d reorder_q=%d delivery_q=%d hybrid=%v hybrid_enter=%d hybrid_exit=%d hybrid_plain_held=%d hybrid_stripe_delayed=%d hybrid_pools=%v",
 					agg, st.StripeSessions, len(st.StripeFlows), st.StripeJoinOK, st.StripeJoinFail,
 					st.StripeShardsDown, st.StripeShardsUp, st.StripeRetransmit, st.StripeRetxNack,
 					st.StripeRetxMemberLoss, st.StripeDupShards, st.ReorderRate, st.DupShardRate,
@@ -294,7 +295,7 @@ func (c *Config) StartFlowStatsLogger() {
 					st.WriteWaitInterAvgMs, st.WriteWaitBulkAvgMs, st.RTTLoadedAvgMs, st.RTpropAvgMs,
 					st.StripeWindowResend, st.StripeBreakerTrips, st.GrowReorder, st.GrowPressure,
 					st.GrowRising, st.GrowSuppressed, st.ReorderQueueBytes, st.DeliveryQueueBytes,
-					st.HybridEnabled, st.HybridEnter, st.HybridExit, st.HybridPlainHeld, st.HybridPools)
+					st.HybridEnabled, st.HybridEnter, st.HybridExit, st.HybridPlainHeld, st.HybridStripeDelayed, st.HybridPools)
 				if line == last {
 					continue
 				}
@@ -546,11 +547,12 @@ type FlowStats struct {
 	BreakerState         string           `json:"breakerState"` // 当前节点池熔断状态
 	// v4.42 混合模式（hybrid.go）：开关、切换/门控计数与每池
 	// 模式+大流构成（plain vs striped），A/B 生效可核。
-	HybridEnabled   bool             `json:"hybridEnabled"`
-	HybridEnter     int64            `json:"hybridEnter"`
-	HybridExit      int64            `json:"hybridExit"`
-	HybridPlainHeld int64            `json:"hybridPlainHeld"`
-	HybridPools     []HybridPoolStat `json:"hybridPools"`
+	HybridEnabled       bool             `json:"hybridEnabled"`
+	HybridEnter         int64            `json:"hybridEnter"`
+	HybridExit          int64            `json:"hybridExit"`
+	HybridPlainHeld     int64            `json:"hybridPlainHeld"`
+	HybridStripeDelayed int64            `json:"hybridStripeDelayed"`
+	HybridPools         []HybridPoolStat `json:"hybridPools"`
 }
 
 // FlowStats 返回流分配计数器快照。
@@ -629,6 +631,7 @@ func (c *Config) FlowStats() FlowStats {
 	st.HybridEnter = f.hybridEnter.Load()
 	st.HybridExit = f.hybridExit.Load()
 	st.HybridPlainHeld = f.hybridPlainHeld.Load()
+	st.HybridStripeDelayed = f.hybridStripeDelayed.Load()
 	st.HybridPools = c.hybridPoolStats()
 	return st
 }

@@ -28,6 +28,10 @@ type RouteDecision struct {
 	// Bulk 规则 bulk: true 标记（v4.25）：命中流建流即预判
 	// 大流、立即条带化。仅 proxy 动作有意义。
 	Bulk bool
+	// BulkHint Bulk 仅为预判 hint（安卓 TUN 反查域名，
+	// v4.44）：预判大流但条带升级走延迟门；视频域名
+	// hint 不置此位（立即条带）。规则决策恒 false。
+	BulkHint bool
 }
 
 // Route 返回目标 host 的路由动作："proxy" 或 "direct"（兼容旧调用方）。

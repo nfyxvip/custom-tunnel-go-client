@@ -307,7 +307,53 @@ func (s *Stream) maybeTriggerStripe() {
 	if s.stripePtr.Load() != nil {
 		return
 	}
-	if !s.likelyBulk {
+	// v4.44 条带升级延迟门：非视频大流（测速/CDN 预判、
+	// TUN hint、通用大流）须持续满 stripeUpgradeDelay 且
+	// 累计 >=stripeUpgradeMinBytes、升级时并发大流 <3。
+	// 测速多流 2s 内齐集计数进聚合、全程 plain，不再有
+	// 早期条带会话 carried 四成下行；单下载满门照常升级。
+	// immediate（规则 bulk/视频）与 hybrid 关闭走旧触发。
+	if !s.stripeImmediate() && cfg.hybridEnabled() {
+		total := s.bytesUp.Load() + s.bytesDown.Load()
+		age := time.Since(s.openedAt)
+		if s.openedAt.IsZero() {
+			age = 0
+		}
+		activeBulk := 0
+		if total >= stripeUpgradeMinBytes && age >= stripeUpgradeDelay {
+			activeBulk, _, _ = s.mc.pool.bulkFlowCounts()
+		}
+		ok, wait := stripeDelayEligible(false, true, age, total, activeBulk)
+		if !ok {
+			if wait > 0 && s.stripeDelayTimer.CompareAndSwap(false, true) {
+				// 字节已够只差年龄：流可能恰在此时停顿
+				// （noteBytes 不再触发），排一次定时复查。
+				time.AfterFunc(wait+10*time.Millisecond, func() {
+					s.stripeDelayTimer.Store(false)
+					s.maybeTriggerStripe()
+				})
+			}
+			// 延迟期间也要推进聚合状态机：本流已计入大流
+			// 数时评估，>=3 即进聚合（plain 落点摊开、存量
+			// 会话降宽、决策日志都依赖模式真进入，不能等
+			// 某条流满延迟门才发现聚合）。聚合中记一次
+			// plain 决策（与 hybridAllowStripe 同口径）。
+			if s.countsAsBulk(cfg) && s.mc.pool.hybridEvaluate(0) &&
+				s.hybridPlainLogged.CompareAndSwap(false, true) {
+				cfg.ensureFlow().hybridPlainHeld.Add(1)
+				bulk, plain, striped := s.mc.pool.bulkFlowCounts()
+				log.Printf("hybrid: plain mux flow (aggregate, stripe delayed) host=%s server=%s active_bulk=%d plain=%d striped=%d",
+					TargetTag(s.host, s.port), s.mc.serverName, bulk, plain, striped)
+			}
+			if total >= stripeSustainedBytes && s.stripeDelayLogged.CompareAndSwap(false, true) {
+				cfg.ensureFlow().hybridStripeDelayed.Add(1)
+				log.Printf("hybrid: stripe upgrade delayed (non-video bulk, need %s+%dKiB, bulk<%d) host=%s server=%s age=%s bytes=%d",
+					stripeUpgradeDelay, stripeUpgradeMinBytes>>10, hybridEnterBulkFlows,
+					TargetTag(s.host, s.port), s.mc.serverName, age.Round(time.Millisecond), total)
+			}
+			return
+		}
+	} else if !s.likelyBulk {
 		total := s.bytesUp.Load() + s.bytesDown.Load()
 		if total < cfg.stripeThresholdBytes() && !s.sustainedBulkRate(total) {
 			return
@@ -677,12 +723,12 @@ func (s *Stream) upgradeStripe() {
 		f := cfg.ensureFlow()
 		f.registerStripeSession(sess)
 		f.stripeSessions.Add(1)
-		if s.likelyBulk {
+		if s.stripeImmediate() {
 			f.stripePreemptive.Add(1)
 		}
 	}
 	log.Printf("stripe: upgraded width=%d members=%d max=%d preemptive=%v host=%s server=%s",
-		width, joined+1, maxW, s.likelyBulk, TargetTag(s.host, s.port), s.mc.serverName)
+		width, joined+1, maxW, s.stripeImmediate(), TargetTag(s.host, s.port), s.mc.serverName)
 	go sess.adaptLoop()
 	// 等 ACK：丢失则重发 BEGIN（服务端幂等）。不持 writeMu，
 	// 上行分片可先行（服务端 BEGIN 处理后才交付，顺序由服务端保证）。
