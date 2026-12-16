@@ -54,3 +54,63 @@ func TestPaddingDistributionOverhead(t *testing.T) {
 	}
 	SetPaddingEnabled(false)
 }
+
+// Hot-path regression: buildFrame itself must apply bucket padding when
+// enabled (audit found it hardcoded 0-255, uplink unpadded), bulk stays
+// minimal, disabled stays baseline, and frames round-trip.
+func TestPaddingHotPathBuildFrame(t *testing.T) {
+	key := make([]byte, 32)
+	codec, err := newFrameCodec(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	measure := func(enabled bool, bodyLen int) (min, max int, avg float64) {
+		SetPaddingEnabled(enabled)
+		min, max = 1<<30, 0
+		sum := 0
+		for i := 0; i < 300; i++ {
+			fr, err := codec.buildMuxV4(1, 7, make([]byte, bodyLen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// frame = 2 len + 24 nonce + 5 header + 2 padLen + pad + body + 16 tag
+			pad := len(fr) - (2 + 24 + 5 + 2 + bodyLen + 16)
+			if pad < min {
+				min = pad
+			}
+			if pad > max {
+				max = pad
+			}
+			sum += pad
+			typ, id, out, err := codec.readMuxV4(bytes.NewReader(fr))
+			if err != nil || typ != 1 || id != 7 || len(out) != bodyLen {
+				t.Fatalf("roundtrip typ=%d id=%d len=%d err=%v", typ, id, len(out), err)
+			}
+		}
+		return min, max, float64(sum) / 300
+	}
+	defer SetPaddingEnabled(false)
+	if mn, mx, avg := measure(true, 10); mn < 200 || mx > 1024 || avg < 250 {
+		t.Fatalf("enabled small pad min=%d max=%d avg=%.0f, want bucket >=200", mn, mx, avg)
+	}
+	if _, mx, avg := measure(true, 16000); mx > 63 || avg > 40 {
+		t.Fatalf("enabled bulk pad max=%d avg=%.0f, want <=63", mx, avg)
+	}
+	if _, mx, _ := measure(false, 10); mx > 255 {
+		t.Fatalf("disabled pad max=%d, want baseline <=255", mx)
+	}
+	// buildPaddedPlaintext must not panic for bucket pads >255.
+	SetPaddingEnabled(true)
+	for _, n := range []int{0, 10, 100, 500, 16000} {
+		for i := 0; i < 100; i++ {
+			pt, err := buildPaddedPlaintext(make([]byte, n))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := unpadPlaintext(pt)
+			if err != nil || len(out) != n {
+				t.Fatalf("n=%d len=%d err=%v", n, len(out), err)
+			}
+		}
+	}
+}

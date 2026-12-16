@@ -314,7 +314,7 @@ func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripe
 // Batch 4 后热路径走 frameCodec.buildFrame 单缓冲原地构建，本函数只留给
 // 兼容/测试路径；随机填充与 nonce 合并为一次 rand.Read（见 buildFrame）。
 func buildPaddedPlaintext(payload []byte) ([]byte, error) {
-	var rnd [1 + 255]byte
+	var rnd [3 + 1024]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, err
 	}
@@ -420,13 +420,16 @@ const (
 // 复用帧在明文内的流头（其余帧 nil）。M-5：帧长 ≤65535 校验在分配前做
 // （按实际 padLen 算，超了返回错误，不静默截断）。
 func (c *frameCodec) buildFrame(outerHeader, innerPrefix, body []byte, aad aadKind) ([]byte, error) {
-	// 一次 rand 取齐 nonce(24) + padLen(1) + 填充(≤255)：旧实现每帧
-	// 2-3 次 crypto/rand（每次一次 getrandom 系统调用）。
-	var rnd [24 + 1 + 255]byte
+	// 一次 rand 取齐 nonce(24) + 填充选择(3) + 填充(≤1024)。
+	var rnd [24 + 3 + 1024]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, err
 	}
-	padLen := int(rnd[24])
+	padLen := paddingLen(len(innerPrefix)+len(body), rnd[24:])
+	// 大帧贴近上限时缩填充而非报错（填充不改变载荷语义）。
+	if maxPad := MaxFrameLen - (24 + len(outerHeader) + 2 + len(innerPrefix) + len(body) + 16); padLen > maxPad {
+		padLen = max(maxPad, 0)
+	}
 	ptLen := 2 + padLen + len(innerPrefix) + len(body)
 	totalLen := 24 + len(outerHeader) + ptLen + 16 // 16 = Poly1305 tag
 	if totalLen > MaxFrameLen {
@@ -439,7 +442,7 @@ func (c *frameCodec) buildFrame(outerHeader, innerPrefix, body []byte, aad aadKi
 	ctOff := 26 + len(outerHeader)
 	pt := out[ctOff : ctOff+ptLen]
 	binary.BigEndian.PutUint16(pt[:2], uint16(padLen))
-	copy(pt[2:], rnd[25:25+padLen])
+	copy(pt[2:], rnd[27:27+padLen])
 	copy(pt[2+padLen:], innerPrefix)
 	copy(pt[2+padLen+len(innerPrefix):], body)
 	var aadBytes []byte
