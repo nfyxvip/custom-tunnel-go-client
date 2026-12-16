@@ -2,6 +2,10 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.48 — 2026-12-16 — ALPN 一致性正式版（配服务端 v2.11.2）
+
+- lsj33 真机试点通过后推广。显式 offer [h2, http/1.1]，`alpn_h2_enabled` 默认开，false 只 offer http/1.1 作回滚；连旧服务端协商 http/1.1 照常。
+
 ## v4.47-alpn1 — 2026-12-16 — ALPN 一致性试点（配服务端 v2.11.1-alpn1，仅 lsj33）
 
 - 核实 HelloChrome_Auto 本就 offer [h2, http/1.1]；现显式设置 spec ALPN 扩展 + NextProtos（不依赖 preset 内部值）。`alpn_h2_enabled` 默认开；false 只 offer [http/1.1]，协商回试点前作 A/B/回滚。试点客户端连旧服务端协商 http/1.1 照常；数据路径不变。
