@@ -30,16 +30,17 @@ import (
 
 const (
 	// DefaultPoolSize 连接池默认大小（配置 pool_size 可改，范围 1-64）。
-	// v4.5 从 4 改成 8：流摊到更多条 TLS 连接上，每条带更少的流量、
-	// 更慢被限速，队头阻塞也更小。
-	DefaultPoolSize = 8
+	// v4.49 连接数收敛正式版：默认 4/2/8（lsj33 真机试点下行
+	// 130/160、loaded 471ms，不低于同段 8/4/16），减少长连接特征；
+	// 大流仍可在上限内扩池。显式配置可恢复更大池。
+	DefaultPoolSize = 4
 	// DefaultPoolMaxAgeSec 池连接默认最长存活时间（秒，配置 pool_max_age_sec 可改）。
 	// v4.5 轮换：长连接跑大流量久了会被越压越慢，到时自动换新连接。
 	DefaultPoolMaxAgeSec = 300
 	// DefaultPoolMinSize / DefaultPoolMaxSize 自适应池的下限/上限
 	// （配置 pool_min_size / pool_max_size 可改）。
-	DefaultPoolMinSize = 4
-	DefaultPoolMaxSize = 32 // v4.25：16→32（起始仍 8，空闲缩回）
+	DefaultPoolMinSize = 2
+	DefaultPoolMaxSize = 8
 	// poolRefillInterval 池后台补连接的检查间隔。
 	poolRefillInterval = 5 * time.Second
 	// maxConsecutiveBadFrames 连续坏帧上限（与服务端 H-6 同口径）：
