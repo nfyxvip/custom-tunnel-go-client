@@ -307,7 +307,8 @@ type Config struct {
 	// mu 保护 servers / active / 顶层节点字段：控制台切节点时与 DialTunnel 并发读写。
 	// 用指针：browserConfig() 会复制整个 Config，复制锁值会被 go vet 报错，
 	// 复制指针则两份配置共用同一把锁（它们本来就共享 servers 列表）。
-	mu *sync.RWMutex `yaml:"-"`
+	mu         *sync.RWMutex `yaml:"-"`
+	configPath string        `yaml:"-"`
 }
 
 // PSK 返回当前节点的预共享密钥（解码后）。
@@ -893,6 +894,10 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 		log.Printf("config: pool_max_size %d < pool_size %d, aligned to pool_size", cfg.PoolMaxSize, cfg.PoolSize)
 		cfg.PoolMaxSize = cfg.PoolSize
 	}
+	if abs, err := filepath.Abs(path); err == nil {
+		cfg.configPath = abs
+	}
+	cfg.applyPoolOverrideFile()
 	if err := cfg.resolveServers(serverName); err != nil {
 		return nil, err
 	}

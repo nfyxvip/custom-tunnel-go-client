@@ -67,6 +67,7 @@ func (s *Server) Serve() error {
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/server", s.handleSwitchServer)
 	mux.HandleFunc("/api/proxy", s.handleProxy)
+	mux.HandleFunc("/api/pool", s.handlePool)
 	mux.HandleFunc("/api/test", s.handleTest)
 	mux.HandleFunc("/api/exit", s.handleExit)
 	mux.HandleFunc("/api/cleanup-browser", s.handleCleanupBrowser)
@@ -208,6 +209,9 @@ type statusResp struct {
 	NodeQuality []tunnel.NodeQualityStat `json:"nodeQuality"`
 	Flow        tunnel.FlowStats         `json:"flow"`
 	AutoSwitch  tunnel.AutoSwitchStatus  `json:"autoSwitch"`
+	PoolSize    int                      `json:"poolSize"`
+	PoolMinSize int                      `json:"poolMinSize"`
+	PoolMaxSize int                      `json:"poolMaxSize"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +219,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	geoipVer, geositeVer := tunnel.GeoDataVersions()
+	poolSize, poolMin, poolMax := s.cfg.PoolProfile()
 	writeJSON(w, statusResp{
 		Active:         s.cfg.ActiveServerName(),
 		Servers:        s.cfg.ServerNames(),
@@ -233,6 +238,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		NodeQuality:    s.cfg.NodeQualityStats(),
 		Flow:           s.cfg.FlowStats(),
 		AutoSwitch:     s.cfg.AutoSwitchStatus(),
+		PoolSize:       poolSize, PoolMinSize: poolMin, PoolMaxSize: poolMax,
 	})
 }
 
@@ -443,4 +449,32 @@ func (s *Server) handleCleanupBrowser(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+type poolReq struct {
+	PoolSize    int `json:"pool_size"`
+	PoolMinSize int `json:"pool_min_size"`
+	PoolMaxSize int `json:"pool_max_size"`
+}
+
+func (s *Server) handlePool(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuth(w, r) {
+		return
+	}
+	var req poolReq
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if err := s.cfg.SetPoolProfile(req.PoolSize, req.PoolMinSize, req.PoolMaxSize); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "poolSize": req.PoolSize, "poolMinSize": req.PoolMinSize, "poolMaxSize": req.PoolMaxSize})
 }

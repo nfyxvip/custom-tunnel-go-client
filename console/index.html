@@ -63,6 +63,23 @@
   </div>
 
   <div class="card">
+    <h2>连接池</h2>
+    <div class="row"><span class="label">当前池</span><span class="value" id="poolCur">…</span></div>
+    <div class="nodes">
+      <button onclick="setPool(4,2,8)">隐蔽 4/2/8</button>
+      <button onclick="setPool(6,3,12)">均衡 6/3/12</button>
+      <button onclick="setPool(8,4,16)">速度 8/4/16</button>
+    </div>
+    <div style="margin-top:8px">
+      大小 <input id="poolSize" type="number" min="1" max="16" style="width:56px">
+      最小 <input id="poolMin" type="number" min="1" max="16" style="width:56px">
+      最大 <input id="poolMax" type="number" min="1" max="16" style="width:56px">
+      <button onclick="setPoolCustom()">应用</button>
+    </div>
+    <div class="msg" id="poolMsg">须满足 1≤最小≤大小≤最大≤16；应用后数秒内收敛并持久化，不切断现有连接。</div>
+  </div>
+
+  <div class="card">
     <h2>系统代理</h2>
     <button class="big-btn off" id="proxyBtn" onclick="toggleProxy()">开启系统代理</button>
     <div class="msg" id="proxyMsg">开启后全系统流量按分流规则走隧道；关闭后恢复之前的状态。</div>
@@ -132,6 +149,7 @@ async function refresh() {
   try {
     state = await apiJSON('/api/status', { headers: { 'X-Console-Token': CONSOLE_TOKEN } });
     document.getElementById('active').textContent = state.active || '—';
+    document.getElementById('poolCur').textContent = state.poolSize + '/' + state.poolMinSize + '/' + state.poolMaxSize;
     document.getElementById('proxy').innerHTML = state.proxySupported
       ? (state.proxyEnabled ? '<span class="ok">已开启</span>' : '<span class="bad">已关闭</span>')
       : '<span class="muted">当前系统不支持</span>';
@@ -333,5 +351,16 @@ async function cleanupBrowser() {
 refresh();
 setInterval(refresh, 5000);
 </script>
+
+<script>
+async function setPool(size,min,max){
+  const msg=document.getElementById('poolMsg');
+  try{ const d=await apiJSON('/api/pool',{method:'POST',headers:{'Content-Type':'application/json','X-Console-Token':CONSOLE_TOKEN},body:JSON.stringify({pool_size:size,pool_min_size:min,pool_max_size:max})});
+    msg.textContent=d.ok?('已应用 '+size+'/'+min+'/'+max):('失败：'+d.error); refresh();
+  }catch(e){ msg.textContent='失败：'+e; }
+}
+function setPoolCustom(){ setPool(+document.getElementById('poolSize').value,+document.getElementById('poolMin').value,+document.getElementById('poolMax').value); }
+</script>
 </body>
 </html>
+
