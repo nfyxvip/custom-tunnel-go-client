@@ -67,6 +67,23 @@ func alpnSpec(enabled bool) (*utls.ClientHelloSpec, error) {
 	if !found {
 		exts = append(exts, &utls.ALPNExtension{AlpnProtocols: protos})
 	}
+	// stealth1 会话恢复：HelloChrome_Auto（Chrome 133）spec 不带
+	// pre_shared_key 扩展（只有 PSKKeyExchangeModes + TLS1.2 的
+	// SessionTicket），只设 ClientSessionCache 时 utls 会因
+	// 「恢复已启用但 spec 无 PSK 扩展」panic。补 UtlsPreSharedKey
+	// Extension 并固定放末尾（RFC 8446 要求 pre_shared_key 必须
+	// 是最后一个扩展；Chrome 带 ticket 时同样在末尾、且不参与
+	// 扩展洗牌）。无 ticket 时靠 config.OmitEmptyPsk=true 省略
+	// 上线形态，首连与试点前一致；有 ticket 后才真正恢复。
+	hasPSK := false
+	for _, e := range exts {
+		if _, ok := e.(*utls.UtlsPreSharedKeyExtension); ok {
+			hasPSK = true
+		}
+	}
+	if !hasPSK {
+		exts = append(exts, &utls.UtlsPreSharedKeyExtension{})
+	}
 	spec.Extensions = exts
 	return &spec, nil
 }
@@ -76,6 +93,10 @@ func alpnSpec(enabled bool) (*utls.ClientHelloSpec, error) {
 // （tlsConfig() 返回 Clone，满足）。
 func newUTLSConn(raw net.Conn, tlsCfg *utls.Config, alpnH2 bool) (*utls.UConn, error) {
 	tlsCfg.NextProtos = alpnProtos(alpnH2)
+	// stealth1：spec 带 PSK 扩展，无 ticket 时必须省略上线
+	// （否则 utls ErrEmptyPsk）；统一在此设置，调用方传手工
+	// 配置（测试）也不会漏。
+	tlsCfg.OmitEmptyPsk = true
 	spec, err := alpnSpec(alpnH2)
 	if err != nil {
 		return nil, err

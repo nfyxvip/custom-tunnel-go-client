@@ -79,6 +79,19 @@ type Server struct {
 	tlsCached       *utls.Config
 	tlsCachedVerify bool
 	tlsCachedCA     string
+	// tlsSessionCache 会话恢复缓存（stealth1 试点）：每节点一份，
+	// 指针持有使 Server 值拷贝共享同一缓存；tlsConfig 每次 Clone
+	// 出的配置都指向它，池内多条连接与重连复用同一批 ticket，
+	// 与 Chrome 对同一站点复用会话一致。此前 ClientSessionCache
+	// 为 nil，每条连接都是完整握手（无 PSK 扩展），与浏览器
+	// 行为不一致、也是可识别特征。容量 32（utls LRU 示例值）：
+	// 单节点实际只需最近几张 ticket，多留无害。
+	tlsSessionCache *tlsSessionCacheHolder
+}
+
+// tlsSessionCacheHolder 指针持有会话缓存（Server 值拷贝共享）。
+type tlsSessionCacheHolder struct {
+	cache utls.ClientSessionCache
 }
 
 // Config 客户端配置。
@@ -1222,12 +1235,24 @@ func (s *Server) tlsConfig(verifyPeer bool) (*utls.Config, error) {
 	}
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
+	if s.tlsSessionCache == nil {
+		s.tlsSessionCache = &tlsSessionCacheHolder{cache: utls.NewLRUClientSessionCache(32)}
+	}
 	if s.tlsCached != nil && s.tlsCachedVerify == verifyPeer && s.tlsCachedCA == s.CAFile {
-		return s.tlsCached.Clone(), nil
+		clone := s.tlsCached.Clone()
+		// 缓存模板可能建于 holder 初始化之前（手工构造 Server）；
+		// 每次都把当前 holder 的缓存挂上，保证同一节点恒共享。
+		clone.ClientSessionCache = s.tlsSessionCache.cache
+		return clone, nil
 	}
 	t := &utls.Config{
 		ServerName: s.Host,
 		MinVersion: utls.VersionTLS12,
+		// stealth1：会话恢复。OmitEmptyPsk=true 时无 ticket 的
+		// 首连不带 pre_shared_key 扩展（Chrome 同样省略），有
+		// ticket 后 spec 末尾的 PSK 扩展才真正上线（见 alpn.go）。
+		ClientSessionCache: s.tlsSessionCache.cache,
+		OmitEmptyPsk:       true,
 	}
 	if !verifyPeer {
 		t.InsecureSkipVerify = true

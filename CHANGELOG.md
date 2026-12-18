@@ -2,6 +2,12 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.53-stealth1 — 2026-12-18 — P2 隐蔽行为试点（配服务端 v2.11.3-stealth1 仅 lsj33、安卓 v1.0.56-stealth1）
+
+- TLS 会话恢复：每节点一份 ClientSessionCache（LRU 32，Clone 共享），spec 末尾补 pre_shared_key 扩展 + OmitEmptyPsk（首连无 ticket 时省略、与 Chrome 一致；HelloChrome_Auto spec 本无 PSK 扩展，只设缓存会 panic）。本地测试验证次连 DidResume、节点间缓存隔离。
+- PING 抖动：固定 60 秒 ticker 改每轮 45–75 秒均匀随机（基数 60 秒的 0.75–1.25 倍）；入站存活时限 150→180 秒（容忍一次 PONG 丢失：2 个最长间隔 150 + 30 余量；服务端空闲超时默认 300 秒不受影响）。
+- 测试目标 lsj33，真机验证后才转正式；不通过装回 v4.53。
+
 ## v4.53 — 2026-12-18 — DNS/路由泄漏修复正式版（配服务端 v2.11.3/安卓 v1.0.56）
 
 - v4.52-dns1 试点转正式：DoH 直连改顺序尝试（主端点成功时备用零查询，不再双披露）；节点域名先经 DoH bootstrap 单端点解析再拨 IP（缓存 5 分钟，失败回落系统 DNS 并告警，`node_doh_resolve: false` 可关）；IPv6 字面量直连回落默认关（显式 `ipv6_direct_fallback: true` 才回落）。安卓侧 TCP/53 强制走隧道、Private DNS 检测。服务端不变。

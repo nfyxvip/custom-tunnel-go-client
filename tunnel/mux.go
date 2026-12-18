@@ -60,13 +60,21 @@ const (
 
 // 以下时限是 var 而非 const，供测试调小以快速触发超时路径；生产用默认值。
 var (
-	// pingInterval 池连接保活间隔（PING 帧，防 NAT/防火墙丢弃，也刷新服务端空闲计时）。
+	// pingInterval 池连接保活间隔基数（PING 帧，防 NAT/防火墙
+	// 丢弃，也刷新服务端空闲计时）。stealth1 起实际间隔每轮在
+	// [0.75, 1.25]×基数内随机（默认 45–75 秒，见
+	// nextPingInterval）：固定 60 秒整的 PING 节律是长连接的
+	// 可识别周期特征，浏览器/WebSocket 保活普遍带抖动。
 	pingInterval = 60 * time.Second
 	// muxLivenessTimeout 入站存活时限（严-3）：距上次收到任何入站帧
 	// （含 PONG）超过它即判定连接已被 NAT/防火墙黑洞，pingLoop 主动
-	// 关连接、pick 不再选它、readLoop 读时限也以它为界。取 2.5 个
-	// ping 周期：容忍一次 PONG 丢失/延迟，又不让黑洞连接长期接新流。
-	muxLivenessTimeout = 150 * time.Second
+	// 关连接、pick 不再选它、readLoop 读时限也以它为界。stealth1
+	// 抖动后最长 ping 间隔 75 秒：取 180 秒 = 2 个最长间隔（150）
+	// + 30 秒余量，容忍一次 PONG 丢失/延迟（下一次 PING 在
+	// ≤150 秒时发出、PONG 在 180 秒前回来即不误杀），又不让
+	// 黑洞连接长期接新流。服务端空闲超时默认 300 秒，最长
+	// 75 秒间隔刷新绰绰有余。
+	muxLivenessTimeout = 180 * time.Second
 	// streamIdleTimeout 流空闲时限（严-3）：任一方向（读到 DATA 或
 	// 写出 DATA）有活动即刷新；双向都空闲超过它，Read 返回
 	// errStreamIdleTimeout 并中止本流，不再无限阻塞。取 30 分钟：
@@ -1542,9 +1550,22 @@ func (m *MuxConn) failStream(id uint32) {
 	go func() { _ = m.writeFrame(FrameReset, id, nil) }()
 }
 
-// pingLoop 每 pingInterval 发一个 PING（流 ID 0，不对应任何流），
-// 保活并刷新服务端空闲计时。严-3：发 PING 前先验入站存活——距
-// 上次入站帧（含 PONG）超过 muxLivenessTimeout（2.5 个周期）
+// nextPingInterval 返回下一轮 PING 间隔：pingInterval 的
+// [0.75, 1.25] 倍均匀随机（默认 45–75 秒）。u 为 [0,1) 随机数，
+// 抽出供测试确定性验证边界；生产传 randv2.Float64()。
+func nextPingInterval(u float64) time.Duration {
+	if u < 0 {
+		u = 0
+	}
+	if u >= 1 {
+		u = 0.999999
+	}
+	return time.Duration(float64(pingInterval) * (0.75 + 0.5*u))
+}
+
+// pingLoop 每轮随机间隔（45–75 秒）发一个 PING（流 ID 0，不
+// 对应任何流），保活并刷新服务端空闲计时。严-3：发 PING 前先
+// 验入站存活——距上次入站帧（含 PONG）超过 muxLivenessTimeout
 // 判定连接已被 NAT 黑洞，主动关连接让池重建，不再只看写错误
 // （黑洞时写进内核缓冲照样“成功”）。中-22：panic 只关本连接。
 func (m *MuxConn) pingLoop() {
@@ -1552,13 +1573,14 @@ func (m *MuxConn) pingLoop() {
 		defer close(m.pingDone)
 	}
 	defer m.recoverConn("pingLoop")
-	t := time.NewTicker(pingInterval)
+	t := time.NewTimer(nextPingInterval(randv2.Float64()))
 	defer t.Stop()
 	for {
 		select {
 		case <-m.done:
 			return
 		case <-t.C:
+			t.Reset(nextPingInterval(randv2.Float64()))
 			if m.inboundStale(time.Now()) {
 				log.Printf("mux %s: no inbound frame (incl. PONG) for %v, closing blackholed connection", m.serverName, time.Since(m.lastInboundTime()).Round(time.Second))
 				m.closeAll()
