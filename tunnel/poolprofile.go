@@ -58,6 +58,12 @@ func (c *Config) applyPoolOverrideFile() {
 	log.Printf("config: pool override from UI: size=%d min=%d max=%d", o.PoolSize, o.PoolMinSize, o.PoolMaxSize)
 }
 
+// NoteYAMLPoolProfile records the config-file profile for
+// ClearPoolProfile (mobile loader bypasses applyPoolOverrideFile).
+func (c *Config) NoteYAMLPoolProfile(size, minSize, maxSize int) {
+	c.yamlPoolSize, c.yamlPoolMinSize, c.yamlPoolMaxSize = size, minSize, maxSize
+}
+
 // PoolProfile returns the current profile.
 func (c *Config) PoolProfile() (int, int, int) {
 	c.mu.RLock()
