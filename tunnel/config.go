@@ -309,6 +309,8 @@ type Config struct {
 	// 复制指针则两份配置共用同一把锁（它们本来就共享 servers 列表）。
 	mu         *sync.RWMutex `yaml:"-"`
 	configPath string        `yaml:"-"`
+	// YAML pool profile before UI override (ClearPoolProfile).
+	yamlPoolSize, yamlPoolMinSize, yamlPoolMaxSize int `yaml:"-"`
 }
 
 // PSK 返回当前节点的预共享密钥（解码后）。
@@ -374,7 +376,9 @@ func (c *Config) poolForServer(srv *Server) *Pool {
 		// 之后才按需重建；直接 Close 池的调用方预期它保持关闭）。
 		return p
 	}
+	c.mu.RLock()
 	size := c.PoolSize
+	c.mu.RUnlock()
 	if size <= 0 {
 		size = DefaultPoolSize
 	}

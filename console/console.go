@@ -452,9 +452,10 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 type poolReq struct {
-	PoolSize    int `json:"pool_size"`
-	PoolMinSize int `json:"pool_min_size"`
-	PoolMaxSize int `json:"pool_max_size"`
+	PoolSize    int  `json:"pool_size"`
+	PoolMinSize int  `json:"pool_min_size"`
+	PoolMaxSize int  `json:"pool_max_size"`
+	Clear       bool `json:"clear"`
 }
 
 func (s *Server) handlePool(w http.ResponseWriter, r *http.Request) {
@@ -470,6 +471,15 @@ func (s *Server) handlePool(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if req.Clear {
+		if err := s.cfg.ClearPoolProfile(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		size, minSize, maxSize := s.cfg.PoolProfile()
+		writeJSON(w, map[string]any{"ok": true, "poolSize": size, "poolMinSize": minSize, "poolMaxSize": maxSize})
 		return
 	}
 	if err := s.cfg.SetPoolProfile(req.PoolSize, req.PoolMinSize, req.PoolMaxSize); err != nil {

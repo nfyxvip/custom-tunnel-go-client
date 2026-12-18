@@ -345,7 +345,20 @@ func (c *Config) bulkMaxStreamsPerConn() int {
 // interactiveReserve 希望保留的干净连接数（钳在池大小-1 内，
 // 保证至少留一条给大流；poolSize<=1 时为 0，分配退化为旧行为）。
 func (c *Config) interactiveReserve(poolSize int) int {
+	// Pool-supply pilot: reserve scales with pool size when not
+	// explicitly configured. Stealth 4/2/8 previously reserved 2,
+	// leaving only 2 conns for bulk; reserve 1 leaves 3 while still
+	// keeping a clean conn for interactive flows. Larger pools keep
+	// more headroom. Explicit interactive_reserve_conns wins.
 	r := defaultInteractiveReserve
+	switch {
+	case poolSize <= 5:
+		r = 1
+	case poolSize <= 10:
+		r = 2
+	default:
+		r = 3
+	}
 	if c != nil && c.InteractiveReserveConns != nil {
 		r = *c.InteractiveReserveConns
 	}

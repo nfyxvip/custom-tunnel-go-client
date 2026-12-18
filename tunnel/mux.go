@@ -1860,6 +1860,10 @@ type Pool struct {
 	refillRetryAt  time.Time
 	lastWait       time.Time // 最近一次新流等过空位的时间
 	idleTicks      int       // 连续空闲的自适应 tick 数
+	// Pool-supply pilot: byte-throughput expansion signal (mu).
+	lastBytesTotal     int64
+	lastBytesAt        time.Time
+	lastThroughputMbps float64
 	tickCount      int       // refill 轮数（自适应每 2 轮跑一次，即 10 秒）
 	// v4.10 严格复用：池扩容拨号限并发（由 growMu 保护），突发不再
 	// 各自现拨 TLS 连接。中-10：同时在途上限 poolGrowMaxConcurrency
@@ -2014,6 +2018,21 @@ func adaptDecision(size, minSize, maxSize, healthyConns, totalStreams, minStream
 	return size, 0, ""
 }
 
+// bulkSupplyGrow pool-supply pilot pure decision: sustained byte
+// throughput on bulk conns expands the pool toward max even when
+// stream counts look idle (few bulk flows, many bytes). Per-bulk-conn
+// rate must be material so a fast single flow on an already-wide
+// pool does not grow it further.
+func bulkSupplyGrow(size, maxSize, bulkConns int, rateMbps float64, serverSlow bool) bool {
+	if serverSlow || bulkConns < 1 || size >= maxSize {
+		return false
+	}
+	if rateMbps < 30 {
+		return false
+	}
+	return rateMbps/float64(bulkConns) >= 15
+}
+
 // noteLatency 记一次拨号/建流延迟样本，进 EMA（alpha 0.2）。
 func (p *Pool) noteLatency(d time.Duration) {
 	if d <= 0 {
@@ -2146,6 +2165,20 @@ func (p *Pool) refill() {
 		draining = append(draining, excess)
 	}
 	// v4.5 自适应：每 2 轮（10 秒）做一次扩/缩决策，每次最多变 1。
+	// Pool-supply pilot: sample aggregate byte throughput each
+	// refill tick (5s) from healthy conns.
+	{
+		var total int64
+		for _, mc := range healthy {
+			total += mc.bytesUpTotal.Load() + mc.bytesDownTotal.Load()
+		}
+		if !p.lastBytesAt.IsZero() && total >= p.lastBytesTotal {
+			if dt := now.Sub(p.lastBytesAt).Seconds(); dt >= 2 && dt <= 30 {
+				p.lastThroughputMbps = float64(total-p.lastBytesTotal) * 8 / dt / 1e6
+			}
+		}
+		p.lastBytesTotal, p.lastBytesAt = total, now
+	}
 	p.tickCount++
 	if p.tickCount%adaptTickInterval == 0 {
 		totalStreams, minStreams := 0, -1
@@ -2158,6 +2191,12 @@ func (p *Pool) refill() {
 		}
 		waitedRecently := !p.lastWait.IsZero() && time.Since(p.lastWait) <= 10*time.Second
 		newSize, newIdleTicks, reason := adaptDecision(p.size, p.minSize, p.maxSize, len(healthy), totalStreams, minStreams, p.idleTicks, waitedRecently, p.serverSlowLocked())
+		// Pool-supply pilot: byte throughput vetoes idle shrink
+		// (few bulk streams look idle by stream count alone).
+		if reason == "idle" && p.lastThroughputMbps >= 10 {
+			newSize, reason = p.size, ""
+			p.idleTicks = 0
+		}
 		// Batch B 缩池下限：池里有大流时不缩到 bulk 连接数 +
 		// 交互预留以下，否则刚扩出的干净连接又被缩掉、来回抖动，
 		// 交互流重新落回 bulk 连接。大流结束后 floor 自然消失。
@@ -2214,6 +2253,13 @@ func (p *Pool) refill() {
 	// 决策处（见下方 shrinkFloor 注释逻辑的等价实现：本轮
 	// 若刚缩过且会跌破 bulk+预留，下一轮扩回来会抖动，故
 	// 缩池决策前先算 floor）。
+	// Pool-supply pilot: throughput-driven expansion, one conn per
+	// refill tick toward max, so bulk supply is not capped at the
+	// starting size minus reserve during a sustained download.
+	if bulkSupplyGrow(p.size, p.maxSize, bulkHealthy, p.lastThroughputMbps, p.serverSlowLocked()) && usableHealthy >= p.size {
+		p.size++
+		log.Printf("pool: size -> %d (bulk throughput %.0fMbps on %d bulk conn(s), server %s)", p.size, p.lastThroughputMbps, bulkHealthy, p.serverName())
+	}
 	if p.cfg != nil && p.cfg.FlowAllocationEnabled() && bulkHealthy > 0 &&
 		cleanHealthy < p.cfg.interactiveReserve(p.size) &&
 		p.size < p.maxSize && usableHealthy >= p.size && !p.serverSlowLocked() {

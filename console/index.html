@@ -74,7 +74,7 @@
       大小 <input id="poolSize" type="number" min="1" max="16" style="width:56px">
       最小 <input id="poolMin" type="number" min="1" max="16" style="width:56px">
       最大 <input id="poolMax" type="number" min="1" max="16" style="width:56px">
-      <button onclick="setPoolCustom()">应用</button>
+      <button onclick="setPoolCustom()">应用</button> <button onclick="clearPool()">恢复跟随配置</button>
     </div>
     <div class="msg" id="poolMsg">须满足 1≤最小≤大小≤最大≤16；应用后数秒内收敛并持久化，不切断现有连接。</div>
   </div>
@@ -357,6 +357,12 @@ async function setPool(size,min,max){
   const msg=document.getElementById('poolMsg');
   try{ const d=await apiJSON('/api/pool',{method:'POST',headers:{'Content-Type':'application/json','X-Console-Token':CONSOLE_TOKEN},body:JSON.stringify({pool_size:size,pool_min_size:min,pool_max_size:max})});
     msg.textContent=d.ok?('已应用 '+size+'/'+min+'/'+max):('失败：'+d.error); refresh();
+  }catch(e){ msg.textContent='失败：'+e; }
+}
+async function clearPool(){
+  const msg=document.getElementById('poolMsg');
+  try{ const d=await apiJSON('/api/pool',{method:'POST',headers:{'Content-Type':'application/json','X-Console-Token':CONSOLE_TOKEN},body:JSON.stringify({clear:true})});
+    msg.textContent=d.ok?('已恢复跟随配置 '+d.poolSize+'/'+d.poolMinSize+'/'+d.poolMaxSize):('失败：'+d.error); refresh();
   }catch(e){ msg.textContent='失败：'+e; }
 }
 function setPoolCustom(){ setPool(+document.getElementById('poolSize').value,+document.getElementById('poolMin').value,+document.getElementById('poolMax').value); }
