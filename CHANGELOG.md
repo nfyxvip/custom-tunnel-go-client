@@ -2,6 +2,12 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.53-stealth2 — 2026-12-18 — P2 隐蔽行为试点 2（配服务端 v2.11.3-stealth1 仅 lsj33、安卓 v1.0.56-stealth2）
+
+- stealth1（TLS 会话恢复 + PING 抖动）基础上修 DNS 黑洞：port 53 建流 OPEN 等待上限 3 秒（原 20/30 秒），超时排除该池连接、换另一条连接重试（最多 3 条）——cwnd 塌陷的黑洞连接不再拖住全部 DNS 查询。
+- 节点域名 DoH 改顺序 bootstrap：Cloudflare 先行、失败才试 Google（1.1.1.1 直连在移动路径常被重置），单端点时限 800ms→2.5 秒；并发池拨号 singleflight 只发一次查询、共享缓存。
+- 服务端不变（lsj33 stealth1 诱饵侧改动与此无关，不回滚）。测试目标 lsj33，真机验证后才转正式；不通过装回 v4.53。
+
 ## v4.53-stealth1 — 2026-12-18 — P2 隐蔽行为试点（配服务端 v2.11.3-stealth1 仅 lsj33、安卓 v1.0.56-stealth1）
 
 - TLS 会话恢复：每节点一份 ClientSessionCache（LRU 32，Clone 共享），spec 末尾补 pre_shared_key 扩展 + OmitEmptyPsk（首连无 ticket 时省略、与 Chrome 一致；HelloChrome_Auto spec 本无 PSK 扩展，只设缓存会 panic）。本地测试验证次连 DidResume、节点间缓存隔离。

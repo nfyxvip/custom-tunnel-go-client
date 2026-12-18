@@ -1757,6 +1757,15 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 		deadline = d
 	}
 	wait := openAckRetryTimeout
+	if port == 53 {
+		// DNS must fail over to another pool conn fast: a blackholed
+		// conn (cwnd collapsed, RTO tens of seconds) otherwise holds
+		// every DNS query for the full 30s open timeout.
+		wait = 3 * time.Second
+		if d := openStart.Add(3 * time.Second); d.Before(deadline) {
+			deadline = d
+		}
+	}
 	for attempt := 1; ; attempt++ {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -3234,6 +3243,12 @@ func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (
 				return s, nil
 			}
 			switch {
+			case errors.Is(err, errOpenTimeout) && port == 53 && len(triedBusy) < 3:
+				// DNS open timed out on this conn (suspect blackhole):
+				// exclude it and retry on another pool connection.
+				triedBusy[mc] = true
+				log.Printf("mux: DNS open timeout on server %s, retrying on another connection", mc.serverName)
+				continue
 			case errors.Is(err, ErrTargetConnectFailed),
 				errors.Is(err, errOpenProtocol),
 				errors.Is(err, errOpenTimeout):

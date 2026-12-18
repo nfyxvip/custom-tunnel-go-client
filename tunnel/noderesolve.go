@@ -30,19 +30,33 @@ type nodeResolveEntry struct {
 }
 
 var (
-	nodeResolveMu    sync.Mutex
-	nodeResolveCache = make(map[string]nodeResolveEntry)
+	nodeResolveMu      sync.Mutex
+	nodeResolveQueryMu sync.Mutex // singleflight: pool dials share one DoH query
+	nodeResolveCache   = make(map[string]nodeResolveEntry)
 	// nodeDoHQuery 可注入（测试）：经 bootstrap DoH 查域名 A 记录。
 	nodeDoHQuery = defaultNodeDoHQuery
 )
 
 func defaultNodeDoHQuery(host string) ([]net.IP, bool) {
-	r := newGeoIPResolver(defaultGeoIPDoH)
-	client := bootstrapDoHClient("cloudflare-dns.com", dohBootstrapIPs["cloudflare-dns.com"])
-	ips, ok := r.queryAll(client, defaultGeoIPDoH, host, dohTimeout)
-	if !ok {
-		return nil, false
+	// Sequential bootstrap endpoints: Cloudflare first, Google only on
+	// failure (1.1.1.1 direct is often reset on CN mobile paths; the
+	// 800ms geoip timeout is also too short for a cold mobile dial).
+	for _, ep := range []struct{ host, url string }{
+		{"cloudflare-dns.com", defaultGeoIPDoH},
+		{"dns.google", googleGeoIPDoH},
+	} {
+		r := newGeoIPResolver(ep.url)
+		client := bootstrapDoHClient(ep.host, dohBootstrapIPs[ep.host])
+		ips, ok := r.queryAll(client, ep.url, host, 2500*time.Millisecond)
+		if !ok {
+			continue
+		}
+		return filterV4(ips)
 	}
+	return nil, false
+}
+
+func filterV4(ips []net.IP) ([]net.IP, bool) {
 	var v4 []net.IP
 	for _, ip := range ips {
 		if ip4 := ip.To4(); ip4 != nil {
@@ -75,6 +89,16 @@ func resolveNodeIPs(cfg *Config, host string) []net.IP {
 	}
 	nodeResolveMu.Unlock()
 
+	nodeResolveQueryMu.Lock()
+	defer nodeResolveQueryMu.Unlock()
+	// Another dial may have filled the cache while we waited.
+	nodeResolveMu.Lock()
+	if e, ok := nodeResolveCache[host]; ok && now.Before(e.expires) {
+		ips := e.ips
+		nodeResolveMu.Unlock()
+		return ips
+	}
+	nodeResolveMu.Unlock()
 	ips, ok := nodeDoHQuery(host)
 	nodeResolveMu.Lock()
 	if ok {
