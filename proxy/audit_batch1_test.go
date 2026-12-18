@@ -11,7 +11,8 @@ import (
 )
 
 func TestAuditBatch1IPv6FallbackRejectsNonPublic(t *testing.T) {
-	cfg := &tunnel.Config{} // IPv6DirectFallback 默认开
+	on := true
+	cfg := &tunnel.Config{IPv6DirectFallback: &on} // P2 起默认关，显式开才回落
 	for _, host := range []string{"::1", "fd00::1", "fe80::1", "ff02::1", "::"} {
 		conn, handled, err := dialIPv6LiteralFallback(cfg, host, 80, time.Second)
 		if conn != nil || !handled || err == nil {
