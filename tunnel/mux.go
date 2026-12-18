@@ -1864,7 +1864,7 @@ type Pool struct {
 	lastBytesTotal     int64
 	lastBytesAt        time.Time
 	lastThroughputMbps float64
-	tickCount      int       // refill 轮数（自适应每 2 轮跑一次，即 10 秒）
+	tickCount          int // refill 轮数（自适应每 2 轮跑一次，即 10 秒）
 	// v4.10 严格复用：池扩容拨号限并发（由 growMu 保护），突发不再
 	// 各自现拨 TLS 连接。中-10：同时在途上限 poolGrowMaxConcurrency
 	// （refill 补多条时有限并行）；growing 表示有扩容在途，
