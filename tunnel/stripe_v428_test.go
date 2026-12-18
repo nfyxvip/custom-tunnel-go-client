@@ -92,8 +92,12 @@ func TestBBRPaceWaitClampAndStaleReset(t *testing.T) {
 }
 
 func TestIPv6FallbackConfig(t *testing.T) {
-	if !(&Config{}).IPv6DirectFallbackEnabled() {
-		t.Fatal("default should be enabled")
+	if (&Config{}).IPv6DirectFallbackEnabled() {
+		t.Fatal("P2: default should be disabled (privacy)")
+	}
+	on := true
+	if !(&Config{IPv6DirectFallback: &on}).IPv6DirectFallbackEnabled() {
+		t.Fatal("explicit true should enable")
 	}
 	off := false
 	if (&Config{IPv6DirectFallback: &off}).IPv6DirectFallbackEnabled() {

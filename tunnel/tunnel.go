@@ -124,8 +124,7 @@ func dialTunnelServerInner(cfg *Config, srv *Server, host string, port int) (*Tu
 	if err != nil {
 		return nil, err
 	}
-	d := &net.Dialer{Timeout: time.Duration(cfg.DialTimeoutSec) * time.Second}
-	raw, err := d.Dial("tcp", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port)))
+	raw, err := dialNodeTCP(cfg, srv, time.Duration(cfg.DialTimeoutSec)*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("tcp connect: %w", err)
 	}

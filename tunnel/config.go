@@ -256,9 +256,13 @@ type Config struct {
 	// 服务端调高后这里同步调高。范围 4-64。
 	ServerConnCapPerIP int `yaml:"server_conn_cap_per_ip"`
 	// IPv6DirectFallback 纯 IPv6 字面量目标经隧道不可达（服务端
-	// 只出站 tcp4）时是否直连回落（v4.28，默认开）。关掉则
-	// 快速失败（旧行为，隐私优先：直连会暴露本机出口 IP）。
+	// 只出站 tcp4）时是否直连回落（P2 起默认关，隐私优先：
+	// 直连会暴露本机出口 IP；显式 true 才回落）。
 	IPv6DirectFallback *bool `yaml:"ipv6_direct_fallback"`
+	// NodeDoHResolve 节点域名先经 DoH（bootstrap IP 直拨单端点）
+	// 解析再拨 IP，避免系统 DNS 明文暴露节点域名（P2，默认开）。
+	// DoH 失败回落系统 DNS 并打日志；false 恢复旧行为。
+	NodeDoHResolve *bool `yaml:"node_doh_resolve"`
 	// StripeBBREnabled 条带 BBR 风格自适应流控（v4.27，默认开）：
 	// 按交付速率/RTprop 估 BDP，inflight 上限钳到约 1.5×BDP
 	// （协商窗口仍为硬上限），治固定 4MiB/2MiB 窗口远超 BDP 的

@@ -83,10 +83,12 @@ func IsDomainHost(host string) bool {
 // 应在规则里显式配 direct（直连路径支持 IPv6）。
 var ErrIPv6TargetUnsupported = errors.New("tunnel: IPv6 literal target not supported via tunnel (server is IPv4-only); add a direct rule for it if local IPv6 is intended")
 
-// IPv6DirectFallbackEnabled IPv6 字面量直连回落开关（默认开）。
+// IPv6DirectFallbackEnabled IPv6 字面量直连回落开关（P2 起
+// 默认关：静默直连暴露本机出口 IP，隐私优先；显式
+// ipv6_direct_fallback: true 才回落，显式 direct 规则不受影响）。
 func (c *Config) IPv6DirectFallbackEnabled() bool {
 	if c == nil || c.IPv6DirectFallback == nil {
-		return true
+		return false
 	}
 	return *c.IPv6DirectFallback
 }

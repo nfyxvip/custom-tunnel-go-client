@@ -440,16 +440,16 @@ type dohAttempt struct {
 	endpoint string
 }
 
-// queryDirect 直连路径：全部端点并行竞速，任一成功即用；全灭后
-// 再试已知端点的 bootstrap IP（本机 DNS 污染端点域名时兜底）。
+// queryDirect 直连路径（P2 DNS 泄漏修复）：端点顺序尝试、不用
+// 并行竞速——竞速把每个未命中域名同时披露给 Cloudflare 与
+// Google 两家。主端点成功时备用端点永远看不到查询；只有主
+// 端点失败才轮到备用。全灭后顺序试 bootstrap IP。
 func (r *geoIPResolver) queryDirect(domain string) ([]net.IP, bool) {
 	endpoints := r.endpointList()
-	attempts := make([]dohAttempt, 0, len(endpoints))
 	for _, ep := range endpoints {
-		attempts = append(attempts, dohAttempt{client: r.client, endpoint: ep})
-	}
-	if ips, ok := r.raceAttempts(attempts, domain, r.timeout); ok {
-		return ips, true
+		if ips, ok := r.queryAll(r.client, ep, domain, r.timeout); ok {
+			return ips, true
+		}
 	}
 	// bootstrap 兜底：只对已知端点域名，且与竞速阶段分开计时——
 	// 正常情况下永远走不到这里，不增加常态延迟。
@@ -470,7 +470,13 @@ func (r *geoIPResolver) queryDirect(domain string) ([]net.IP, bool) {
 	if len(boot) == 0 {
 		return nil, false
 	}
-	ips, ok := r.raceAttempts(boot, domain, dohBootstrapTimeout)
+	var ips []net.IP
+	ok := false
+	for _, a := range boot {
+		if ips, ok = r.queryAll(a.client, a.endpoint, domain, dohBootstrapTimeout); ok {
+			break
+		}
+	}
 	if ok {
 		stats.dohBootstrapOK.Add(1)
 		log.Printf("doh: direct endpoints failed but bootstrap IP query succeeded (local DNS may be interfering with the DoH endpoint name)")
@@ -593,32 +599,6 @@ func (c *streamNetConn) SetWriteDeadline(t time.Time) error {
 		return sd.SetWriteDeadline(t)
 	}
 	return c.SetDeadline(t)
-}
-
-// raceAttempts 并行试全部尝试，第一个查询成功（queryOK）的胜出；
-// 全部失败才返回失败。其余在飞尝试受自身超时约束自然结束
-// （结果通道带缓冲，不泄漏 goroutine）。
-func (r *geoIPResolver) raceAttempts(attempts []dohAttempt, domain string, timeout time.Duration) ([]net.IP, bool) {
-	if len(attempts) == 1 {
-		return r.queryAll(attempts[0].client, attempts[0].endpoint, domain, timeout)
-	}
-	type result struct {
-		ips []net.IP
-		ok  bool
-	}
-	res := make(chan result, len(attempts))
-	for _, a := range attempts {
-		go func(a dohAttempt) {
-			ips, ok := r.queryAll(a.client, a.endpoint, domain, timeout)
-			res <- result{ips, ok}
-		}(a)
-	}
-	for range attempts {
-		if rr := <-res; rr.ok {
-			return rr.ips, true
-		}
-	}
-	return nil, false
 }
 
 // queryAll 并行查 A + AAAA 并去重。queryOK 表示至少一路查询本身成功
