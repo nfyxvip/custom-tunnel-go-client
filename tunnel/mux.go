@@ -1235,9 +1235,9 @@ func dialTunnelFallbackOrder(cfg *Config, order []*Server, host string, port int
 	stats.fallback.Add(1)
 	// Batch 4：日志不记目标 host:port（浏览历史），用匿名标签关联。
 	if cause != nil {
-		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s): %v", TargetTag(host, port), reason, cause)
+		logAggLine("fallback|"+reason, fmt.Sprintf("mux: falling back to v2 single-conn for %s (reason=%s): %v", TargetTag(host, port), reason, cause))
 	} else {
-		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s)", TargetTag(host, port), reason)
+		logAggLine("fallback|"+reason, fmt.Sprintf("mux: falling back to v2 single-conn for %s (reason=%s)", TargetTag(host, port), reason))
 	}
 	select {
 	case fallbackDialSem <- struct{}{}:
@@ -1679,6 +1679,27 @@ var slowOpenLogAgg = struct {
 	at         map[string]time.Time
 	suppressed map[string]int64
 }{at: map[string]time.Time{}, suppressed: map[string]int64{}}
+
+// logAggLine 同类日志 10 秒最多一条（stealth3：DNS 重试/fallback
+// 在路径黑洞时每查询一条刷屏，实测一分钟上百条）。
+func logAggLine(key, msg string) {
+	slowOpenLogAgg.Lock()
+	now := time.Now()
+	if last, ok := slowOpenLogAgg.at[key]; ok && now.Sub(last) < 10*time.Second {
+		slowOpenLogAgg.suppressed[key]++
+		slowOpenLogAgg.Unlock()
+		return
+	}
+	sup := slowOpenLogAgg.suppressed[key]
+	slowOpenLogAgg.suppressed[key] = 0
+	slowOpenLogAgg.at[key] = now
+	slowOpenLogAgg.Unlock()
+	if sup > 0 {
+		log.Printf("%s (+%d similar suppressed)", msg, sup)
+	} else {
+		log.Print(msg)
+	}
+}
 
 func logSlowOpen(kind, host string, port int, d time.Duration) {
 	key := kind + "|" + TargetTag(host, port)
@@ -3247,7 +3268,7 @@ func dialStreamOnce(cfg *Config, server, host string, port int, ruleBulk bool) (
 				// DNS open timed out on this conn (suspect blackhole):
 				// exclude it and retry on another pool connection.
 				triedBusy[mc] = true
-				log.Printf("mux: DNS open timeout on server %s, retrying on another connection", mc.serverName)
+				logAggLine("dns-retry|"+mc.serverName, "mux: DNS open timeout on server "+mc.serverName+", retrying on another connection")
 				continue
 			case errors.Is(err, ErrTargetConnectFailed),
 				errors.Is(err, errOpenProtocol),

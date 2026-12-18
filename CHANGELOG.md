@@ -2,6 +2,10 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.53-stealth3 — 2026-12-18 — P2 隐蔽行为试点 3（DNS 重试/fallback 日志聚合，服务端回滚 v2.11.3、安卓 v1.0.56-stealth3）
+
+- DNS open 重试与 v2 fallback 日志改 10 秒聚合带 suppressed 计数，路径黑洞时不再刷屏。
+
 ## v4.53-stealth2 — 2026-12-18 — P2 隐蔽行为试点 2（配服务端 v2.11.3-stealth1 仅 lsj33、安卓 v1.0.56-stealth2）
 
 - stealth1（TLS 会话恢复 + PING 抖动）基础上修 DNS 黑洞：port 53 建流 OPEN 等待上限 3 秒（原 20/30 秒），超时排除该池连接、换另一条连接重试（最多 3 条）——cwnd 塌陷的黑洞连接不再拖住全部 DNS 查询。
