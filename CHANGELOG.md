@@ -2,6 +2,12 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.58 — 2026-12-19 — SNI 标签/proto3 双开关正式版（配安卓 v1.0.61，服务端不变 v2.11.5）
+
+- v4.57-split1 试点真机验证通过后转正式：安卓兼容开关拆为「SNI 标签」与「proto=3 模式」两个独立开关（各自持久化、默认关、新拨号生效、任一切换清 v2only）。只开 proto3 连我方 sgun fast.com 下行 180/上行 64 Mbps、loaded 158ms；两开连对方 home 下行 120/上行 18 Mbps（compat1 单开关 140/50 同量级）。
+- 四组合：都关=真实 SNI+proto4+caps（正式行为）；都开=标签+proto3 无 caps（对方 home/sanfo-new）；只开 proto3=真实 SNI+proto3 无 caps（我方节点流头加密更隐蔽，代价无 half-close 协商）；只开标签=标签+proto4+caps。老单开关状态自动迁移到两开关同值，覆盖安装不丢选择。
+- Windows 无开关 UI，用配置 sni_tag（proto 仍 4），Windows 兼容开关未做。
+
 ## v4.57 — 2026-12-19 — 对方节点兼容模式正式版（配安卓 v1.0.60，服务端不变 v2.11.5）
 
 - v4.56-sni1/v4.56-compat1 试点真机验证通过后转正式：兼容开关打开连对方 home 节点 fast.com 下行 140/上行 50 Mbps（对方自家客户端同节点 110/36，我方 proto4 降级路径 52/40）；开关关闭连我方 sgun 下行 160/上行 36 Mbps，正式行为不变。
