@@ -891,8 +891,8 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 // "half1"、stripeGroup 非空时另声明条带能力（Batch C）；READY
 // 回授 caps 才置 mc.halfCap / mc.stripeCap。
 func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string) (*MuxConn, int, error) {
-	if cfg.CompatMode() {
-		// 对方兼容模式：认证 proto=3、不声明 caps/sg（buildAuthPacketCaps
+	if cfg.Proto3Mode() {
+		// proto=3 模式：认证 proto=3、不声明 caps/sg（buildAuthPacketCaps
 		// 对 proto!=4 本就不发），帧走 v3 无 AAD（mc.proto=READY 的 3）。
 		proto, stripeGroup = 3, ""
 	}
@@ -995,7 +995,7 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 	if halfGrant && proto == 4 {
 		mc.halfCap = true
 	}
-	mc.compat = cfg.CompatMode()
+	mc.compat = cfg.Proto3Mode()
 	if stripeGrant != nil && stripeGroup != "" {
 		mc.stripeCap = true
 		mc.stripeMaxWidth = stripeGrant.maxWidth
@@ -1338,7 +1338,7 @@ var fallbackLogAgg = struct {
 }{at: map[string]time.Time{}, suppressed: map[string]int64{}}
 
 func logFallback(cfg *Config, host string, port int, reason string, cause error) {
-	if !cfg.CompatMode() {
+	if !cfg.Proto3Mode() {
 		// 我方模式日志与正式版一致，逐条记（回落本就罕见）。
 		if cause != nil {
 			log.Printf("mux: falling back to v2 single-conn for %s (reason=%s): %v", TargetTag(host, port), reason, cause)

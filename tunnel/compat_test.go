@@ -135,7 +135,8 @@ func TestCompatModeEndToEnd(t *testing.T) {
 	cap := &compatCapture{}
 	port := startCompatMock(t, testPSKHex, cap)
 	cfg := fakeConfig(t, testPSKHex, port)
-	cfg.SetSNITagOverride(true) // 兼容模式开
+	cfg.SetSNITagOverride(true) // 双开=对方兼容模式
+	cfg.SetProto3Override(true)
 	if !cfg.CompatMode() {
 		t.Fatal("CompatMode 应为开")
 	}
@@ -176,6 +177,7 @@ func TestCompatOffProto4Unchanged(t *testing.T) {
 	port := startFakeServer(t, testPSKHex, 4, true)
 	cfg := fakeConfig(t, testPSKHex, port)
 	cfg.SetSNITagOverride(false)
+	cfg.SetProto3Override(false)
 	if cfg.CompatMode() {
 		t.Fatal("CompatMode 应为关")
 	}

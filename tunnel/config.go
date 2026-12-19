@@ -118,6 +118,11 @@ type Config struct {
 	// 就是最终决定权，配置里全局/节点级 sni_tag 一律忽略。
 	// 只经 atomic 访问（拨号热路径读、UI 线程写），不进 YAML。
 	sniTagOverride int32 `yaml:"-"`
+	// proto3Override 运行时 proto=3 手动开关（split1，与 SNI 标签
+	// 开关独立）：0=未设（proto=4）、1=强制关、2=强制开
+	// （认证 proto=3、不发 caps、v3 无 AAD 帧）。只经 atomic
+	// 访问，不进 YAML；Windows 无开关 UI 时恒 0，行为不变。
+	proto3Override int32 `yaml:"-"`
 
 	SOCKSListen string `yaml:"socks_listen"` // 如 "127.0.0.1:10808"，空表示不启用
 	HTTPListen  string `yaml:"http_listen"`  // 如 "127.0.0.1:10809"，空表示不启用

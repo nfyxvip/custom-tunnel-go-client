@@ -69,31 +69,53 @@ func (c *Config) SNITagEnabled() bool {
 	return c != nil && c.SNITag != nil && *c.SNITag
 }
 
-// CompatMode 对方节点兼容模式是否开（compat1）：开关开 =
-// SNI 标签 + 认证 proto=3 + 不发我方 caps + v3 无 AAD 帧
-// （对方 mux v3.2 期望）；开关关 = 我方模式（真实 host SNI +
-// proto=4 + caps），与正式版一致。
-func (c *Config) CompatMode() bool {
-	return c != nil && atomic.LoadInt32(&c.sniTagOverride) == 2
+// Proto3Mode proto=3 手动开关是否开（split1，与 SNI 标签开关
+// 独立）：开 = 认证 proto=3 + 不发我方 caps + v3 无 AAD 帧
+// （对方 mux v3.2 期望，也可用于我方节点流头加密更隐蔽）；
+// 关 = proto=4 + caps，与正式版一致。SNI 是否带标签由
+// SNITagEnabledFor 独立决定，四组合：都关=真实SNI+proto4、
+// 都开=标签+proto3（对方节点）、只开 proto3=真实SNI+proto3、
+// 只开标签=标签+proto4。
+func (c *Config) Proto3Mode() bool {
+	return c != nil && atomic.LoadInt32(&c.proto3Override) == 2
 }
 
-// SetSNITagOverride 设置运行时手动开关（安卓 App「对方节点兼容
-// 模式」开关，compat1）：开=兼容模式（见 CompatMode），关=
-// 我方模式。开关是最终决定权，配置 sni_tag（全局/节点级）被
-// 忽略。新拨号立即生效，已建连接不强制断（握手早已完成）；
-// 切换时清全部池 v2only 标记，旧模式失败标记不污染复测。
+// CompatMode 兼容旧名（compat1 单开关语义）：等价 Proto3Mode。
+func (c *Config) CompatMode() bool { return c.Proto3Mode() }
+
+// SetSNITagOverride 设置运行时 SNI 标签手动开关（split1 起只管
+// SNI，不再绑 proto）：开=新拨号发标签 SNI，关=真实 host。
+// 开关是最终决定权，配置 sni_tag（全局/节点级）被忽略。
+// 新拨号立即生效，已建连接不强制断；切换清全部池 v2only。
 func (c *Config) SetSNITagOverride(on bool) {
 	if on {
 		atomic.StoreInt32(&c.sniTagOverride, 2)
 	} else {
 		atomic.StoreInt32(&c.sniTagOverride, 1)
 	}
-	c.clearAllV2Only("compat switch toggled")
+	c.clearAllV2Only("sni tag switch toggled")
 }
 
-// ClearSNITagOverride 撤销手动开关，回到按配置解析。
+// SetProto3Override 设置运行时 proto=3 手动开关（split1）：
+// 开=认证 proto=3 不发 caps，关=proto=4。独立于 SNI 标签开关。
+// 新拨号立即生效，已建连接不强制断；切换清全部池 v2only。
+func (c *Config) SetProto3Override(on bool) {
+	if on {
+		atomic.StoreInt32(&c.proto3Override, 2)
+	} else {
+		atomic.StoreInt32(&c.proto3Override, 1)
+	}
+	c.clearAllV2Only("proto3 switch toggled")
+}
+
+// ClearSNITagOverride 撤销 SNI 手动开关，回到按配置解析。
 func (c *Config) ClearSNITagOverride() {
 	atomic.StoreInt32(&c.sniTagOverride, 0)
+}
+
+// ClearProto3Override 撤销 proto=3 手动开关，回到 proto=4。
+func (c *Config) ClearProto3Override() {
+	atomic.StoreInt32(&c.proto3Override, 0)
 }
 
 // SNITagEnabledFor 本节点是否把认证标签放进 SNI（snin1 节点级）。
