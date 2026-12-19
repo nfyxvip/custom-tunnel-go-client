@@ -120,7 +120,11 @@ func dialTunnelServer(cfg *Config, srv *Server, host string, port int) (*TunnelC
 }
 
 func dialTunnelServerInner(cfg *Config, srv *Server, host string, port int) (*TunnelConn, error) {
-	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer)
+	sni, err := cfg.sniName(srv)
+	if err != nil {
+		return nil, err
+	}
+	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer, sni)
 	if err != nil {
 		return nil, err
 	}

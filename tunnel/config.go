@@ -68,6 +68,9 @@ type Server struct {
 	PSKHex string `yaml:"psk_hex"`
 	KeyID  string `yaml:"key_id"`  // v2：PSK 的标识，默认 "main"
 	CAFile string `yaml:"ca_file"` // 可选：为空时用顶层 ca_file
+	// Transport 节点级传输方式（对方合并配置兼容，sni-compat pilot）：
+	// auto/tcp 走我方 TCP mux；udp 我方不支持，加载时警告并回落 tcp。
+	Transport string `yaml:"transport,omitempty"`
 
 	psk []byte `yaml:"-"`
 
@@ -92,6 +95,15 @@ type Config struct {
 	// 多服务器：servers 为空时走上面旧版字段；非空时用这张表。
 	Servers      []Server `yaml:"servers"`
 	ActiveServer string   `yaml:"active_server"` // 当前节点名；为空时用 servers[0]
+
+	// Transport 顶层传输方式（对方合并配置兼容，sni-compat pilot）：
+	// auto/tcp = 我方 TCP mux；udp 不支持，警告回落 tcp（不静默假装
+	// 走了 UDP）；其他值报错。节点级 transport 优先于顶层。
+	Transport string `yaml:"transport,omitempty"`
+	// SNITag 把认证标签放进 TLS SNI（对方 sni_auth=required 节点
+	// 必需，算法见 sni.go）。默认关：关时 SNI=节点 host，与正式版
+	// 逐字节一致；开时 SNI=<tag>.<key_id>.<host>，证书仍按 host 校验。
+	SNITag *bool `yaml:"sni_tag,omitempty"`
 
 	SOCKSListen string `yaml:"socks_listen"` // 如 "127.0.0.1:10808"，空表示不启用
 	HTTPListen  string `yaml:"http_listen"`  // 如 "127.0.0.1:10809"，空表示不启用
@@ -803,6 +815,16 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if !cfg.VerifyPeer {
 		log.Printf("WARNING: verify_peer is false, TLS certificate verification is disabled; only use this for local self-signed testing")
 	}
+	// sni-compat pilot：对方合并配置兼容字段。transport 只认
+	// auto/tcp/udp（udp 警告回落 tcp，我方无 UDP 载体；选回落而非
+	// 报错是为让合并配置能导入、我方节点可用，但日志明说没走 UDP，
+	// 不静默假装）。其他值仍报错（防拼写错误静默失效）。
+	if err := cfg.normalizeTransport(); err != nil {
+		return nil, err
+	}
+	if cfg.SNITagEnabled() {
+		log.Printf("sni_tag: on (TLS SNI = <tag>.<key_id>.<host>, cert still verified against host; required by sni_auth=required nodes)")
+	}
 	// Batch 4：ca_file 相对路径按配置文件所在目录解析，不按进程 cwd——
 	// 从快捷方式/服务方式启动时 cwd 不确定，旧行为会找不到 cacert.pem。
 	if abs, err := filepath.Abs(path); err == nil {
@@ -863,6 +885,22 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 			return nil, fmt.Errorf("rule %q: unknown country code %q (only CN is built in)", r.Pattern, cc)
 		}
 		cfg.Rules[i].Action = r.Action
+	}
+	// sni-compat pilot：对方写法 geoip_doh: "https://a,https://b"
+	// （逗号双端点）兼容拆为 主端点 + fallbacks（原 fallbacks 保留在后）。
+	if strings.Contains(cfg.GeoIPDoH, ",") {
+		parts := strings.Split(cfg.GeoIPDoH, ",")
+		var eps []string
+		for _, part := range parts {
+			if part = strings.TrimSpace(part); part != "" {
+				eps = append(eps, part)
+			}
+		}
+		if len(eps) > 0 {
+			cfg.GeoIPDoH = eps[0]
+			cfg.GeoIPDoHFallbacks = append(eps[1:], cfg.GeoIPDoHFallbacks...)
+			log.Printf("geoip_doh: comma-separated endpoints split into primary + %d fallback(s) (compat)", len(eps)-1)
+		}
 	}
 	if cfg.GeoIPDoH == "" {
 		cfg.GeoIPDoH = defaultGeoIPDoH
@@ -1319,21 +1357,30 @@ func (c *Config) TLSConfig() (*utls.Config, error) {
 	if active == nil {
 		return nil, errors.New("no active server")
 	}
-	return active.tlsConfig(verifyPeer)
+	sni, err := c.sniName(active)
+	if err != nil {
+		return nil, err
+	}
+	return active.tlsConfig(verifyPeer, sni)
 }
 
 // tlsConfig 按本节点生成 TLS 客户端配置：ServerName 用本节点的 host，
 // CA 用本节点的 ca_file（为空时用系统根证书）。
 // Batch 4：模板缓存——ca_file 只读一次、CertPool 只建一次；每次返回
 // 浅拷贝，uTLS 对配置的改写不污染缓存。缓存键 (verifyPeer, caFile)。
-func (s *Server) tlsConfig(verifyPeer bool) (*utls.Config, error) {
+func (s *Server) tlsConfig(verifyPeer bool, sni string) (*utls.Config, error) {
+	if sni == "" {
+		sni = s.Host
+	}
 	if s.tlsMu == nil { // 手工构造的 Server（测试）兜底；生产路径 normalizeServer 已初始化
 		s.tlsMu = &sync.Mutex{}
 	}
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
 	if s.tlsCached != nil && s.tlsCachedVerify == verifyPeer && s.tlsCachedCA == s.CAFile {
-		return s.tlsCached.Clone(), nil
+		out := s.tlsCached.Clone()
+		applySNI(out, s.Host, sni, verifyPeer)
+		return out, nil
 	}
 	t := &utls.Config{
 		ServerName: s.Host,
@@ -1353,5 +1400,19 @@ func (s *Server) tlsConfig(verifyPeer bool) (*utls.Config, error) {
 		t.RootCAs = pool
 	}
 	s.tlsCached, s.tlsCachedVerify, s.tlsCachedCA = t, verifyPeer, s.CAFile
-	return t.Clone(), nil
+	out := t.Clone()
+	applySNI(out, s.Host, sni, verifyPeer)
+	return out, nil
+}
+
+// applySNI 把握手 SNI 设为 sni（sni_tag 开时是标签名），证书
+// 校验名保持真实 host：uTLS InsecureServerNameToVerify 让库按
+// host 验链+主机名，InsecureSkipVerify 不开启（verifyPeer=true
+// 时恒 false）。sni==host 时与正式版完全一致（不设该字段）。
+func applySNI(t *utls.Config, host, sni string, verifyPeer bool) {
+	t.ServerName = sni
+	t.InsecureServerNameToVerify = ""
+	if verifyPeer && sni != host {
+		t.InsecureServerNameToVerify = host
+	}
 }

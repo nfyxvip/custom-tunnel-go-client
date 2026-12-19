@@ -143,16 +143,16 @@ func TestConfigValidationBatch4(t *testing.T) {
 func TestTLSConfigCache(t *testing.T) {
 	srv := &Server{Host: "example.com", CAFile: filepath.Join(t.TempDir(), "ca.pem")}
 	// 文件不存在：首次报错且不缓存错误。
-	if _, err := srv.tlsConfig(true); err == nil {
+	if _, err := srv.tlsConfig(true, ""); err == nil {
 		t.Fatal("missing ca_file must error")
 	}
 	// verify=false 不读文件并缓存；改返回拷贝不污染缓存。
-	a, err := srv.tlsConfig(false)
+	a, err := srv.tlsConfig(false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.ServerName = "mutated.example.com"
-	b, err := srv.tlsConfig(false)
+	b, err := srv.tlsConfig(false, "")
 	if err != nil {
 		t.Fatal(err)
 	}

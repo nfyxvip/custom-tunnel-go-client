@@ -205,7 +205,7 @@ func echoRoundTrip(t *testing.T, conn io.ReadWriteCloser, msg string) {
 func rawAuth(t *testing.T, cfg *Config, host string, port, proto int) (net.Conn, *bufio.Reader, []byte, []byte) {
 	t.Helper()
 	srv := cfg.ServersSnapshot()[0]
-	tlsCfg, err := srv.tlsConfig(false)
+	tlsCfg, err := srv.tlsConfig(false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestIntegrationProtoModes(t *testing.T) {
 	// 不能建出一条无目标连接。
 	func() {
 		srv := cfg.ServersSnapshot()[0]
-		tlsCfg, err := srv.tlsConfig(false)
+		tlsCfg, err := srv.tlsConfig(false, "")
 		if err != nil {
 			t.Fatal(err)
 		}

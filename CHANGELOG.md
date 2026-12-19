@@ -2,6 +2,11 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.56-sni1 — 2026-12-19 — 导入兼容 + SNI 标签试点（配安卓 v1.0.59-sni1）
+
+- 对方合并配置可导入：新增 transport（顶层+节点级，auto/tcp 走 TCP mux，udp 警告回落 tcp，其他值报错）、sni_tag 字段；geoip_doh 逗号双端点拆为主+fallbacks；未知其他字段仍严格拒绝。
+- SNI 标签与对方 v1.21.2 算法逐字节一致：tag=lower(base32(HMAC-SHA256(PSK, unix/300)))[:10]，SNI=<tag>.<key_id>.<host>，服务端容忍 ±1 窗。默认关，关时 SNI=host 与正式版一致；开时证书按真实 host 校验（InsecureServerNameToVerify，InsecureSkipVerify 不开）。
+
 ## v4.56 — 2026-12-19 — 密钥清零正式版（配服务端 v2.11.5/安卓 v1.0.59）
 
 - v4.55-zero1 试点真机验证通过后转正式：lsj33 fast.com 下行 280/上行 51 Mbps、loaded 411ms 完整跑完。清零范围与残余见下条试点记录。

@@ -890,7 +890,11 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 // "half1"、stripeGroup 非空时另声明条带能力（Batch C）；READY
 // 回授 caps 才置 mc.halfCap / mc.stripeCap。
 func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string) (*MuxConn, int, error) {
-	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer)
+	sni, err := cfg.sniName(srv)
+	if err != nil {
+		return nil, 0, err
+	}
+	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer, sni)
 	if err != nil {
 		return nil, 0, err
 	}
