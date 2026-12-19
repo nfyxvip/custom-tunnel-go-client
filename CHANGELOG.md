@@ -2,6 +2,10 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.56 — 2026-12-19 — 密钥清零正式版（配服务端 v2.11.5/安卓 v1.0.59）
+
+- v4.55-zero1 试点真机验证通过后转正式：lsj33 fast.com 下行 280/上行 51 Mbps、loaded 411ms 完整跑完。清零范围与残余见下条试点记录。
+
 ## v4.55-zero1 — 2026-12-19 — 密钥清零单项试点（配服务端 v2.11.4-zero1/安卓 v1.0.58-zero1）
 
 - 借鉴清单第 2 项：`zeroBytes` 改 clear+KeepAlive；手写 HKDF/HMAC 清 PRK/中间量（输出与 x/crypto/hkdf 一致）；X25519 临时私钥 []byte 化、握手失败路径与 salt/payload 副本清零；配置原始字节清、PSKHex 加载后抹引用（MarshalYAML 由 []byte 再生，回写不丢）、加载失败清已解码 PSK、新增 ZeroSecrets/ZeroKeyMaterial/RemoveServer/HasPSK。池共享 PSK 不被单连接关闭清。协议/帧格式不变。未叠加 stealth/安卓三件未验证项。
