@@ -2,6 +2,10 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.54 — 2026-12-19 — half-close 协商正式版（配服务端 v2.11.4/安卓 v1.0.57）
+
+- v4.53-half1 试点转正式：proto4 声明 half1 caps，服务端 READY 回授才启用 FrameHalfClose；CloseWrite 只关上行、下行继续，Relay 一方向 EOF 传播半关闭而非关两端。老服务端不回授则永不发 HalfClose、CloseWrite 回落整流关闭，自动降级。真机验证：lsj33 fast.com 下行 84/上行 76 Mbps、loaded 461ms 完整跑完，服务端日志 half=true。未叠加 stealth 未验证项。
+
 ## v4.53 — 2026-12-18 — DNS/路由泄漏修复正式版（配服务端 v2.11.3/安卓 v1.0.56）
 
 - v4.52-dns1 试点转正式：DoH 直连改顺序尝试（主端点成功时备用零查询，不再双披露）；节点域名先经 DoH bootstrap 单端点解析再拨 IP（缓存 5 分钟，失败回落系统 DNS 并告警，`node_doh_resolve: false` 可关）；IPv6 字面量直连回落默认关（显式 `ipv6_direct_fallback: true` 才回落）。安卓侧 TCP/53 强制走隧道、Private DNS 检测。服务端不变。
