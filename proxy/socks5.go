@@ -194,4 +194,16 @@ type bufConn struct {
 
 func (b *bufConn) Read(p []byte) (int, error) { return b.br.Read(p) }
 
+// CloseWrite 透传底层连接的半关闭（half-close pilot）：Relay 靠它
+// 把上游 EOF 传播给本地应用（应用见 EOF 但仍可发送）。底层不
+// 支持半关闭时返回错误，Relay 据此回落双关旧行为。注意 br 里
+// 已缓冲的未读数据不影响写方向半关闭。
+func (b *bufConn) CloseWrite() error {
+	cw, ok := b.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return io.ErrClosedPipe
+	}
+	return cw.CloseWrite()
+}
+
 var _ io.ReadWriteCloser = (*bufConn)(nil)

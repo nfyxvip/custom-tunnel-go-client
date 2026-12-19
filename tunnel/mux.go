@@ -236,6 +236,15 @@ type Stream struct {
 	// 里已排队的尾部 DATA 再返回 EOF；RESET/连接断开不置位，
 	// 尾部数据可丢弃。置位必须在 close(done) 之前。
 	cleanClose atomic.Bool
+	// 半关闭（half-close pilot）：writeClosed=本端已发 HalfClose
+	// （此后 Write 失败、Read 照常）；readEOF=对端已发 HalfClose
+	// （Read 排空 recv 尾部 DATA 后 EOF、Write 照常，流不摘表，
+	// 存活到 Close/fail）。readDone 在 readEOF 置位时关闭，唤醒
+	// 阻塞中的 Read（手工构造的流可为 nil，靠 readEOF 兜底）。
+	writeClosed atomic.Bool
+	readEOF     atomic.Bool
+	readDone    chan struct{}
+	readEOFOnce sync.Once
 	// lastActivity 最近一次双向活动（UnixNano，严-3 空闲超时用）：
 	// 读到 DATA、写出 DATA 都刷新。零值（手工构造的流）按首次
 	// Read 时刻处理。
@@ -358,8 +367,10 @@ func (s *Stream) idleDeadline() time.Time {
 	return time.Unix(0, last).Add(streamIdleTimeout)
 }
 
-// drainCleanTail 干净关闭后非阻塞排空 recv 里一帧尾部 DATA
-// （中-4）：取到非空载荷放进 pending 返回 true，队列已空返回 false。
+// drainCleanTail 干净关闭/对端半关闭后非阻塞排空 recv 里一帧尾部
+// DATA（中-4）：取到非空载荷放进 pending 返回 true，队列已空返回
+// false。DATA 帧在 CLOSE/HalfClose 之前到达且 readLoop 顺序投递，
+// 调用时尾部数据已全部在 recv 里，非阻塞排空即完整。
 func (s *Stream) drainCleanTail() bool {
 	for {
 		select {
@@ -381,6 +392,8 @@ func (s *Stream) drainCleanTail() bool {
 // 选，done 先中则尾部数据被丢弃。RESET/断开路径仍可丢弃尾部。
 // 严-3：双向空闲超过 streamIdleTimeout 返回 errStreamIdleTimeout
 // 并中止本流，Read 不再无限阻塞；等待期间写方向有活动则顺延。
+// 对端半关闭（FrameHalfClose）时同干净关闭排空尾部 DATA 后 EOF，
+// 但流不关闭、Write 照常（half-close pilot）。
 func (s *Stream) Read(p []byte) (int, error) {
 	for len(s.pending) == 0 {
 		// 中-4：done 已关闭时先定性——干净关闭排空尾部 DATA，
@@ -392,6 +405,14 @@ func (s *Stream) Read(p []byte) (int, error) {
 			}
 			return 0, io.EOF
 		default:
+		}
+		// 对端半关闭：排空尾部 DATA 后 EOF；流本身未关闭，
+		// Write 仍可用（half-close pilot）。
+		if s.readEOF.Load() {
+			if s.drainCleanTail() {
+				continue
+			}
+			return 0, io.EOF
 		}
 		// streamIdleTimeout<=0 表示禁用空闲超时（idleC 为 nil 永不触发）。
 		var idle *time.Timer
@@ -410,6 +431,13 @@ func (s *Stream) Read(p []byte) (int, error) {
 			stopIdle()
 			// 排空尾部 DATA（非阻塞：数据已全部排队，见上）。
 			if s.cleanClose.Load() && s.drainCleanTail() {
+				continue
+			}
+			return 0, io.EOF
+		case <-s.readDone:
+			stopIdle()
+			// 对端半关闭：同上排空尾部 DATA 后 EOF，Write 不受影响。
+			if s.drainCleanTail() {
 				continue
 			}
 			return 0, io.EOF
@@ -454,7 +482,8 @@ func (s *Stream) Read(p []byte) (int, error) {
 // M-20：分片循环每片之前都检查 deadline，超时则 fail 本流，不再只依赖
 // 底层连接 deadline（建连后它已被清零，写阻塞时不会触发）。
 func (s *Stream) Write(p []byte) (int, error) {
-	if s.closed.Load() {
+	if s.closed.Load() || s.writeClosed.Load() {
+		// writeClosed：本端已半关闭，HalfClose 之后不许再发 DATA。
 		return 0, io.ErrClosedPipe
 	}
 	total := 0
@@ -470,6 +499,12 @@ func (s *Stream) Write(p []byte) (int, error) {
 		// Batch C：writeMu 与 BEGIN 切换互斥——BEGIN 发出后只发
 		// 分片，之前只发普通 DATA，切换点无交错（设计 §5.2）。
 		s.writeMu.Lock()
+		if s.writeClosed.Load() {
+			// 与 CloseWrite 竞态：HalfClose 已在 writeMu 内发出，
+			// 本片不得再排到它后面（DATA 顺序不破）。
+			s.writeMu.Unlock()
+			return total, io.ErrClosedPipe
+		}
 		var err error
 		if sess := s.stripePtr.Load(); sess != nil && sess.isBeginSent() {
 			err = sess.writeChunk(p[:n], s.deadlineValue())
@@ -521,6 +556,65 @@ func (s *Stream) RemoteAddr() net.Addr {
 		return nil
 	}
 	return s.mc.tc.conn.RemoteAddr()
+}
+
+// halfCloseSupported 本流能否真半关闭（half-close pilot）：连接已
+// 获 READY "half1" 回授且本流未条带化。旧服务端未回授、条带流
+// （含升级中/辅助占位）一律不支持，CloseWrite 回落整流 Close、
+// Relay 回落双关，行为与旧版一致，永不向旧服务端发 HalfClose。
+func (s *Stream) halfCloseSupported() bool {
+	return s.mc != nil && s.mc.halfCap && !s.stripeAux &&
+		s.stripePtr.Load() == nil
+}
+
+// CloseWrite 半关闭写方向（half-close pilot）：回授连接上发一帧
+// FrameHalfClose（只发一次，重复调用为空操作），此后 Write 失败、
+// Read 照常收尾部数据，流存活到 Close/fail。未回授/条带流回落
+// Close() 整流关闭。持 writeMu 发帧，与 Write 分片/BEGIN 切换
+// 互斥：已排队的同流 DATA 先于 HalfClose 写出（写队列同流保序），
+// HalfClose 之后不再有 DATA 入队。
+func (s *Stream) CloseWrite() error {
+	if s.closed.Load() {
+		return io.ErrClosedPipe
+	}
+	if !s.halfCloseSupported() {
+		return s.Close()
+	}
+	s.writeMu.Lock()
+	if s.closed.Load() {
+		s.writeMu.Unlock()
+		return io.ErrClosedPipe
+	}
+	if s.stripePtr.Load() != nil {
+		// 与条带升级竞态：升级已占位，本流按条带旧行为整流关闭。
+		s.writeMu.Unlock()
+		return s.Close()
+	}
+	if !s.writeClosed.CompareAndSwap(false, true) {
+		s.writeMu.Unlock()
+		return nil // 已发过，只发一次
+	}
+	err := s.mc.writeFrame(FrameHalfClose, s.id, nil)
+	s.writeMu.Unlock()
+	if err == nil {
+		s.touchActivity() // 严-3：半关闭算活动，顺延空闲超时
+	}
+	// 发帧失败（连接已死等）不回滚 writeClosed：帧可能已部分写出，
+	// 此后 Write 必须继续失败，Read 侧由连接断开收尾。
+	return err
+}
+
+// noteRemoteHalfClose 对端发来 FrameHalfClose（half-close pilot）：
+// 只置 readEOF 并唤醒 Read 排空尾部 DATA 后 EOF，不关 done、不摘
+// 表、不动 Write——流存活到本端 Close 或 fail 为止。重复帧幂等。
+func (s *Stream) noteRemoteHalfClose() {
+	s.readEOFOnce.Do(func() {
+		s.readEOF.Store(true)
+		if s.readDone != nil {
+			close(s.readDone)
+		}
+		s.touchActivity()
+	})
 }
 
 // Close 发 CLOSE 帧并清理本流（幂等）。
@@ -635,7 +729,11 @@ type MuxConn struct {
 	// Batch C 条带化：pool 是所属连接池（选辅助成员用，手工构造
 	// 连接为 nil 即不条带化）；stripeCap 表示服务端已回授条带能力，
 	// stripeMaxWidth/DownWin/UpWin 是回授上限。
-	pool           *Pool
+	pool *Pool
+	// halfCap 服务端已在 READY 回授 "half1"（half-close pilot，
+	// 按连接记）：false（旧服务端）时本连接永不发 FrameHalfClose，
+	// Stream.CloseWrite 回落 Close。
+	halfCap        bool
 	stripeCap      bool
 	stripeMaxWidth int
 	stripeDownWin  int
@@ -788,8 +886,9 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 	return dialMuxServerGroup(cfg, srv, proto, "")
 }
 
-// dialMuxServerGroup 同 dialMuxServerProto，stripeGroup 非空时在认证里
-// 声明条带能力（Batch C）；READY 回授 caps 才置 mc.stripeCap。
+// dialMuxServerGroup 同 dialMuxServerProto：proto=4 认证恒声明
+// "half1"、stripeGroup 非空时另声明条带能力（Batch C）；READY
+// 回授 caps 才置 mc.halfCap / mc.stripeCap。
 func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string) (*MuxConn, int, error) {
 	tlsCfg, err := srv.tlsConfig(cfg.VerifyPeer)
 	if err != nil {
@@ -842,7 +941,7 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 		_ = conn.Close()
 		return nil, 0, ErrTargetConnectFailed
 	}
-	sPub, readyProto, readySalt, readyKeyID, stripeGrant, peerVer, err := parseReadyFullVer(payload)
+	sPub, readyProto, readySalt, readyKeyID, stripeGrant, halfGrant, peerVer, err := parseReadyFullVer(payload)
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("server: unexpected reply %q", payload)
@@ -872,6 +971,11 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 		tc: tc, proto: readyProto, serverName: srv.Name, cfg: cfg, streams: make(map[uint32]*Stream),
 		done: make(chan struct{}), createdAt: time.Now(), maxAgeFactor: newMaxAgeFactor(),
 		readDone: make(chan struct{}), pingDone: make(chan struct{}),
+	}
+	// 半关闭回授只认本端声明过的 proto 4 认证（parse 已要求
+	// READY proto=4 + caps 含 "half1"）；旧服务端不回授即 false。
+	if halfGrant && proto == 4 {
+		mc.halfCap = true
 	}
 	if stripeGrant != nil && stripeGroup != "" {
 		mc.stripeCap = true
@@ -1360,6 +1464,9 @@ func (m *MuxConn) readLoop() {
 			if !ok || s == nil || s.stripeAux {
 				continue // 辅助占位不收普通 DATA
 			}
+			if s.readEOF.Load() {
+				continue // 对端已半关闭：其后 DATA 属协议违例，丢弃保 EOF 顺序
+			}
 			// Batch C：BEGIN-ACK 已到后普通 DATA 不应再出现（服务端
 			// 已切换分片），丢弃保字节序；ACK 前普通 DATA 照常交付。
 			if sess := s.stripePtr.Load(); sess != nil && sess.isAckReceived() {
@@ -1457,6 +1564,22 @@ func (m *MuxConn) readLoop() {
 				} else {
 					s.fail(resetError(body))
 					m.removeStream(id)
+				}
+			}
+		case FrameHalfClose:
+			// 对端半关闭（half-close pilot）：只让本流 Read 排空
+			// 尾部 DATA 后 EOF，流留在表里、Write 照常，存活到
+			// Close/RESET/连接断开。未回授连接上出现此帧、或
+			// 条带流（旧行为）收到此帧，均按未知帧只重置本流。
+			m.mu.Lock()
+			s, ok := m.streams[id]
+			m.mu.Unlock()
+			if ok && s != nil {
+				if m.halfCap && !s.stripeAux && s.stripePtr.Load() == nil {
+					s.noteRemoteHalfClose()
+				} else {
+					log.Printf("mux: unexpected HalfClose for stream %d (server %s), resetting stream only", id, m.serverName)
+					m.failStream(id)
 				}
 			}
 		case FrameClose:
@@ -1752,6 +1875,7 @@ func (m *MuxConn) openStreamDeadlineClass(host string, port int, deadline time.T
 			recv:       make(chan []byte, streamRecvBufferFrames),
 			openDone:   make(chan error, 1),
 			done:       make(chan struct{}),
+			readDone:   make(chan struct{}),
 			host:       host,
 			port:       port,
 			openedAt:   time.Now(),

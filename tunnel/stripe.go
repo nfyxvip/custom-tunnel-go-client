@@ -301,6 +301,11 @@ func (s *Stream) maybeTriggerStripe() {
 	if s.mc == nil || s.closed.Load() {
 		return
 	}
+	if s.writeClosed.Load() || s.readEOF.Load() {
+		// 半关闭流不条带化（half-close pilot）：BEGIN 之后分片
+		// 语义与 HalfClose 不兼容，流留在单连接走完尾部。
+		return
+	}
 	cfg := s.mc.cfgOrNil()
 	if cfg == nil || !cfg.stripeEnabled() || s.mc.pool == nil || !s.mc.stripeCap {
 		return
@@ -560,9 +565,14 @@ func (s *Stream) upgradeStripe() {
 	// BEGIN 必须与普通 Write 互斥：持 writeMu 发出并置 beginSent，
 	// 此后 Write 只走分片路径（设计 §5.2）。
 	s.writeMu.Lock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.writeClosed.Load() || s.readEOF.Load() {
+		// BEGIN 前流已关闭/半关闭（half-close pilot，与 CloseWrite
+		// 同持 writeMu 互斥）：放弃升级，流留单连接；半关闭时
+		// 不 fail 本流，尾部照常走完。
 		s.writeMu.Unlock()
 		sess.abortLocal()
+		s.stripePtr.Store(nil)
+		s.stripeTried.Store(false)
 		return
 	}
 	sess.mu.Lock()
@@ -633,6 +643,7 @@ func (sess *stripeSession) joinAux(mc *MuxConn) (*stripeMember, bool) {
 		recv:      make(chan []byte, 1),
 		openDone:  make(chan error, 1),
 		done:      make(chan struct{}),
+		readDone:  make(chan struct{}),
 		host:      s.host,
 		port:      s.port,
 		openedAt:  time.Now(),

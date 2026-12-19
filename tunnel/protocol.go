@@ -151,10 +151,10 @@ type authData struct {
 	Port  int    `json:"port"`
 	ECDH  string `json:"ecdh"`            // base64 编码的客户端 X25519 临时公钥（32 字节）
 	Proto int    `json:"proto,omitempty"` // 协议版本：v4 发 4，v3 发 3（复用模式）；v2 不发
-	// Batch C 条带化协商（服务端 docs/striping-design.md §3）：仅
-	// proto 4 复用连接发 caps=["stripe1"] + sg（池组 ID，base64
-	// 16 字节）。旧服务端忽略未知字段、READY 不回 caps，客户端据此
-	// 降级单连接，永不发条带帧。
+	// 能力协商：proto 4 复用连接恒声明 caps 含 "half1"（半关闭
+	// pilot）；条带池组连接另加 "stripe1" + sg（池组 ID，base64
+	// 16 字节，Batch C）。旧服务端忽略未知字段、READY 不回 caps，
+	// 客户端据此降级：永不发条带帧、永不发 HalfClose 帧。
 	Caps []string `json:"caps,omitempty"`
 	SG   string   `json:"sg,omitempty"`
 	// Ver 客户端版本串（v4.34，可选）：仅供服务端日志排障。
@@ -168,7 +168,9 @@ type readyData struct {
 	// M-17：v4 服务端回显认证时的 salt（base64）与 key_id，供客户端校验绑定。
 	Salt  string `json:"salt,omitempty"` // base64 编码的 16 字节 salt
 	KeyID string `json:"key_id,omitempty"`
-	// Batch C：新服务端回授的条带能力（旧服务端不带）。
+	// 新服务端回授的能力（旧服务端不带）：caps 含 "stripe1"
+	// 为条带回授（Batch C，另带 sw/swin/swin_up），含 "half1"
+	// 为半关闭回授（half-close pilot）。
 	Caps   []string `json:"caps,omitempty"`
 	SW     int      `json:"sw,omitempty"`
 	SWin   int      `json:"swin,omitempty"`
@@ -196,36 +198,41 @@ func ParseReady(payload []byte) (sPub []byte, proto int, salt []byte, keyID stri
 // parseReadyFull 同 ParseReady，另返回条带回授（无 caps 或参数畸形时
 // grant=nil，按未授予降级，不报错——旧服务端 READY 本就不带）。
 func parseReadyFull(payload []byte) (sPub []byte, proto int, salt []byte, keyID string, grant *stripeGrant, err error) {
-	sPub, proto, salt, keyID, grant, _, err = parseReadyFullVer(payload)
+	sPub, proto, salt, keyID, grant, _, _, err = parseReadyFullVer(payload)
 	return
 }
 
-// parseReadyFullVer 同 parseReadyFull，另返回服务端自报版本（清洗后）。
-func parseReadyFullVer(payload []byte) (sPub []byte, proto int, salt []byte, keyID string, grant *stripeGrant, peerVer string, err error) {
+// parseReadyFullVer 同 parseReadyFull，另返回半关闭回授（READY caps
+// 含 "half1" 且 proto=4 才为 true，旧服务端不带即 false）与服务端
+// 自报版本（清洗后）。
+func parseReadyFullVer(payload []byte) (sPub []byte, proto int, salt []byte, keyID string, grant *stripeGrant, halfCap bool, peerVer string, err error) {
 	var r readyData
 	if err := json.Unmarshal(payload, &r); err != nil {
-		return nil, 0, nil, "", nil, "", errors.New("ready bad json")
+		return nil, 0, nil, "", nil, false, "", errors.New("ready bad json")
 	}
 	if r.T != "ready" {
-		return nil, 0, nil, "", nil, "", errors.New("ready bad type")
+		return nil, 0, nil, "", nil, false, "", errors.New("ready bad type")
 	}
 	sPub, err = base64.StdEncoding.DecodeString(r.ECDH)
 	if err != nil || len(sPub) != 32 {
-		return nil, 0, nil, "", nil, "", errors.New("ready bad ecdh")
+		return nil, 0, nil, "", nil, false, "", errors.New("ready bad ecdh")
 	}
 	switch r.Proto {
 	case 0, 3, 4:
 		// 合法取值
 	default:
-		return nil, 0, nil, "", nil, "", errors.New("ready bad proto")
+		return nil, 0, nil, "", nil, false, "", errors.New("ready bad proto")
 	}
 	if r.Salt != "" {
 		salt, err = base64.StdEncoding.DecodeString(r.Salt)
 		if err != nil || len(salt) != 16 {
-			return nil, 0, nil, "", nil, "", errors.New("ready bad salt")
+			return nil, 0, nil, "", nil, false, "", errors.New("ready bad salt")
 		}
 	}
 	for _, c := range r.Caps {
+		if c == HalfCloseCapV1 && r.Proto == ProtoV4 {
+			halfCap = true
+		}
 		if c == StripeCapV1 && r.Proto == ProtoV4 &&
 			r.SW >= 2 && r.SW <= 8 &&
 			r.SWin >= 512<<10 && r.SWin <= 16<<20 &&
@@ -233,7 +240,7 @@ func parseReadyFullVer(payload []byte) (sPub []byte, proto int, salt []byte, key
 			grant = &stripeGrant{maxWidth: r.SW, downWin: r.SWin, upWin: r.SWinUp}
 		}
 	}
-	return sPub, r.Proto, salt, r.KeyID, grant, sanitizePeerVer(r.Ver), nil
+	return sPub, r.Proto, salt, r.KeyID, grant, halfCap, sanitizePeerVer(r.Ver), nil
 }
 
 // validateReadyBinding 校验 READY 回显的 salt 与 key_id 是否与发送的认证一致（M-17）：
@@ -270,8 +277,9 @@ func BuildAuthPacket(psk []byte, keyID, host string, port, proto int) (packet, a
 	return buildAuthPacketCaps(psk, keyID, host, port, proto, "")
 }
 
-// buildAuthPacketCaps 同 BuildAuthPacket，stripeGroup 非空（base64 16
-// 字节池组 ID）且 proto=4 时在认证 JSON 里声明 caps=["stripe1"]+sg。
+// buildAuthPacketCaps 同 BuildAuthPacket：proto=4 时认证 JSON 里恒
+// 声明 caps=["half1"]（半关闭 pilot）；stripeGroup 非空（base64 16
+// 字节池组 ID）时另加 "stripe1"+sg。proto!=4 不声明任何 caps。
 func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripeGroup string) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
 	if len(keyID) < 1 || len(keyID) > 64 {
 		return nil, nil, nil, nil, errors.New("key_id length must be 1-64")
@@ -286,9 +294,12 @@ func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripe
 	}
 	authKey = deriveAuthKey(psk, salt)
 	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub), Proto: proto, Ver: VersionString()}
-	if stripeGroup != "" && proto == 4 {
-		a.Caps = []string{StripeCapV1}
-		a.SG = stripeGroup
+	if proto == 4 {
+		a.Caps = []string{HalfCloseCapV1}
+		if stripeGroup != "" {
+			a.Caps = append(a.Caps, StripeCapV1)
+			a.SG = stripeGroup
+		}
 	}
 	pt, err := json.Marshal(a)
 	if err != nil {
@@ -663,6 +674,11 @@ const (
 	FramePing    = 0x05 // 保活，帧体为空
 	FramePong    = 0x06 // 回复 PING，帧体为空
 	FrameOpenAck = 0x07 // OPEN 确认：目标已拨通，帧体为空
+	// HalfClose 半关闭（half-close pilot，仅 READY 回授 "half1" 的
+	// proto 4 连接上使用，帧体为空）：发送方此后不再发 DATA，
+	// 接收方排空尾部 DATA 后 Read 返回 EOF，但仍可反向发 DATA；
+	// 流本身存活到任一端发 CLOSE/RESET 为止。条带流不使用。
+	FrameHalfClose = 0x08
 	// Batch C 条带化帧（仅协商授予的 proto 4 连接上使用，与服务端一致）。
 	FrameStripeJoin   = 0x10 // c2s 辅助连接加入会话，帧体 JSON {"tok":...}
 	FrameStripeBegin  = 0x11 // c2s 主连接请求升级，帧体 JSON {"tok":...,"width":n}

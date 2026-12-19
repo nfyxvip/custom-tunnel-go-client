@@ -16,19 +16,21 @@ import (
 )
 
 // ClientVersion 客户端版本号（与 git tag 一致）。
-var ClientVersion = "v4.53"
+var ClientVersion = "v4.53-half1"
 
 // ClientCommit 构建 commit 短哈希（ldflags 注入，空=读 VCS 戳）。
 var ClientCommit = ""
 
 // 协议版本常量（与服务端 protocol.go 同名常量逐值一致）：
 // proto 0=v2 单连接、3=v3 复用、4=v4 复用+AAD；
-// 条带能力 caps 字符串 "stripe1" 即条带协议 v1。
+// 条带能力 caps 字符串 "stripe1" 即条带协议 v1；
+// 半关闭能力 caps 字符串 "half1" 即半关闭协议 v1（half-close pilot）。
 const (
-	ProtoV2     = 0
-	ProtoV3     = 3
-	ProtoV4     = 4
-	StripeCapV1 = "stripe1"
+	ProtoV2        = 0
+	ProtoV3        = 3
+	ProtoV4        = 4
+	StripeCapV1    = "stripe1"
+	HalfCloseCapV1 = "half1"
 )
 
 // VersionString 版本+commit（启动日志/控制台/握手 ver 共用）。

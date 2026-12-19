@@ -391,28 +391,68 @@ var relayBufPool = sync.Pool{New: func() any {
 	return &b
 }}
 
+// closeWriter 可半关闭写方向的连接（*net.TCPConn、回授 "half1"
+// 的 *Stream、proxy 的 bufConn 等）。
+type closeWriter interface{ CloseWrite() error }
+
+// relayHalfClose 尝试把一方向的 EOF 以半关闭传播到 dst
+// （half-close pilot）：dst 真支持半关闭且 CloseWrite 成功才返回
+// true。未回授/条带 *Stream 在此直接判不支持（不走它回落 Close
+// 的路径），Relay 随即按旧行为双关；无 CloseWrite 的连接
+// （v2 TunnelConn 等）同理。
+func relayHalfClose(dst io.ReadWriteCloser) bool {
+	if s, ok := dst.(*Stream); ok && !s.halfCloseSupported() {
+		return false
+	}
+	cw, ok := dst.(closeWriter)
+	if !ok {
+		return false
+	}
+	return cw.CloseWrite() == nil
+}
+
 // Relay 双向转发 a <-> b（任意一侧是原始连接或隧道连接）。
 // 每方向一个 goroutine + 16KB 池化缓冲；写阻塞即背压，内存有界。
-// 一方向结束就关闭两端，另一方向随即退出。
+// half-close pilot：一方向干净 EOF 且 dst 支持半关闭时，只
+// CloseWrite(dst) 并等另一方向走完（尾部数据不丢；等待受既有
+// 空闲时限约束，如 Stream 的 streamIdleTimeout），另一方向结束
+// 后同样传播半关闭再双关。任一方向出错、或 dst 不支持半关闭
+// （旧服务端未回授、条带流、v2 单连接），保持旧行为：立即双关。
 func Relay(a, b io.ReadWriteCloser) {
-	done := make(chan struct{}, 2)
-	copyOne := func(dst io.Writer, src io.Reader) {
+	type result struct {
+		dst io.ReadWriteCloser // 本方向的写入端，EOF 向它传播
+		err error              // nil = 源端干净 EOF
+	}
+	done := make(chan result, 2)
+	copyOne := func(dst io.ReadWriteCloser, src io.Reader) {
+		res := result{dst: dst}
 		// 中-22：转发 goroutine 的 panic 不能拖死整个进程
 		// （调用方 handler 的 recover 管不到这里）；恢复后照常
-		// 发 done，Relay 关两端收尾。
+		// 发 done（err 非 nil），Relay 关两端收尾。
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("relay copy panic (connection closed, process kept alive): %v", r)
+				res.err = io.ErrClosedPipe
 			}
-			done <- struct{}{}
+			done <- res
 		}()
 		bufp := relayBufPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(dst, src, *bufp)
+		_, res.err = io.CopyBuffer(dst, src, *bufp)
 		relayBufPool.Put(bufp)
 	}
 	go copyOne(a, b)
 	go copyOne(b, a)
-	<-done
+	first := <-done
+	if first.err == nil && relayHalfClose(first.dst) {
+		// 已半关闭一端：等另一方向自然结束，不提前双关丢尾部。
+		second := <-done
+		if second.err == nil {
+			_ = relayHalfClose(second.dst)
+		}
+		_ = a.Close()
+		_ = b.Close()
+		return
+	}
 	_ = a.Close()
 	_ = b.Close()
 	<-done
