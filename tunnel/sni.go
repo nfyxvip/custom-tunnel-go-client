@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -63,15 +64,88 @@ func buildSNI(base, keyID string, psk []byte, now time.Time) (string, error) {
 	return sniTag(psk, now.Unix()) + "." + keyID + "." + base, nil
 }
 
-// SNITagEnabled 是否把认证标签放进 SNI。默认关。
+// SNITagEnabled 顶层全局开关是否开。默认关。
 func (c *Config) SNITagEnabled() bool {
 	return c != nil && c.SNITag != nil && *c.SNITag
+}
+
+// CompatMode 对方节点兼容模式是否开（compat1）：开关开 =
+// SNI 标签 + 认证 proto=3 + 不发我方 caps + v3 无 AAD 帧
+// （对方 mux v3.2 期望）；开关关 = 我方模式（真实 host SNI +
+// proto=4 + caps），与正式版一致。
+func (c *Config) CompatMode() bool {
+	return c != nil && atomic.LoadInt32(&c.sniTagOverride) == 2
+}
+
+// SetSNITagOverride 设置运行时手动开关（安卓 App「对方节点兼容
+// 模式」开关，compat1）：开=兼容模式（见 CompatMode），关=
+// 我方模式。开关是最终决定权，配置 sni_tag（全局/节点级）被
+// 忽略。新拨号立即生效，已建连接不强制断（握手早已完成）；
+// 切换时清全部池 v2only 标记，旧模式失败标记不污染复测。
+func (c *Config) SetSNITagOverride(on bool) {
+	if on {
+		atomic.StoreInt32(&c.sniTagOverride, 2)
+	} else {
+		atomic.StoreInt32(&c.sniTagOverride, 1)
+	}
+	c.clearAllV2Only("compat switch toggled")
+}
+
+// ClearSNITagOverride 撤销手动开关，回到按配置解析。
+func (c *Config) ClearSNITagOverride() {
+	atomic.StoreInt32(&c.sniTagOverride, 0)
+}
+
+// SNITagEnabledFor 本节点是否把认证标签放进 SNI（snin1 节点级）。
+// 解析顺序：
+//  0. 运行时手动开关已设 → 开关说了算（见 SetSNITagOverride）；
+//  1. 节点显式设了 sni_tag（true/false）→ 用节点值，覆盖全局；
+//  2. 任一节点显式 true（显式标记模式）→ 未设节点默认不发。
+//     合并配置顶层 sni_tag:true 不用删，只在 home/sanfo-new
+//     两节点各加一行 sni_tag: true，我方节点即回到真实 host；
+//  3. 否则未设节点跟随顶层全局（sni1 旧行为：全局开全发、
+//     全局关/未设全不发，正式配置无此字段与正式版逐字节一致）。
+//
+// 只设节点 false 不触发标记模式：全局开时其余未设节点仍发，
+// false 只是单节点豁免，符合「覆盖」直觉。
+func (c *Config) SNITagEnabledFor(s *Server) bool {
+	if c != nil {
+		switch atomic.LoadInt32(&c.sniTagOverride) {
+		case 2:
+			return true
+		case 1:
+			return false
+		}
+	}
+	if s != nil && s.SNITag != nil {
+		return *s.SNITag
+	}
+	if c == nil {
+		return false
+	}
+	for i := range c.Servers {
+		if c.Servers[i].SNITag != nil && *c.Servers[i].SNITag {
+			return false
+		}
+	}
+	return c.SNITagEnabled()
+}
+
+// sniTaggedNodeNames 返回实际发标签的节点名（日志用，空=全不发）。
+func (c *Config) sniTaggedNodeNames() []string {
+	var names []string
+	for i := range c.Servers {
+		if c.SNITagEnabledFor(&c.Servers[i]) {
+			names = append(names, c.Servers[i].Name)
+		}
+	}
+	return names
 }
 
 // sniName 返回本次连接该用的 SNI。关时节点 host（旧行为）；
 // 开时现算标签（每 300 秒变，不能缓存）。
 func (c *Config) sniName(s *Server) (string, error) {
-	if !c.SNITagEnabled() {
+	if !c.SNITagEnabledFor(s) {
 		return s.Host, nil
 	}
 	return buildSNI(s.Host, s.KeyID, s.psk, time.Now())

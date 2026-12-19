@@ -2,6 +2,11 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.56-compat1 — 2026-12-19 — 对方节点兼容模式试点（配安卓 v1.0.59-compat1）
+
+- 安卓 App 加「对方节点兼容模式（SNI 标签+proto3）」手动开关（默认关、持久化、最终决定权）：开=SNI 标签+认证 proto=3+不发 caps/sg+v3 无 AAD 帧（对方 mux v3.2 期望），关=真实 host+proto=4+caps 与正式版一致；配置 sni_tag 在安卓只解析不生效。切换新拨号生效、已建连接不断，并清 v2only 标记；兼容模式回落日志 10 秒聚合。导入合并配置不用改文件，切 home/sanfo-new 前打开即可。Windows 用配置开关（顶层/节点级 sni_tag，proto 仍 4）。
+- 节点条目支持 sni_tag 三态（未设/true/false），节点级优先于顶层全局。显式标记模式：任一节点显式 true 时未设节点默认不发标签——合并配置顶层 sni_tag:true 不用删，只在 home/sanfo-new 两节点各加一行 sni_tag: true，我方节点 SNI 回到真实 host。无节点 true 时未设节点跟随顶层全局（sni1 旧行为）；节点 false 单独豁免不触发标记模式。加载日志列出发标签的节点名。
+
 ## v4.56-sni1 — 2026-12-19 — 导入兼容 + SNI 标签试点（配安卓 v1.0.59-sni1）
 
 - 对方合并配置可导入：新增 transport（顶层+节点级，auto/tcp 走 TCP mux，udp 警告回落 tcp，其他值报错）、sni_tag 字段；geoip_doh 逗号双端点拆为主+fallbacks；未知其他字段仍严格拒绝。

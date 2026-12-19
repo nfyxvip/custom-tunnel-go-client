@@ -71,6 +71,13 @@ type Server struct {
 	// Transport 节点级传输方式（对方合并配置兼容，sni-compat pilot）：
 	// auto/tcp 走我方 TCP mux；udp 我方不支持，加载时警告并回落 tcp。
 	Transport string `yaml:"transport,omitempty"`
+	// SNITag 节点级 SNI 标签三态（sni-compat pilot snin1）：
+	// 未设=nil、true=本节点发标签、false=本节点不发。解析规则
+	// 见 Config.SNITagEnabledFor：任一节点显式 true 进入显式
+	// 标记模式，未设节点默认不发（合并配置只需在 home/
+	// sanfo-new 两节点各加一行 sni_tag: true，我方节点 SNI
+	// 回到真实 host）；无节点 true 时未设节点跟随顶层全局。
+	SNITag *bool `yaml:"sni_tag,omitempty"`
 
 	psk []byte `yaml:"-"`
 
@@ -100,10 +107,17 @@ type Config struct {
 	// auto/tcp = 我方 TCP mux；udp 不支持，警告回落 tcp（不静默假装
 	// 走了 UDP）；其他值报错。节点级 transport 优先于顶层。
 	Transport string `yaml:"transport,omitempty"`
-	// SNITag 把认证标签放进 TLS SNI（对方 sni_auth=required 节点
+	// SNITag 顶层全局 SNI 标签开关（对方 sni_auth=required 节点
 	// 必需，算法见 sni.go）。默认关：关时 SNI=节点 host，与正式版
-	// 逐字节一致；开时 SNI=<tag>.<key_id>.<host>，证书仍按 host 校验。
+	// 逐字节一致；开时 SNI=<tag>.<key_id>.<host>，证书仍按 host
+	// 校验。节点级 sni_tag 优先于它（显式标记模式见 Server.SNITag）。
 	SNITag *bool `yaml:"sni_tag,omitempty"`
+
+	// sniTagOverride 运行时手动开关（snin1，安卓 App「SNI 标签」
+	// 开关）：0=未设（按配置解析）、1=强制关、2=强制开。设了
+	// 就是最终决定权，配置里全局/节点级 sni_tag 一律忽略。
+	// 只经 atomic 访问（拨号热路径读、UI 线程写），不进 YAML。
+	sniTagOverride int32 `yaml:"-"`
 
 	SOCKSListen string `yaml:"socks_listen"` // 如 "127.0.0.1:10808"，空表示不启用
 	HTTPListen  string `yaml:"http_listen"`  // 如 "127.0.0.1:10809"，空表示不启用
@@ -724,6 +738,8 @@ func (c *Config) setActiveServerInternal(name string) error {
 	}
 	if c.active == target {
 		c.mu.Unlock()
+		// compat1：重选同节点也清 v2only（复测入口）。
+		c.clearV2OnlyFor(target.Name, "node reselected")
 		return nil
 	}
 	c.active = target
@@ -748,6 +764,8 @@ func (c *Config) setActiveServerInternal(name string) error {
 	for _, p := range dropped {
 		p.Close()
 	}
+	// compat1：切节点清目标池 v2only，旧失败标记不污染复测。
+	c.clearV2OnlyFor(target.Name, "node switched")
 	return nil
 }
 
@@ -822,8 +840,8 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err := cfg.normalizeTransport(); err != nil {
 		return nil, err
 	}
-	if cfg.SNITagEnabled() {
-		log.Printf("sni_tag: on (TLS SNI = <tag>.<key_id>.<host>, cert still verified against host; required by sni_auth=required nodes)")
+	if tagged := cfg.sniTaggedNodeNames(); len(tagged) > 0 {
+		log.Printf("sni_tag: on for node(s) %s (TLS SNI = <tag>.<key_id>.<host>, cert still verified against host; required by sni_auth=required nodes; other nodes send plain host SNI)", strings.Join(tagged, ","))
 	}
 	// Batch 4：ca_file 相对路径按配置文件所在目录解析，不按进程 cwd——
 	// 从快捷方式/服务方式启动时 cwd 不确定，旧行为会找不到 cacert.pem。

@@ -734,6 +734,7 @@ type MuxConn struct {
 	// 按连接记）：false（旧服务端）时本连接永不发 FrameHalfClose，
 	// Stream.CloseWrite 回落 Close。
 	halfCap        bool
+	compat         bool // 对方兼容模式连接（proto3）：接受对端 FrameHalfClose 按半关闭处理
 	stripeCap      bool
 	stripeMaxWidth int
 	stripeDownWin  int
@@ -890,6 +891,11 @@ func dialMuxServerProto(cfg *Config, srv *Server, proto int) (*MuxConn, int, err
 // "half1"、stripeGroup 非空时另声明条带能力（Batch C）；READY
 // 回授 caps 才置 mc.halfCap / mc.stripeCap。
 func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string) (*MuxConn, int, error) {
+	if cfg.CompatMode() {
+		// 对方兼容模式：认证 proto=3、不声明 caps/sg（buildAuthPacketCaps
+		// 对 proto!=4 本就不发），帧走 v3 无 AAD（mc.proto=READY 的 3）。
+		proto, stripeGroup = 3, ""
+	}
 	sni, err := cfg.sniName(srv)
 	if err != nil {
 		return nil, 0, err
@@ -989,6 +995,7 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 	if halfGrant && proto == 4 {
 		mc.halfCap = true
 	}
+	mc.compat = cfg.CompatMode()
 	if stripeGrant != nil && stripeGroup != "" {
 		mc.stripeCap = true
 		mc.stripeMaxWidth = stripeGrant.maxWidth
@@ -1321,6 +1328,48 @@ const (
 	fallbackReasonBackoff         = "backoff"
 )
 
+// fallbackLogAgg 回落日志聚合（compat1）：兼容模式认证失败时
+// 每条流回落+并发上限失败刷屏（local-concurrency-limit）。
+// 同 reason 全局 10 秒最多一条，带抑制计数。
+var fallbackLogAgg = struct {
+	sync.Mutex
+	at         map[string]time.Time
+	suppressed map[string]int64
+}{at: map[string]time.Time{}, suppressed: map[string]int64{}}
+
+func logFallback(cfg *Config, host string, port int, reason string, cause error) {
+	if !cfg.CompatMode() {
+		// 我方模式日志与正式版一致，逐条记（回落本就罕见）。
+		if cause != nil {
+			log.Printf("mux: falling back to v2 single-conn for %s (reason=%s): %v", TargetTag(host, port), reason, cause)
+		} else {
+			log.Printf("mux: falling back to v2 single-conn for %s (reason=%s)", TargetTag(host, port), reason)
+		}
+		return
+	}
+	fallbackLogAgg.Lock()
+	now := time.Now()
+	if last, ok := fallbackLogAgg.at[reason]; ok && now.Sub(last) < 10*time.Second {
+		fallbackLogAgg.suppressed[reason]++
+		fallbackLogAgg.Unlock()
+		return
+	}
+	sup := fallbackLogAgg.suppressed[reason]
+	fallbackLogAgg.suppressed[reason] = 0
+	fallbackLogAgg.at[reason] = now
+	fallbackLogAgg.Unlock()
+	// Batch 4：日志不记目标 host:port，用匿名标签关联。
+	suffix := ""
+	if sup > 0 {
+		suffix = fmt.Sprintf(" (+%d similar suppressed)", sup)
+	}
+	if cause != nil {
+		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s): %v%s", TargetTag(host, port), reason, cause, suffix)
+	} else {
+		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s)%s", TargetTag(host, port), reason, suffix)
+	}
+}
+
 // fallbackDialSem 回落 DialTunnel 的并发信号量（H-2，var 供测试调小）。
 var fallbackDialSem = make(chan struct{}, fallbackDialMaxConcurrency)
 
@@ -1341,12 +1390,7 @@ func dialTunnelFallback(cfg *Config, host string, port int, deadline time.Time, 
 // 候选顺序（当前节点优先，见 DialTunnel）。
 func dialTunnelFallbackOrder(cfg *Config, order []*Server, host string, port int, deadline time.Time, reason string, cause error) (*TunnelConn, error) {
 	stats.fallback.Add(1)
-	// Batch 4：日志不记目标 host:port（浏览历史），用匿名标签关联。
-	if cause != nil {
-		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s): %v", TargetTag(host, port), reason, cause)
-	} else {
-		log.Printf("mux: falling back to v2 single-conn for %s (reason=%s)", TargetTag(host, port), reason)
-	}
+	logFallback(cfg, host, port, reason, cause)
 	select {
 	case fallbackDialSem <- struct{}{}:
 		defer func() { <-fallbackDialSem }()
@@ -1587,7 +1631,7 @@ func (m *MuxConn) readLoop() {
 			s, ok := m.streams[id]
 			m.mu.Unlock()
 			if ok && s != nil {
-				if m.halfCap && !s.stripeAux && s.stripePtr.Load() == nil {
+				if (m.halfCap || m.compat) && !s.stripeAux && s.stripePtr.Load() == nil {
 					s.noteRemoteHalfClose()
 				} else {
 					log.Printf("mux: unexpected HalfClose for stream %d (server %s), resetting stream only", id, m.serverName)
@@ -2553,6 +2597,49 @@ func (p *Pool) clearV2OnlyLocked() {
 	p.v2only = false
 	p.muxGrowFailures = 0
 	log.Printf("pool: server %s v2only expired, retrying mux", p.serverName())
+}
+
+// clearV2Only 清除 v2only 标记（切开关/切节点时调用，compat1）：
+// 旧模式/旧节点的失败标记不污染新模式复测。无标记时静默。
+func (p *Pool) clearV2Only(reason string) {
+	p.mu.Lock()
+	was := p.v2only
+	p.v2only = false
+	p.muxGrowFailures = 0
+	p.mu.Unlock()
+	if was {
+		log.Printf("pool: server %s v2only cleared (%s), retrying mux", p.serverName(), reason)
+	}
+}
+
+// clearV2OnlyFor 清指定节点池的 v2only（池不存在不建池，
+// 切节点后 PoolStats 仍应为未建状态）。
+func (c *Config) clearV2OnlyFor(name, reason string) {
+	if c == nil || c.poolMu == nil {
+		return
+	}
+	c.poolMu.Lock()
+	p := c.pools[name]
+	c.poolMu.Unlock()
+	if p != nil {
+		p.clearV2Only(reason)
+	}
+}
+
+// clearAllV2Only 清全部池的 v2only 标记（兼容开关切换时）。
+func (c *Config) clearAllV2Only(reason string) {
+	if c == nil || c.poolMu == nil {
+		return
+	}
+	c.poolMu.Lock()
+	pools := make([]*Pool, 0, len(c.pools))
+	for _, p := range c.pools {
+		pools = append(pools, p)
+	}
+	c.poolMu.Unlock()
+	for _, p := range pools {
+		p.clearV2Only(reason)
+	}
 }
 
 // isV2Only 当前节点是否已知不支持 v3/v4 且重试期未到（MUX-5：

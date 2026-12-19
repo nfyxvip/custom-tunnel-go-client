@@ -1,6 +1,6 @@
 # 自定义加密隧道 - Go 客户端（协议 v2）-muse
 
-Go 版隧道客户端（Windows + Linux）。当前版本 **v4.56-sni1**（2026-12-19，导入兼容 + SNI 标签试点：认对方合并配置 transport/sni_tag 字段、geoip_doh 逗号双端点拆分；sni_tag 开时 TLS SNI=<tag>.<key_id>.<host>、证书仍按 host 校验，可连对方 sni_auth=required 节点；默认关与 v4.56 一致；配安卓 v1.0.59-sni1，服务端未动）。
+Go 版隧道客户端（Windows + Linux）。当前版本 **v4.56-compat1**（2026-12-19，对方节点兼容模式试点，基于 v4.56-sni1：安卓 App「对方节点兼容模式（SNI 标签+proto3）」开关默认关且为最终决定权（开=标签 SNI+proto3 认证+无 caps+v3 帧，关=正式版行为；导入合并配置不用改文件、切 home/sanfo-new 前打开），配置层节点级 sni_tag 三态供 Windows 用；无节点 true 时跟随顶层全局，正式配置无此字段与 v4.56 一致；配安卓 v1.0.59-compat1，服务端未动）。
 **生产线说明**：本版本从 `mux-pilot` 分支发布（回滚基底 v4.37 + 纯 mux 默认：条带/BBR/pacing 默认关、大流摊连接）；`main` 混合模式/BBR 链（v4.38–v4.45）已因真机回归弃用，不合并、不部署，保留备查。显式配置 `stripe_enabled: true` 可恢复条带做 A/B。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
 **协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
 
