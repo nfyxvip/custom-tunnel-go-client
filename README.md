@@ -1,6 +1,6 @@
 # 自定义加密隧道 - Go 客户端（协议 v2）-muse
 
-Go 版隧道客户端（Windows + Linux）。当前版本 **v4.54-bulk1**（2026-12-19，bulk 域名传递试点：导出 `Config.IsBulkDomain` 供安卓 TUN 路径判定反查域名，桌面行为不变；基于 v4.54 half-close 正式版，配服务端 v2.11.4/安卓 v1.0.57-bulk1 试点，真机 A/B 后再定转正式）。
+Go 版隧道客户端（Windows + Linux）。当前版本 **v4.55**（2026-12-19，bulk 域名传递正式版：导出 `Config.IsBulkDomain` 供安卓 TUN 路径判定反查域名，桌面行为不变；基于 v4.54 half-close 正式版，配服务端 v2.11.4/安卓 v1.0.58，真机同窗对比试点下行 300/440 对正式版 210/120 Mbps 后转正式）。
 **生产线说明**：本版本从 `mux-pilot` 分支发布（回滚基底 v4.37 + 纯 mux 默认：条带/BBR/pacing 默认关、大流摊连接）；`main` 混合模式/BBR 链（v4.38–v4.45）已因真机回归弃用，不合并、不部署，保留备查。显式配置 `stripe_enabled: true` 可恢复条带做 A/B。配合 Go 服务端（`~/workspace/custom-tunnel-go/`）使用。
 **协议 v2 与 v1 不兼容**：v2 客户端连不上 v1 服务端，v1 客户端也连不上 v2 服务端。
 
