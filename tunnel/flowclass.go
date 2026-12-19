@@ -387,6 +387,13 @@ func (c *Config) bulkHostSuffixes() []string {
 	return out
 }
 
+// IsBulkDomain host 是否命中预判大流域名表（后缀匹配）。
+// 安卓 TUN 路径用它判定：IP 字面量反查域名命中时把域名传给
+// OPEN，服务端据此把下行放进 256 帧 bulk 队列（bulk1 试点）。
+func (c *Config) IsBulkDomain(host string) bool {
+	return c.isBulkDomain(host)
+}
+
 // isBulkDomain host 是否命中预判大流域名表（后缀匹配）。
 func (c *Config) isBulkDomain(host string) bool {
 	h := NormalizeTargetHost(host)

@@ -2,6 +2,10 @@
 
 版本按发布顺序倒序。日期为 git tag（轻量 tag，日期即提交日期）。
 
+## v4.54-bulk1 — 2026-12-19 — bulk 域名传递试点（配安卓 v1.0.57-bulk1，服务端不变 v2.11.4）
+
+- 导出 `Config.IsBulkDomain`（预判大流域名后缀表判定，含配置 `bulk_host_suffixes`/`bulk_domains`）：安卓 TUN 的 IP 字面量流反查域名命中时把域名传给 OPEN，服务端下行进 256 帧 bulk 队列（原走 64 帧交互队列），客户端侧同时预判 bulk。桌面路径不调用，行为不变。单项试点，真机同时间段交替 A/B（速度档）验证后才转正式；未叠加 stealth/安卓三件未验证项。
+
 ## v4.54 — 2026-12-19 — half-close 协商正式版（配服务端 v2.11.4/安卓 v1.0.57）
 
 - v4.53-half1 试点转正式：proto4 声明 half1 caps，服务端 READY 回授才启用 FrameHalfClose；CloseWrite 只关上行、下行继续，Relay 一方向 EOF 传播半关闭而非关两端。老服务端不回授则永不发 HalfClose、CloseWrite 回落整流关闭，自动降级。真机验证：lsj33 fast.com 下行 84/上行 76 Mbps、loaded 461ms 完整跑完，服务端日志 half=true。未叠加 stealth 未验证项。
