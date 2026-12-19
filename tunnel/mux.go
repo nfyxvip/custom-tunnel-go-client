@@ -922,6 +922,11 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 	}
 	// CRY-1：认证密钥只用于解密 READY，派生完会话密钥即清。
 	defer zeroBytes(authKey)
+	// key-zero pilot：临时私钥在 ecdhShared 里消费清零；若握手
+	// 在此之前失败（READY 读不到/绑定校验不过），靠这行兜底清。
+	// salt 是明文发送的（非秘密），用完一并清掉副本。
+	defer zeroBytes(cPriv)
+	defer zeroBytes(salt)
 	if _, err := WriteAll(conn, packet); err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("send auth: %w", err)
@@ -942,6 +947,9 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 		return nil, 0, ErrTargetConnectFailed
 	}
 	sPub, readyProto, readySalt, readyKeyID, stripeGrant, halfGrant, peerVer, err := parseReadyFullVer(payload)
+	defer zeroBytes(payload)   // READY 明文用完即清（key-zero pilot）
+	defer zeroBytes(readySalt) // salt 回显副本
+	defer zeroBytes(sPub)      // 服务端临时公钥（公开值，顺手清）
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("server: unexpected reply %q", payload)
@@ -958,7 +966,7 @@ func dialMuxServerGroup(cfg *Config, srv *Server, proto int, stripeGroup string)
 		return nil, 0, ErrMuxNotSupported
 	}
 	shared, err := ecdhShared(cPriv, sPub)
-	cPriv = nil
+	// cPriv 已被 ecdhShared 消费清零（key-zero pilot）。
 	if err != nil {
 		_ = conn.Close()
 		return nil, 0, fmt.Errorf("ecdh: %w", err)

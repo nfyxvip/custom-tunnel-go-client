@@ -2,6 +2,7 @@
 package tunnel
 
 import (
+	"encoding/hex"
 	"os"
 	"runtime"
 	"strings"
@@ -88,7 +89,8 @@ func TestConfigMultiServer(t *testing.T) {
 	if cfg.ServerHost != "friend.example.com" {
 		t.Fatalf("ServerHost = %q, want friend.example.com", cfg.ServerHost)
 	}
-	if cfg.PSKHex != testPSKHex2 {
+	// key-zero pilot：PSKHex 加载后抹掉，PSK 以 []byte 持有。
+	if cfg.PSKHex != "" || hex.EncodeToString(cfg.PSK()) != testPSKHex2 {
 		t.Fatal("PSK must come from the active server")
 	}
 	if names := cfg.ServerNames(); len(names) != 2 || names[0] != "cloudcone" || names[1] != "friend-vps" {
@@ -114,7 +116,7 @@ func TestConfigMultiServer(t *testing.T) {
 	if cfg2.ActiveServerName() != "cloudcone" || cfg2.ServerHost != "cca1.example.com" {
 		t.Fatalf("override failed: active=%q host=%q", cfg2.ActiveServerName(), cfg2.ServerHost)
 	}
-	if cfg2.PSKHex != testPSKHex {
+	if cfg2.PSKHex != "" || hex.EncodeToString(cfg2.PSK()) != testPSKHex {
 		t.Fatal("PSK must come from the overridden server")
 	}
 	// active_server 为空时默认 servers[0]。

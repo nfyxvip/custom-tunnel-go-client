@@ -160,6 +160,11 @@ func dialTunnelServerInner(cfg *Config, srv *Server, host string, port int) (*Tu
 	}
 	// CRY-1：认证密钥只用于解密 READY，派生完会话密钥即清。
 	defer zeroBytes(authKey)
+	// key-zero pilot：临时私钥在 ecdhShared 里消费清零；若握手
+	// 在此之前失败（READY 读不到/绑定校验不过），靠这行兜底清。
+	// salt 是明文发送的（非秘密），用完一并清掉副本。
+	defer zeroBytes(cPriv)
+	defer zeroBytes(salt)
 	if _, err := WriteAll(conn, packet); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("send auth: %w", err)
@@ -177,6 +182,9 @@ func dialTunnelServerInner(cfg *Config, srv *Server, host string, port int) (*Tu
 		return nil, ErrTargetConnectFailed
 	}
 	sPub, readyProto, readySalt, readyKeyID, err := ParseReady(payload)
+	defer zeroBytes(payload)
+	defer zeroBytes(readySalt)
+	defer zeroBytes(sPub)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("server: unexpected reply %q", payload)
@@ -188,7 +196,7 @@ func dialTunnelServerInner(cfg *Config, srv *Server, host string, port int) (*Tu
 	}
 	// 前向保密：用临时私钥 + 服务端临时公钥算共享秘密，派生会话密钥，然后丢掉临时私钥。
 	shared, err := ecdhShared(cPriv, sPub)
-	cPriv = nil // 临时私钥已用完，立即丢弃
+	// cPriv 已被 ecdhShared 消费清零（key-zero pilot）。
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("ecdh: %w", err)

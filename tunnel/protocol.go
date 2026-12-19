@@ -33,7 +33,6 @@ package tunnel
 import (
 	"bytes"
 	"crypto/cipher"
-	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -42,11 +41,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/hkdf"
+	"golang.org/x/crypto/curve25519"
 )
 
 const (
@@ -59,19 +59,75 @@ const (
 // zeroBytes 把字节切片清零（审计 v3 CRY-1：密钥材料用完即清，
 // 与服务端 protocol.go 的 zeroBytes 一致）。
 func zeroBytes(b []byte) {
-	for i := range b {
-		b[i] = 0
+	clear(b)
+	// KeepAlive 保证 clear 不被当作死存储优化掉：清零后 b 仍被
+	// 视为存活到此点，编译器不能省略上面的写。
+	runtime.KeepAlive(b)
+}
+
+// hmacSHA256 手写 HMAC-SHA256（key-zero pilot）：crypto/hmac 内部
+// ipad/opad 副本不对外暴露、清不掉；这里 pad 缓冲由自己持有、
+// 用完即清，sha256 状态用 Reset 复位。输出与 crypto/hmac 一致。
+func hmacSHA256(key []byte, parts ...[]byte) []byte {
+	var keyBlock [sha256.BlockSize]byte
+	if len(key) > sha256.BlockSize {
+		sum := sha256.Sum256(key)
+		copy(keyBlock[:], sum[:])
+		zeroBytes(sum[:])
+	} else {
+		copy(keyBlock[:], key)
 	}
+	defer zeroBytes(keyBlock[:])
+	var pad [sha256.BlockSize]byte
+	defer zeroBytes(pad[:])
+	for i := range pad {
+		pad[i] = keyBlock[i] ^ 0x36
+	}
+	inner := sha256.New()
+	inner.Write(pad[:])
+	for _, p := range parts {
+		inner.Write(p)
+	}
+	innerSum := inner.Sum(nil)
+	inner.Reset()
+	defer zeroBytes(innerSum)
+	for i := range pad {
+		pad[i] = keyBlock[i] ^ 0x5c
+	}
+	outer := sha256.New()
+	outer.Write(pad[:])
+	outer.Write(innerSum)
+	out := outer.Sum(nil)
+	outer.Reset()
+	return out
+}
+
+// hkdfSHA256 手写 HKDF-SHA256（RFC 5869，key-zero pilot）：
+// x/crypto/hkdf 的 reader 内部持有 PRK 副本且不暴露、清不掉；
+// 这里 PRK 与每块 T 都由自己持有、用完即清。输出与
+// hkdf.New(sha256.New, ikm, salt, info) 逐字节一致（单测对照）。
+func hkdfSHA256(ikm, salt, info []byte, outLen int) []byte {
+	if len(salt) == 0 {
+		salt = make([]byte, sha256.Size)
+		defer zeroBytes(salt)
+	}
+	prk := hmacSHA256(salt, ikm)
+	defer zeroBytes(prk)
+	out := make([]byte, 0, outLen)
+	var t []byte
+	for counter := byte(1); len(out) < outLen; counter++ {
+		next := hmacSHA256(prk, t, info, []byte{counter})
+		zeroBytes(t)
+		t = next
+		out = append(out, t...)
+	}
+	zeroBytes(t)
+	return out[:outLen]
 }
 
 // deriveAuthKey 认证密钥：HKDF-SHA256，IKM=PSK，salt=每连接随机 16 字节，info "tunnel-auth-v2"。
 func deriveAuthKey(psk, salt []byte) []byte {
-	out := make([]byte, 32)
-	r := hkdf.New(sha256.New, psk, salt, []byte("tunnel-auth-v2"))
-	if _, err := io.ReadFull(r, out); err != nil {
-		panic(err)
-	}
-	return out
+	return hkdfSHA256(psk, salt, []byte("tunnel-auth-v2"), 32)
 }
 
 // deriveSessionKeys 会话密钥：HKDF-SHA256，IKM=共享秘密||PSK，salt=认证帧里的 salt，
@@ -82,35 +138,39 @@ func deriveSessionKeys(shared, psk, salt []byte) (c2s, s2c []byte) {
 	ikm = append(ikm, psk...)
 	// CRY-1：ikm 是共享秘密与 PSK 的拼接副本，用完即清。
 	defer zeroBytes(ikm)
-	c2s = make([]byte, 32)
-	s2c = make([]byte, 32)
-	r := hkdf.New(sha256.New, ikm, salt, []byte("tunnel-c2s-v2"))
-	if _, err := io.ReadFull(r, c2s); err != nil {
-		panic(err)
-	}
-	r = hkdf.New(sha256.New, ikm, salt, []byte("tunnel-s2c-v2"))
-	if _, err := io.ReadFull(r, s2c); err != nil {
-		panic(err)
-	}
+	c2s = hkdfSHA256(ikm, salt, []byte("tunnel-c2s-v2"), 32)
+	s2c = hkdfSHA256(ikm, salt, []byte("tunnel-s2c-v2"), 32)
 	return c2s, s2c
 }
 
-// generateECDHKeypair 生成一对 X25519 临时密钥，返回私钥和公钥字节（32 字节）。
-func generateECDHKeypair() (*ecdh.PrivateKey, []byte, error) {
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
+// generateECDHKeypair 生成一对 X25519 临时密钥，返回私钥字节和
+// 公钥字节（各 32 字节）。key-zero pilot：私钥以 []byte 持有
+// （crypto/ecdh 的 PrivateKey 不暴露可清零字节），ecdhShared
+// 用完即清；线上的公钥/共享秘密与 crypto/ecdh 逐字节一致。
+func generateECDHKeypair() (priv, pub []byte, err error) {
+	priv = make([]byte, curve25519.ScalarSize)
+	if _, err := rand.Read(priv); err != nil {
+		zeroBytes(priv)
 		return nil, nil, err
 	}
-	return priv, priv.PublicKey().Bytes(), nil
+	pub, err = curve25519.X25519(priv, curve25519.Basepoint)
+	if err != nil {
+		zeroBytes(priv)
+		return nil, nil, err
+	}
+	return priv, pub, nil
 }
 
-// ecdhShared 用己方私钥和对方公钥字节算共享秘密（32 字节）。
-func ecdhShared(priv *ecdh.PrivateKey, pubBytes []byte) ([]byte, error) {
-	pub, err := ecdh.X25519().NewPublicKey(pubBytes)
-	if err != nil {
-		return nil, err
+// ecdhShared 用己方私钥字节和对方公钥字节算共享秘密（32 字节）。
+// 私钥被本函数消费：无论成败都清零，调用方不得再用。
+// 对方公钥为低阶点时 curve25519.X25519 返回错误（与
+// crypto/ecdh 一致），不产生全零共享秘密。
+func ecdhShared(priv, pubBytes []byte) ([]byte, error) {
+	defer zeroBytes(priv)
+	if len(pubBytes) != curve25519.PointSize {
+		return nil, errors.New("ecdh: bad public key length")
 	}
-	return priv.ECDH(pub)
+	return curve25519.X25519(priv, pubBytes)
 }
 
 func aeadEncrypt(key, plaintext []byte) (nonce, ct []byte, err error) {
@@ -273,14 +333,14 @@ func validateReadyBinding(proto int, readySalt []byte, readyKeyID, sentKeyID str
 // proto=0 时与 v2 完全相同。
 // 返回：完整包体（[u16 总长][u8 key_id 长度][key_id][salt][nonce][密文]）、
 // 认证密钥、客户端临时私钥（DialTunnel 收到 READY 后用它派生会话密钥，然后丢弃）、salt。
-func BuildAuthPacket(psk []byte, keyID, host string, port, proto int) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
+func BuildAuthPacket(psk []byte, keyID, host string, port, proto int) (packet, authKey []byte, cPriv []byte, salt []byte, err error) {
 	return buildAuthPacketCaps(psk, keyID, host, port, proto, "")
 }
 
 // buildAuthPacketCaps 同 BuildAuthPacket：proto=4 时认证 JSON 里恒
 // 声明 caps=["half1"]（半关闭 pilot）；stripeGroup 非空（base64 16
 // 字节池组 ID）时另加 "stripe1"+sg。proto!=4 不声明任何 caps。
-func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripeGroup string) (packet, authKey []byte, cPriv *ecdh.PrivateKey, salt []byte, err error) {
+func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripeGroup string) (packet, authKey []byte, cPriv []byte, salt []byte, err error) {
 	if len(keyID) < 1 || len(keyID) > 64 {
 		return nil, nil, nil, nil, errors.New("key_id length must be 1-64")
 	}
@@ -288,9 +348,17 @@ func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripe
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	// key-zero pilot：失败路径清掉已生成的私钥/salt/authKey，
+	// 不把密钥材料留在丢弃的切片里。成功时所有权移交调用方。
+	fail := func(err error) ([]byte, []byte, []byte, []byte, error) {
+		zeroBytes(cPriv)
+		zeroBytes(salt)
+		zeroBytes(authKey)
+		return nil, nil, nil, nil, err
+	}
 	salt = make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
-		return nil, nil, nil, nil, err
+		return fail(err)
 	}
 	authKey = deriveAuthKey(psk, salt)
 	a := authData{T: "auth", Ts: time.Now().Unix(), Host: host, Port: port, ECDH: base64.StdEncoding.EncodeToString(cPub), Proto: proto, Ver: VersionString()}
@@ -303,11 +371,12 @@ func buildAuthPacketCaps(psk []byte, keyID, host string, port, proto int, stripe
 	}
 	pt, err := json.Marshal(a)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return fail(err)
 	}
+	defer zeroBytes(pt) // 认证明文用完即清（含目标与临时公钥）
 	nonce, ct, err := aeadEncrypt(authKey, pt)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return fail(err)
 	}
 	body := make([]byte, 0, 1+len(keyID)+16+24+len(ct))
 	body = append(body, byte(len(keyID)))

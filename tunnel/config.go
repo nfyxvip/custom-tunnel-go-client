@@ -317,6 +317,103 @@ type Config struct {
 	yamlPoolSize, yamlPoolMinSize, yamlPoolMaxSize int `yaml:"-"`
 }
 
+// HasPSK 报告节点是否持有 PSK（key-zero pilot：PSKHex 加载后
+// 抹掉，不能再用它判断；手工构造未解码的节点看 PSKHex）。
+func (s *Server) HasPSK() bool { return len(s.psk) > 0 || s.PSKHex != "" }
+
+// MarshalYAML（key-zero pilot）：PSKHex 字段加载后已被抹掉，
+// 序列化时由 []byte 形式的 psk 再生 hex，保证安卓 saveConfigFile
+// 等回写路径不丢密钥。手工构造的 Server（psk 为空、PSKHex
+// 有值，如 AddServer）原样输出 PSKHex。
+func (s Server) MarshalYAML() (any, error) {
+	type serverAlias Server
+	out := serverAlias(s)
+	if len(s.psk) > 0 {
+		out.PSKHex = hex.EncodeToString(s.psk)
+	}
+	return out, nil
+}
+
+// MarshalYAML（key-zero pilot）：顶层 psk_hex 同样由当前节点
+// psk 再生（加载后字段本身为空）。
+func (c Config) MarshalYAML() (any, error) {
+	type configAlias Config
+	out := configAlias(c)
+	if len(c.psk) > 0 {
+		out.PSKHex = hex.EncodeToString(c.psk)
+	}
+	return out, nil
+}
+
+// zeroDecodedPSKs 清零全部已解码 PSK（去重别名：顶层 psk 与
+// active 节点 psk、legacy 单节点副本可能指向同一底层数组）并
+// 抹掉 PSKHex/proxy 凭据引用。只在加载失败或 ZeroSecrets 时调；
+// 运行中绝不能调——节点 psk 是池内多连接共享材料，单连接关闭
+// 不清它（会话密钥每连接独占，在 TunnelConn.Close 清）。
+func (c *Config) zeroDecodedPSKs() {
+	seen := make(map[*byte]bool)
+	zero := func(b []byte) {
+		if len(b) == 0 || seen[&b[0]] {
+			return
+		}
+		seen[&b[0]] = true
+		zeroBytes(b)
+	}
+	zero(c.psk)
+	for i := range c.Servers {
+		zero(c.Servers[i].psk)
+		c.Servers[i].PSKHex = ""
+	}
+	for _, srv := range c.servers {
+		if srv != nil {
+			zero(srv.psk)
+			srv.PSKHex = ""
+		}
+	}
+	c.PSKHex = ""
+	c.ProxyAuth = ""
+	c.proxyUser, c.proxyPass = "", ""
+}
+
+// RemoveServer 从 Servers 列表移除节点并清零其 PSK 字节
+// （key-zero pilot，安卓删节点用）。只对将被丢弃/回写的配置
+// 副本调用：live 配置的 servers/active 指针不在此维护，删
+// live 节点须走 ReloadConfig 换整份配置（旧配置 ZeroSecrets）。
+func (c *Config) RemoveServer(name string) bool {
+	for i := range c.Servers {
+		if c.Servers[i].Name == name {
+			zeroBytes(c.Servers[i].psk)
+			c.Servers[i].PSKHex = ""
+			c.Servers = append(c.Servers[:i], c.Servers[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// ZeroSecrets 关闭全部连接池并清零本配置持有的密钥材料
+// （key-zero pilot）：配置被替换（安卓 ReloadConfig）、校验后
+// 丢弃、进程停止时调用。调用后本 Config 不得再用于拨号。
+// 注意 browserConfig() 复制出的 Config 与原配置共享节点 psk
+// 底层数组，清零会影响副本——只在整体停用时调。
+func (c *Config) ZeroSecrets() {
+	if c == nil {
+		return
+	}
+	c.ClosePool()
+	c.zeroDecodedPSKs()
+}
+
+// ZeroKeyMaterial 只清 PSK 等密钥字节、不关池（key-zero pilot）：
+// 进程退出路径用——关池最长等 35 秒，不能拖慢系统代理恢复；
+// 进程随即退出，会话密钥随地址空间消失。
+func (c *Config) ZeroKeyMaterial() {
+	if c == nil {
+		return
+	}
+	c.zeroDecodedPSKs()
+}
+
 // PSK 返回当前节点的预共享密钥（解码后）。
 // M-30：持 RLock 读快照再释放，并返回一份副本——与持写锁的 SetActiveServer
 // 并发时不读到中间状态，调用方也改不到共享的密钥字节。
@@ -677,6 +774,10 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// key-zero pilot：配置文件原始字节（含 psk_hex 明文）解析完
+	// 即清。yaml 解码出的字符串副本清不掉（Go string 不可变），
+	// normalizeServer 解码后抹掉 PSKHex 引用，残余只剩待 GC 副本。
+	defer zeroBytes(data)
 	// H-3（v4.11）：严格 YAML 解析——未知字段（拼写错误，如 verify-peer）
 	// 直接报错，不再静默忽略。
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -907,16 +1008,22 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	}
 	cfg.applyPoolOverrideFile()
 	if err := cfg.resolveServers(serverName); err != nil {
+		cfg.zeroDecodedPSKs() // key-zero pilot：加载失败清已解码 PSK
+		return nil, err
+	}
+	// key-zero pilot：此后加载失败同样清已解码 PSK。
+	failLoaded := func(err error) (*Config, error) {
+		cfg.zeroDecodedPSKs()
 		return nil, err
 	}
 	if cfg.BulkPinDefault != "" && cfg.serverByName(cfg.BulkPinDefault) == nil && len(cfg.Servers) > 0 {
-		return nil, fmt.Errorf("bulk_pin_default %q: no such server", cfg.BulkPinDefault)
+		return failLoaded(fmt.Errorf("bulk_pin_default %q: no such server", cfg.BulkPinDefault))
 	}
 	// Batch A：规则指定节点必须存在于 servers（拼错节点名启动即报错，
 	// 不静默落到当前节点——那会让 YouTube 悄悄走错线路还看不出来）。
 	for _, r := range cfg.Rules {
 		if r.Server != "" && cfg.serverByName(r.Server) == nil {
-			return nil, fmt.Errorf("rule %q: server %q not found in servers", r.Pattern, r.Server)
+			return failLoaded(fmt.Errorf("rule %q: server %q not found in servers", r.Pattern, r.Server))
 		}
 	}
 	// DoH 解析器在节点解析后建：隧道回落路径需要 cfg 拨当前节点。
@@ -925,7 +1032,7 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	if cfg.ProxyAuth != "" {
 		user, pass, ok := strings.Cut(cfg.ProxyAuth, ":")
 		if !ok || user == "" || pass == "" || strings.ContainsAny(user, " \t") {
-			return nil, errors.New(`proxy_auth must be "user:pass" with non-empty user and password`)
+			return failLoaded(errors.New(`proxy_auth must be "user:pass" with non-empty user and password`))
 		}
 		cfg.proxyUser, cfg.proxyPass = user, pass
 	}
@@ -939,13 +1046,13 @@ func LoadConfigWithServer(path, serverName string) (*Config, error) {
 	// Batch 4：监听地址格式校验（host:port、端口 1-65535）——旧实现
 	// 配错要等 net.Listen 报错才发现，且控制台监听失败只打日志不退出。
 	if err := validateListenAddr("socks_listen", cfg.SOCKSListen, false); err != nil {
-		return nil, err
+		return failLoaded(err)
 	}
 	if err := validateListenAddr("http_listen", cfg.HTTPListen, false); err != nil {
-		return nil, err
+		return failLoaded(err)
 	}
 	if err := validateListenAddr("console_listen", cfg.ConsoleListen, true); err != nil {
-		return nil, err
+		return failLoaded(err)
 	}
 	warnListenAddr("socks", cfg.SOCKSListen, authNote)
 	warnListenAddr("http", cfg.HTTPListen, authNote)
@@ -1083,6 +1190,7 @@ func (c *Config) resolveServers(serverName string) error {
 		}
 		norm, err := c.normalizeServer(*s)
 		if err != nil {
+			c.zeroDecodedPSKs()
 			return err
 		}
 		*s = *norm
@@ -1155,9 +1263,11 @@ func (c *Config) normalizeServer(s Server) (*Server, error) {
 	// 短周期重复的 64 hex。这类值通常是占位符或误填的测试值，真随机 32
 	// 字节撞上的概率可忽略。与服务端 loadConfig 的行为一致（v4.12 加宽）。
 	if isWeakPSK(psk) {
+		zeroBytes(psk)
 		return nil, fmt.Errorf("psk_hex for key_id %q is weak (all zero, repeated byte, low entropy or periodic pattern); generate one with: openssl rand -hex 32", s.KeyID)
 	}
 	s.psk = psk
+	s.PSKHex = "" // key-zero pilot：解码后只保留 []byte；MarshalYAML 时由 psk 再生
 	if s.tlsMu == nil {
 		s.tlsMu = &sync.Mutex{}
 	}

@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/curve25519"
 )
 
 func writeFile(path string, data []byte) error { return os.WriteFile(path, data, 0600) }
@@ -113,7 +115,8 @@ func TestBuildAuthPacketV2(t *testing.T) {
 	if !bytes.Equal(authKey, authKey2) || !bytes.Equal(salt, salt2) {
 		t.Fatal("auth key / salt mismatch")
 	}
-	if !bytes.Equal(cPub, cPriv.PublicKey().Bytes()) {
+	wantPub, err := curve25519.X25519(cPriv, curve25519.Basepoint)
+	if err != nil || !bytes.Equal(cPub, wantPub) {
 		t.Fatal("c_pub mismatch")
 	}
 }

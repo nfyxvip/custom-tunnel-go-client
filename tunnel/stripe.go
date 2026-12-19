@@ -449,7 +449,9 @@ func randomTokenB64() string {
 	if _, err := rand.Read(b[:]); err != nil {
 		return ""
 	}
-	return base64.StdEncoding.EncodeToString(b[:])
+	tok := base64.StdEncoding.EncodeToString(b[:])
+	clear(b[:]) // key-zero pilot：token 原始字节副本清零（字符串形式清不掉）
+	return tok
 }
 
 // upgradeStripe 升级流程（独立 goroutine）：JOIN 辅助 → BEGIN → 等 ACK

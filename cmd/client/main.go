@@ -122,6 +122,7 @@ func main() {
 				_ = os.Remove(consoleURLPath) // os.Exit 不跑 defer，显式删
 			}
 			pm.Disable()
+			cfg.ZeroKeyMaterial() // key-zero pilot：退出前清 PSK 字节
 			log.Printf("shutdown complete in %v", time.Since(start).Round(time.Millisecond))
 			os.Exit(0)
 		})
